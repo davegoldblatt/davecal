@@ -303,7 +303,7 @@ test("incremental pagination across empty pages, 410 GONE recovery, aborted page
       assert.equal((await getDeltasState(db, b1.cursor)).resetRequired, false);
     }
 
-    // 2b. Truncated 200 JSON body on calendarList must NOT wipe calendars or reset clients.
+    // 2b. Truncated 200 JSON body on calendarList must not wipe calendars or reset clients.
     const truncatedCalList = await syncAccount(db, account.id, {
       now: baseNow,
       envelopeKey,
@@ -316,7 +316,7 @@ test("incremental pagination across empty pages, 410 GONE recovery, aborted page
     assert.equal((await getBootstrapState(db)).events.length, 3);
     assert.equal((await getDeltasState(db, b1.cursor)).resetRequired, false);
 
-    // 2c. 410 recovery missing nextSyncToken must NOT sweep unseen active events.
+    // 2c. 410 recovery missing nextSyncToken must not sweep unseen active events.
     const missingSyncTokenRecovery = await syncAccount(db, account.id, {
       now: baseNow,
       envelopeKey,
@@ -338,7 +338,7 @@ test("incremental pagination across empty pages, 410 GONE recovery, aborted page
     assert.equal(missingSyncTokenRecovery.status, "partial_error");
     assert.equal((await getBootstrapState(db)).events.length, 3);
 
-    // 3. Interrupted 410 GONE recovery: page 2 fails -> must NOT sweep evt-2 or overwrite st-1.
+    // 3. Interrupted 410 GONE recovery: page 2 fails -> must not sweep evt-2 or overwrite st-1.
     const abortedRecovery = await syncAccount(db, account.id, {
       now: baseNow,
       envelopeKey,
@@ -433,7 +433,7 @@ test("incremental pagination across empty pages, 410 GONE recovery, aborted page
 
     // 4. Full 410 GONE recovery + write-back conflict resolution:
     // While page 1 returns evt-1 at 09:00, a local write-back moves evt-1 to 10:00,
-    // and organizer later moves evt-1 to 11:00 on Google. Conflict check must fetch 11:00 and settle!
+    // and organizer later moves evt-1 to 11:00 on Google. Conflict check must fetch 11:00 and settle.
     const pre410Cursor = (await getBootstrapState(db)).cursor;
     let simulatedWriteBackDone = false;
 
@@ -476,8 +476,8 @@ test("incremental pagination across empty pages, 410 GONE recovery, aborted page
             );
           });
         }
-        // evt-2 is omitted from full recovery -> must be tombstoned!
-        // evt-historical is outside recovery window -> must survive!
+        // evt-2 is omitted from full recovery -> must be tombstoned.
+        // evt-historical is outside recovery window -> must survive.
         return jsonResponse({
           items: [
             {
@@ -679,7 +679,7 @@ test("multi-connection real PostgreSQL writer lock + REPEATABLE READ snapshot pa
       );
     });
 
-    // While A holds global lock and hasn't committed, reader sees neither A nor B (no skipped seq!).
+    // While A holds global lock and hasn't committed, reader sees neither A nor B (no skipped seq).
     const midDeltas = await getDeltasState(reader, startCursor);
     assert.equal(midDeltas.accounts.length, 0);
 
@@ -1095,7 +1095,7 @@ test("syncAccount caps +400d recurring expansions, tombstones occurrences moved 
       "revoked mirror calendar must stay empty on subsequent owner write-back",
     );
 
-    // If source calendar loses write permission while a Google PATCH is in flight, local save fails closed (403).
+    // If source calendar loses write permission while a Google PATCH is in flight, local save rejects safely (403).
     const downgradeMidWriteFetch: typeof fetch = async () => {
       await db.query(
         `UPDATE calendars SET access_role = 'none', change_seq = nextval('global_change_seq') WHERE id = $1`,

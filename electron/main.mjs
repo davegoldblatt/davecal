@@ -33,8 +33,10 @@ const GLOBAL_JOIN_SHORTCUT = "CommandOrControl+Shift+J";
 const POLL_INTERVAL_MS = 60_000;
 const OAUTH_RETURN_FOCUS_WINDOW_MS = 5 * 60_000;
 const OAUTH_RETURN_POLL_DEBOUNCE_MS = 4_000;
+const OAUTH_BURST_POLL_INTERVAL_MS = 2_000;
+const OAUTH_BURST_POLL_MAX_MS = 90_000;
 
-// Apply isolated userData/sessionData directory BEFORE acquiring the single-instance lock
+// Apply isolated userData/sessionData directory before acquiring the single-instance lock
 // so hermetic test launches never collide with a live installed davecal.app profile.
 const earlyUserDataDir = resolveUserDataDirOverride(process.argv.slice(1), process.env);
 if (earlyUserDataDir) {
@@ -84,6 +86,16 @@ let embeddedSupervisor = null;
 let localPreviewStartedForCloudSettings = false;
 let lastOAuthLaunchAtMs = 0;
 let lastOAuthFocusPollAtMs = 0;
+let oauthBurstTimer = null;
+let oauthBurstGen = 0;
+
+function stopOAuthBurstPoll() {
+  oauthBurstGen += 1;
+  if (oauthBurstTimer) {
+    clearTimeout(oauthBurstTimer);
+    oauthBurstTimer = null;
+  }
+}
 
 const dotIconCache = new Map();
 
@@ -165,6 +177,7 @@ function registerQuitHandlers() {
       clearTimeout(retryLoadTimer);
       retryLoadTimer = null;
     }
+    stopOAuthBurstPoll();
     authGeneration += 1;
     viewGeneration += 1;
     settingsOpGeneration += 1;
@@ -204,11 +217,17 @@ async function boot() {
     await compileElectronTypeScript({ projectRoot });
   }
 
+  const bundledOAuthMod = await import("../dist-electron/bundled-oauth.mjs");
   const credentials = await import("../dist-electron/credentials.mjs");
   const menubar = await import("../dist-electron/menubar.mjs");
   const embeddedServerMod = await import("../dist-electron/embedded-server.mjs");
   const standaloneConfigMod = await import("../dist-electron/standalone-config.mjs");
   const onboardingMod = await import("../dist-electron/onboarding.mjs");
+
+  const {
+    resolveBundledGoogleOAuth,
+    resolveEffectiveLocalOAuth,
+  } = bundledOAuthMod;
 
   const {
     DEFAULT_APP_URL,
@@ -240,7 +259,9 @@ async function boot() {
   } = embeddedServerMod;
 
   const {
+    clearLocalCustomOAuthConfig,
     resolveStandaloneDesktopConfig,
+    restoreUnconfiguredModeConfig,
     saveCloudModeConfig,
     saveLocalModeConfig,
   } = standaloneConfigMod;
@@ -307,8 +328,63 @@ async function boot() {
     );
   }
 
+  function getBundledOAuth() {
+    return resolveBundledGoogleOAuth({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      env: getDesktopEnv(),
+    });
+  }
+
+  function getEffectiveLocalOAuth(cfg) {
+    return resolveEffectiveLocalOAuth({
+      customLocal: cfg?.local ?? null,
+      bundledOAuth: getBundledOAuth(),
+    });
+  }
+
+  function toServerOAuthArgs(effective) {
+    return {
+      googleClientId: effective?.available ? effective.googleClientId : null,
+      googleClientSecret: effective?.available ? effective.googleClientSecret : null,
+      googleOAuthClientType:
+        effective?.source === "bundled"
+          ? "desktop"
+          : effective?.source === "custom"
+            ? "web"
+            : null,
+    };
+  }
+
+  function buildLocalRestoreInput(prevCfg) {
+    if (hasStoredLocalGoogleOAuth(prevCfg)) {
+      return {
+        googleClientId: prevCfg.local.googleClientId,
+        googleClientSecret: prevCfg.local.googleClientSecret,
+        skipOAuth: false,
+        preferredPort: prevCfg.local.preferredPort,
+      };
+    }
+    return prevCfg.local.skipOAuth
+      ? { skipOAuth: true, preferredPort: prevCfg.local.preferredPort }
+      : { useBundledOAuth: true, preferredPort: prevCfg.local.preferredPort };
+  }
+
+  function sendRefreshToMainWindow(options = {}) {
+    if (
+      screenMode === "app" &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      !mainWindow.webContents.isLoading()
+    ) {
+      mainWindow.webContents.send("davecal:refresh-requested", options);
+    }
+  }
+
   function buildOnboardingStatePayload() {
     const supStatus = embeddedSupervisor?.getStatus() ?? null;
+    const bundled = getBundledOAuth();
+    const hasCustomOAuth = hasStoredLocalGoogleOAuth(activeConfig);
     let status = localServerUiStatus;
     let port = localServerUiPort;
     let origin = localServerUiOrigin;
@@ -341,7 +417,10 @@ async function boot() {
       localPort: port,
       localServerStatus: status,
       localServerError: err,
-      hasGoogleOAuth: hasStoredLocalGoogleOAuth(activeConfig),
+      hasBundledOAuth: bundled.available,
+      hasCustomOAuth,
+      usingCustomOAuth: hasCustomOAuth,
+      hasGoogleOAuth: hasCustomOAuth || bundled.available,
       googleClientIdHint: activeConfig?.local?.googleClientId ?? "",
       cloudAppUrl: activeConfig?.cloud?.appUrl ?? "",
     };
@@ -465,6 +544,7 @@ async function boot() {
   }
 
   function applyDesktopAuthLock(reason, options = {}) {
+    stopOAuthBurstPoll();
     authGeneration += 1;
     authMode = "unauthenticated";
     if (options.recoveryRequired !== undefined) {
@@ -533,6 +613,7 @@ async function boot() {
       preferredPort: runtimeOverride.preferredPort ?? DEFAULT_PREFERRED_PORT,
       googleClientId: runtimeOverride.googleClientId ?? null,
       googleClientSecret: runtimeOverride.googleClientSecret ?? null,
+      googleOAuthClientType: runtimeOverride.googleOAuthClientType ?? null,
     };
 
     if (!embeddedSupervisor) {
@@ -577,7 +658,7 @@ async function boot() {
 
   async function restorePreviousLocalServerState(prevSupStatus, prevConfig, options = {}) {
     if (prevConfig?.mode === "local" && prevConfig.localSecrets && prevSupStatus?.state === "running") {
-      const prevHasOAuth = hasStoredLocalGoogleOAuth(prevConfig);
+      const prevOAuth = toServerOAuthArgs(getEffectiveLocalOAuth(prevConfig));
       try {
         await ensureEmbeddedServer(
           {
@@ -585,13 +666,43 @@ async function boot() {
             envelopeKey: prevConfig.localSecrets.envelopeKey,
             cronSecret: prevConfig.localSecrets.cronSecret,
             preferredPort: prevSupStatus.port ?? prevConfig.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
-            googleClientId: prevHasOAuth ? prevConfig.local.googleClientId : null,
-            googleClientSecret: prevHasOAuth ? prevConfig.local.googleClientSecret : null,
+            ...prevOAuth,
           },
           { restart: true },
         );
       } catch {
         // Best-effort restore.
+      }
+      return;
+    }
+
+    if (prevConfig?.mode === "unconfigured") {
+      if (prevConfig.localSecrets && prevSupStatus?.state === "running") {
+        try {
+          await ensureEmbeddedServer(
+            {
+              ownerSecret: prevConfig.localSecrets.ownerSecret,
+              envelopeKey: prevConfig.localSecrets.envelopeKey,
+              cronSecret: prevConfig.localSecrets.cronSecret,
+              preferredPort:
+                prevSupStatus.port ?? prevConfig.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
+              googleClientId: null,
+              googleClientSecret: null,
+              googleOAuthClientType: null,
+            },
+            { restart: true },
+          );
+        } catch {
+          await stopEmbeddedServerSupervisor();
+          localServerUiStatus = "idle";
+          localServerUiError = null;
+          pushOnboardingState();
+        }
+      } else {
+        await stopEmbeddedServerSupervisor();
+        localServerUiStatus = "idle";
+        localServerUiError = null;
+        pushOnboardingState();
       }
       return;
     }
@@ -623,6 +734,46 @@ async function boot() {
     ).catch(() => {});
   }
 
+  async function rollbackPersistedConfigAfterFailedTransition(prevConfig) {
+    if (!prevConfig) return;
+    if (prevConfig.mode === "cloud") {
+      await rollbackPersistedCloudIfAllowed(prevConfig);
+      return;
+    }
+    if (prevConfig.mode === "local" && prevConfig.local) {
+      await saveLocalModeConfig(
+        buildLocalRestoreInput(prevConfig),
+        getStandaloneConfigOptions(),
+      ).catch(() => {});
+      return;
+    }
+    if (prevConfig.mode === "unconfigured") {
+      await restoreUnconfiguredModeConfig(getStandaloneConfigOptions()).catch(() => {});
+    }
+  }
+
+  async function restoreOnboardingAfterFailedLocalCommit(prevSupStatus, prevConfig, prevOriginUrl) {
+    await rollbackPersistedConfigAfterFailedTransition(prevConfig);
+    await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+    if (prevConfig) {
+      activeConfig = prevConfig;
+      configuredMode = prevConfig.mode;
+    }
+    if (prevOriginUrl) {
+      try {
+        validatedApp = validateAppUrl(prevOriginUrl);
+        store.setOrigin(validatedApp.origin);
+      } catch {
+        // Keep current validatedApp if prior URL was empty.
+      }
+    }
+    recoveryRequired = false;
+    recoveryReason = null;
+    screenMode = "onboarding";
+    pushOnboardingState();
+    refreshMenuBarAndHud();
+  }
+
   async function startLocalPreviewIfNeeded() {
     if (isQuitting) return null;
     const supStatus = embeddedSupervisor?.getStatus() ?? null;
@@ -635,17 +786,18 @@ async function boot() {
       if (isCloudPreview) {
         localPreviewStartedForCloudSettings = true;
       }
-      // Never enable background Google Calendar sync during a preview while Cloud mode is still active.
-      const passOAuthForPreview =
-        !isCloudPreview && configuredMode === "local" && hasStoredLocalGoogleOAuth(activeConfig);
+      // Never enable background Google Calendar sync during a preview while Cloud or Unconfigured mode is active.
+      const passOAuthForPreview = !isCloudPreview && configuredMode === "local";
+      const previewOAuth = passOAuthForPreview
+        ? toServerOAuthArgs(getEffectiveLocalOAuth(activeConfig))
+        : { googleClientId: null, googleClientSecret: null, googleOAuthClientType: null };
       try {
         return await ensureEmbeddedServer({
           ownerSecret: activeConfig.localSecrets.ownerSecret,
           envelopeKey: activeConfig.localSecrets.envelopeKey,
           cronSecret: activeConfig.localSecrets.cronSecret,
           preferredPort: activeConfig.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
-          googleClientId: passOAuthForPreview ? activeConfig.local.googleClientId : null,
-          googleClientSecret: passOAuthForPreview ? activeConfig.local.googleClientSecret : null,
+          ...previewOAuth,
         });
       } catch {
         return null;
@@ -716,9 +868,10 @@ async function boot() {
   }
 
   async function pollCalendarFromServer(forceBootstrap = false) {
-    if (!appSession) return;
-    if (configuredMode === "unconfigured") return;
-    if (authMode === "unauthenticated") return;
+    const emptyResult = { ok: false, bootstrapped: false, changed: false, accountsChanged: false };
+    if (!appSession) return emptyResult;
+    if (configuredMode === "unconfigured") return emptyResult;
+    if (authMode === "unauthenticated") return emptyResult;
     const pollAuthGen = authGeneration;
     const pollOrigin = validatedApp.origin;
     const pollUrl = validatedApp.url;
@@ -742,25 +895,25 @@ async function boot() {
           authMode: effectiveMode,
           fetchImpl,
         });
-        if (!isStillCurrent()) return;
+        if (!isStillCurrent()) return emptyResult;
         if (res.status === 401 || res.status === 403) {
           applyDesktopAuthLock("Server rejected session credentials (401/403).", {
             recoveryRequired: true,
           });
-          return;
+          return emptyResult;
         }
-        if (!res.ok) return;
+        if (!res.ok) return emptyResult;
         const data = await res.json();
-        if (!isStillCurrent()) return;
+        if (!isStillCurrent()) return emptyResult;
         const applied = store.applyPollBootstrap(data, {
           expectedGeneration: pollGeneration,
           forceReset: forceBootstrap,
         });
-        if (!applied.applied) return;
+        if (!applied.applied) return emptyResult;
         lastSyncedAt = new Date().toISOString();
         void saveOriginDiskCache(pollOrigin, store.getOriginGeneration());
         refreshMenuBarAndHud();
-        return;
+        return { ok: true, bootstrapped: true, changed: true, accountsChanged: false };
       }
 
       const res = await fetchProtectedReadEndpoint({
@@ -771,49 +924,145 @@ async function boot() {
         authMode: effectiveMode,
         fetchImpl,
       });
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent()) return emptyResult;
       if (res.status === 401 || res.status === 403) {
         applyDesktopAuthLock("Server rejected session credentials (401/403).", {
           recoveryRequired: true,
         });
-        return;
+        return emptyResult;
       }
-      if (!res.ok) return;
+      if (!res.ok) return emptyResult;
       const deltas = await res.json();
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent()) return emptyResult;
       const applied = store.applyPollDeltas(deltas, {
         expectedGeneration: pollGeneration,
         expectedSinceCursor: currentCursor,
       });
-      if (!applied.applied) return;
+      if (!applied.applied) return emptyResult;
       if (applied.resetRequired) {
         void saveOriginDiskCache(pollOrigin, store.getOriginGeneration());
         refreshMenuBarAndHud();
-        if (
-          screenMode === "app" &&
-          mainWindow &&
-          !mainWindow.isDestroyed() &&
-          !mainWindow.webContents.isLoading()
-        ) {
-          mainWindow.webContents.send("davecal:refresh-requested");
-        }
+        sendRefreshToMainWindow({ pullOnly: true });
         await pollCalendarFromServer(true);
-        return;
+        return { ok: true, bootstrapped: true, changed: true, accountsChanged: true };
       }
       lastSyncedAt = new Date().toISOString();
       if (applied.changed || pendingAuthLockDiskClear) {
         void saveOriginDiskCache(pollOrigin, store.getOriginGeneration());
         refreshMenuBarAndHud();
       }
+      const accountsChanged = Array.isArray(deltas?.accounts) && deltas.accounts.length > 0;
+      return {
+        ok: true,
+        bootstrapped: false,
+        changed: Boolean(applied.changed),
+        accountsChanged,
+      };
     } catch (err) {
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent()) return emptyResult;
       const msg = redactSecrets(err instanceof Error ? err.message : String(err), [
         pollSecret,
       ]);
       if (/redirect/i.test(msg)) {
         applyDesktopAuthLock(msg, { recoveryRequired: true });
       }
+      return emptyResult;
     }
+  }
+
+  function startOAuthBurstPoll(expectedAuthGen, expectedOrigin) {
+    stopOAuthBurstPoll();
+    const myBurstGen = oauthBurstGen;
+    const deadlineMs = Date.now() + OAUTH_BURST_POLL_MAX_MS;
+    let baselineAccountIds =
+      store.getCursor() !== null ? new Set(store.getAccounts().map((acc) => acc.id)) : null;
+    const confirmedNewAccountIds = new Set();
+    let broughtWindowForward = false;
+
+    const isBurstStillActive = () =>
+      !isQuitting &&
+      myBurstGen === oauthBurstGen &&
+      expectedAuthGen === authGeneration &&
+      expectedOrigin === validatedApp.origin &&
+      screenMode === "app" &&
+      authMode !== "unauthenticated";
+
+    const runTick = async () => {
+      if (!isBurstStillActive() || Date.now() >= deadlineMs) {
+        if (myBurstGen === oauthBurstGen) {
+          stopOAuthBurstPoll();
+        }
+        return;
+      }
+
+      const pollRes = await pollCalendarFromServer(false);
+      // Recheck both generation AND deadline after the async poll finishes so a slow
+      // request returning past 90s never sends stale refreshes or steals window focus.
+      if (!isBurstStillActive() || Date.now() >= deadlineMs) {
+        if (myBurstGen === oauthBurstGen) {
+          stopOAuthBurstPoll();
+        }
+        return;
+      }
+
+      if (baselineAccountIds === null) {
+        if (store.getCursor() !== null) {
+          // Establish baseline after initial bootstrap so pre-existing accounts never count as newly linked.
+          baselineAccountIds = new Set(store.getAccounts().map((acc) => acc.id));
+        }
+      } else {
+        const currentAccounts = store.getAccounts();
+        const newlyAdded = currentAccounts.filter((acc) => !baselineAccountIds.has(acc.id));
+
+        if (newlyAdded.length > 0) {
+          let sawFirstConfirmation = false;
+          for (const acc of newlyAdded) {
+            if (!confirmedNewAccountIds.has(acc.id)) {
+              confirmedNewAccountIds.add(acc.id);
+              sawFirstConfirmation = true;
+            }
+          }
+
+          if (sawFirstConfirmation || pollRes.changed) {
+            sendRefreshToMainWindow({ pullOnly: true });
+          }
+          if (!broughtWindowForward) {
+            broughtWindowForward = true;
+            showMainWindow();
+          }
+
+          const allInitialSyncSettled = newlyAdded.every(
+            (acc) => acc.lastSyncedAt !== null || acc.syncError !== null,
+          );
+          if (allInitialSyncSettled) {
+            sendRefreshToMainWindow({ pullOnly: true });
+            stopOAuthBurstPoll();
+            return;
+          }
+        } else if (pollRes.accountsChanged) {
+          // Reconnect or account metadata update: pull fresh deltas silently without stealing focus.
+          sendRefreshToMainWindow({ pullOnly: true });
+        }
+      }
+
+      if (!isBurstStillActive()) {
+        return;
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        stopOAuthBurstPoll();
+        return;
+      }
+      oauthBurstTimer = setTimeout(() => {
+        oauthBurstTimer = null;
+        void runTick();
+      }, Math.min(OAUTH_BURST_POLL_INTERVAL_MS, Math.max(250, remainingMs)));
+    };
+
+    oauthBurstTimer = setTimeout(() => {
+      oauthBurstTimer = null;
+      void runTick();
+    }, OAUTH_BURST_POLL_INTERVAL_MS);
   }
 
   async function launchGoogleOAuthInBrowser(startPath = "/api/accounts/oauth/start") {
@@ -823,6 +1072,12 @@ async function boot() {
     const launchAuthGen = authGeneration;
     const launchOrigin = validatedApp.origin;
     const ownerSecret = activeConfig?.ownerSecret ?? null;
+
+    // Ensure baseline accounts are bootstrapped before opening the system browser so even
+    // a fast sign-in cannot race into the initial baseline snapshot.
+    if (store.getCursor() === null && authMode !== "unauthenticated") {
+      await pollCalendarFromServer(false);
+    }
 
     const resolved = await resolveGoogleOAuthLaunchUrl({
       origin: launchOrigin,
@@ -835,12 +1090,38 @@ async function boot() {
       return { ok: false, error: resolved.error ?? "Failed to start Google OAuth." };
     }
 
-    if (launchAuthGen !== authGeneration || launchOrigin !== validatedApp.origin) {
+    if (
+      isQuitting ||
+      launchAuthGen !== authGeneration ||
+      launchOrigin !== validatedApp.origin ||
+      screenMode !== "app"
+    ) {
       return { ok: false, error: "Calendar mode changed while starting Google OAuth." };
     }
 
-    await shell.openExternal(resolved.url);
+    try {
+      await shell.openExternal(resolved.url);
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to open system browser for Google Sign-In.",
+      };
+    }
+
+    if (
+      isQuitting ||
+      launchAuthGen !== authGeneration ||
+      launchOrigin !== validatedApp.origin ||
+      screenMode !== "app"
+    ) {
+      return { ok: false, error: "Calendar mode changed while starting Google OAuth." };
+    }
+
     lastOAuthLaunchAtMs = Date.now();
+    startOAuthBurstPoll(launchAuthGen, launchOrigin);
     return { ok: true, usedHandoff: Boolean(resolved.usedHandoff) };
   }
 
@@ -902,6 +1183,7 @@ async function boot() {
 
   async function showOnboardingScreen(options = {}) {
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    stopOAuthBurstPoll();
     if (retryLoadTimer) {
       clearTimeout(retryLoadTimer);
       retryLoadTimer = null;
@@ -1010,14 +1292,13 @@ async function boot() {
     if (configuredMode !== "local" || !activeConfig?.localSecrets) {
       return false;
     }
-    const useOAuth = hasStoredLocalGoogleOAuth(activeConfig);
+    const effectiveOAuth = toServerOAuthArgs(getEffectiveLocalOAuth(activeConfig));
     const started = await ensureEmbeddedServer({
       ownerSecret: activeConfig.localSecrets.ownerSecret,
       envelopeKey: activeConfig.localSecrets.envelopeKey,
       cronSecret: activeConfig.localSecrets.cronSecret,
       preferredPort: activeConfig.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
-      googleClientId: useOAuth ? activeConfig.local.googleClientId : null,
-      googleClientSecret: useOAuth ? activeConfig.local.googleClientSecret : null,
+      ...effectiveOAuth,
     });
     const commitRes = await commitActiveConfig(activeConfig, started.origin, {
       clearBrowserStorage: false,
@@ -1069,6 +1350,7 @@ async function boot() {
   }
 
   async function commitActiveConfig(nextConfig, targetAppUrl, options = {}) {
+    stopOAuthBurstPoll();
     const prevOrigin = validatedApp.origin;
     const nextValidated = validateAppUrl(targetAppUrl);
     const originChanged = nextValidated.origin !== prevOrigin;
@@ -1164,15 +1446,14 @@ async function boot() {
       return { ok: true };
     }
     if (resolved.mode === "local" && resolved.localSecrets) {
-      const useOAuth = hasStoredLocalGoogleOAuth(resolved);
+      const effectiveOAuth = toServerOAuthArgs(getEffectiveLocalOAuth(resolved));
       try {
         const started = await ensureEmbeddedServer({
           ownerSecret: resolved.localSecrets.ownerSecret,
           envelopeKey: resolved.localSecrets.envelopeKey,
           cronSecret: resolved.localSecrets.cronSecret,
           preferredPort: resolved.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
-          googleClientId: useOAuth ? resolved.local.googleClientId : null,
-          googleClientSecret: useOAuth ? resolved.local.googleClientSecret : null,
+          ...effectiveOAuth,
         });
         const commitRes = await commitActiveConfig(resolved, started.origin, {
           clearBrowserStorage: false,
@@ -1551,7 +1832,19 @@ async function boot() {
       now - lastOAuthFocusPollAtMs >= OAUTH_RETURN_POLL_DEBOUNCE_MS
     ) {
       lastOAuthFocusPollAtMs = now;
-      void pollCalendarFromServer(false);
+      const focusAuthGen = authGeneration;
+      const focusOrigin = validatedApp.origin;
+      void pollCalendarFromServer(false).then((res) => {
+        if (
+          !isQuitting &&
+          screenMode === "app" &&
+          focusAuthGen === authGeneration &&
+          focusOrigin === validatedApp.origin &&
+          (res?.changed || res?.accountsChanged)
+        ) {
+          sendRefreshToMainWindow({ pullOnly: true });
+        }
+      });
     }
   });
 
@@ -1776,6 +2069,7 @@ async function boot() {
 
     const myOpGen = ++settingsOpGeneration;
     const prevConfig = activeConfig;
+    const prevOriginUrl = validatedApp.url;
     const prevSupStatus = embeddedSupervisor?.getStatus() ?? null;
     const previousState = buildOnboardingStatePayload();
     const expectedPort = previousState.localPort;
@@ -1784,7 +2078,7 @@ async function boot() {
         ? payload.expectedRedirectUri.trim()
         : previousState.redirectUri;
 
-    // Verify replacement embedded server BEFORE committing local mode whenever localSecrets exist.
+    // Verify replacement embedded server before committing local mode whenever localSecrets exist.
     if (prevConfig?.localSecrets) {
       let started;
       try {
@@ -1796,6 +2090,7 @@ async function boot() {
             preferredPort: expectedPort,
             googleClientId: validation.googleClientId,
             googleClientSecret: validation.googleClientSecret,
+            googleOAuthClientType: "web",
           },
           { restart: true },
         );
@@ -1843,6 +2138,7 @@ async function boot() {
         getStandaloneConfigOptions(),
       );
       if (!isSettingsOpActive(myOpGen)) {
+        await rollbackPersistedConfigAfterFailedTransition(prevConfig);
         await restorePreviousLocalServerState(prevSupStatus, prevConfig);
         return { ok: false, cancelled: true, error: "Operation cancelled." };
       }
@@ -1858,6 +2154,7 @@ async function boot() {
         clearBrowserStorage: prevConfig.mode !== "local",
       });
       if (!commitRes.ok) {
+        await restoreOnboardingAfterFailedLocalCommit(prevSupStatus, prevConfig, prevOriginUrl);
         return { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
       }
       const oauthRes = await launchGoogleOAuthInBrowser("/api/accounts/oauth/start");
@@ -1898,6 +2195,7 @@ async function boot() {
           preferredPort: expectedPort,
           googleClientId: validation.googleClientId,
           googleClientSecret: validation.googleClientSecret,
+          googleOAuthClientType: "web",
         },
         { restart: true },
       );
@@ -1945,18 +2243,154 @@ async function boot() {
     return { ok: true };
   });
 
-  ipcMain.handle("davecal:onboarding-skip-oauth-local", async (event) => {
+  ipcMain.handle("davecal:onboarding-connect-bundled-local", async (event) => {
     if (!isAuthorizedOnboardingIpc(event)) {
       return { ok: false, error: "Unauthorized IPC sender." };
+    }
+    const bundled = getBundledOAuth();
+    if (!bundled.available || !bundled.googleClientId || !bundled.googleClientSecret) {
+      return { ok: false, error: "Built-in Google OAuth is not available in this build." };
+    }
+
+    const myOpGen = ++settingsOpGeneration;
+    const prevConfig = activeConfig;
+    const prevOriginUrl = validatedApp.url;
+    const prevSupStatus = embeddedSupervisor?.getStatus() ?? null;
+    const expectedPort =
+      prevSupStatus?.port ?? prevConfig?.local?.preferredPort ?? DEFAULT_PREFERRED_PORT;
+    const bundledServerOAuth = {
+      googleClientId: bundled.googleClientId,
+      googleClientSecret: bundled.googleClientSecret,
+      googleOAuthClientType: "desktop",
+    };
+
+    if (prevConfig?.localSecrets) {
+      let started;
+      try {
+        started = await ensureEmbeddedServer({
+          ownerSecret: prevConfig.localSecrets.ownerSecret,
+          envelopeKey: prevConfig.localSecrets.envelopeKey,
+          cronSecret: prevConfig.localSecrets.cronSecret,
+          preferredPort: expectedPort,
+          ...bundledServerOAuth,
+        });
+      } catch (err) {
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to start local server with built-in Google OAuth.",
+        };
+      }
+
+      if (!isSettingsOpActive(myOpGen)) {
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return { ok: false, cancelled: true, error: "Operation cancelled." };
+      }
+
+      const saved = await saveLocalModeConfig(
+        {
+          useBundledOAuth: true,
+          preferredPort: started.port,
+        },
+        getStandaloneConfigOptions(),
+      );
+      if (!isSettingsOpActive(myOpGen)) {
+        await rollbackPersistedConfigAfterFailedTransition(prevConfig);
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return { ok: false, cancelled: true, error: "Operation cancelled." };
+      }
+      if (!saved.ok || !saved.config) {
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return {
+          ok: false,
+          error: saved.reason ?? "Failed to save local mode configuration.",
+        };
+      }
+
+      const commitRes = await commitActiveConfig(saved.config, started.origin, {
+        clearBrowserStorage: prevConfig.mode !== "local",
+      });
+      if (!commitRes.ok) {
+        await restoreOnboardingAfterFailedLocalCommit(prevSupStatus, prevConfig, prevOriginUrl);
+        return { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
+      }
+      const oauthRes = await launchGoogleOAuthInBrowser("/api/accounts/oauth/start");
+      if (!oauthRes.ok) {
+        void notifyOAuthLaunchFailure(oauthRes.error);
+      }
+      return { ok: true };
+    }
+
+    const saved = await saveLocalModeConfig(
+      { useBundledOAuth: true, preferredPort: expectedPort },
+      getStandaloneConfigOptions(),
+    );
+    if (!isSettingsOpActive(myOpGen)) {
+      await rollbackPersistedConfigAfterFailedTransition(prevConfig);
+      return { ok: false, cancelled: true, error: "Operation cancelled." };
+    }
+    if (!saved.ok || !saved.config || !saved.config.localSecrets) {
+      return {
+        ok: false,
+        error: saved.reason ?? "Failed to save local mode configuration.",
+      };
+    }
+
+    let started;
+    try {
+      started = await ensureEmbeddedServer({
+        ownerSecret: saved.config.localSecrets.ownerSecret,
+        envelopeKey: saved.config.localSecrets.envelopeKey,
+        cronSecret: saved.config.localSecrets.cronSecret,
+        preferredPort: expectedPort,
+        ...bundledServerOAuth,
+      });
+    } catch (err) {
+      await rollbackPersistedConfigAfterFailedTransition(prevConfig);
+      await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to start local embedded server.",
+      };
+    }
+
+    if (!isSettingsOpActive(myOpGen)) {
+      await rollbackPersistedConfigAfterFailedTransition(prevConfig);
+      await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+      return { ok: false, cancelled: true, error: "Operation cancelled." };
+    }
+
+    const commitRes = await commitActiveConfig(saved.config, started.origin, {
+      clearBrowserStorage: true,
+    });
+    if (!commitRes.ok) {
+      await restoreOnboardingAfterFailedLocalCommit(prevSupStatus, prevConfig, prevOriginUrl);
+      return { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
+    }
+    const oauthRes = await launchGoogleOAuthInBrowser("/api/accounts/oauth/start");
+    if (!oauthRes.ok) {
+      void notifyOAuthLaunchFailure(oauthRes.error);
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle("davecal:onboarding-clear-custom-oauth", async (event) => {
+    if (!isAuthorizedOnboardingIpc(event)) {
+      return { ok: false, error: "Unauthorized IPC sender." };
+    }
+    const bundled = getBundledOAuth();
+    if (!bundled.available || !bundled.googleClientId || !bundled.googleClientSecret) {
+      return { ok: false, error: "Built-in Google OAuth is not available in this build." };
     }
 
     const myOpGen = ++settingsOpGeneration;
     const prevConfig = activeConfig;
     const prevSupStatus = embeddedSupervisor?.getStatus() ?? null;
-    // Preserve existing saved Google OAuth credentials regardless of current mode (Local or Cloud).
-    const keepSavedOAuth = hasStoredLocalGoogleOAuth(prevConfig);
 
-    if (prevConfig?.localSecrets) {
+    if (configuredMode === "local" && prevConfig?.localSecrets) {
       let started;
       try {
         started = await ensureEmbeddedServer(
@@ -1966,11 +2400,118 @@ async function boot() {
             cronSecret: prevConfig.localSecrets.cronSecret,
             preferredPort:
               prevSupStatus?.port ?? prevConfig.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
-            googleClientId: keepSavedOAuth ? prevConfig.local.googleClientId : null,
-            googleClientSecret: keepSavedOAuth ? prevConfig.local.googleClientSecret : null,
+            googleClientId: bundled.googleClientId,
+            googleClientSecret: bundled.googleClientSecret,
+            googleOAuthClientType: "desktop",
           },
-          { restart: keepSavedOAuth && prevSupStatus?.hasGoogleOAuth !== true },
+          { restart: true },
         );
+      } catch (err) {
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to restart local server with built-in Google OAuth.",
+        };
+      }
+
+      if (!isSettingsOpActive(myOpGen)) {
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return { ok: false, cancelled: true, error: "Operation cancelled." };
+      }
+
+      const cleared = await clearLocalCustomOAuthConfig(
+        { preferredPort: started.port },
+        getStandaloneConfigOptions(),
+      );
+      if (!isSettingsOpActive(myOpGen)) {
+        if (prevConfig.local) {
+          await saveLocalModeConfig(
+            buildLocalRestoreInput(prevConfig),
+            getStandaloneConfigOptions(),
+          ).catch(() => {});
+        }
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return { ok: false, cancelled: true, error: "Operation cancelled." };
+      }
+      if (!cleared.ok || !cleared.config) {
+        await restorePreviousLocalServerState(prevSupStatus, prevConfig);
+        return {
+          ok: false,
+          error: cleared.reason ?? "Failed to clear custom Google OAuth configuration.",
+        };
+      }
+
+      activeConfig = cleared.config;
+      const nextValidated = validateAppUrl(started.origin);
+      if (nextValidated.origin !== validatedApp.origin) {
+        validatedApp = nextValidated;
+        store.setOrigin(nextValidated.origin);
+        await authenticateSession();
+      }
+      pushOnboardingState();
+      return { ok: true, state: buildOnboardingStatePayload() };
+    }
+
+    // Cloud or unconfigured mode: configuration-only change preserving current startup mode.
+    const cleared = await clearLocalCustomOAuthConfig({}, getStandaloneConfigOptions());
+    if (!isSettingsOpActive(myOpGen)) {
+      return { ok: false, cancelled: true, error: "Operation cancelled." };
+    }
+    if (!cleared.ok || !cleared.config) {
+      return {
+        ok: false,
+        error: cleared.reason ?? "Failed to clear custom Google OAuth configuration.",
+      };
+    }
+    activeConfig = cleared.config;
+    pushOnboardingState();
+    return { ok: true, state: buildOnboardingStatePayload() };
+  });
+
+  ipcMain.handle("davecal:onboarding-skip-oauth-local", async (event) => {
+    if (!isAuthorizedOnboardingIpc(event)) {
+      return { ok: false, error: "Unauthorized IPC sender." };
+    }
+
+    const myOpGen = ++settingsOpGeneration;
+    const prevConfig = activeConfig;
+    const prevOriginUrl = validatedApp.url;
+    const prevSupStatus = embeddedSupervisor?.getStatus() ?? null;
+    // otherwise fall back to bundled Desktop OAuth when available so "+ Add Account" works in 1 click.
+    const keepSavedOAuth = hasStoredLocalGoogleOAuth(prevConfig);
+    const bundled = getBundledOAuth();
+    const targetServerOAuth = keepSavedOAuth
+      ? {
+          googleClientId: prevConfig.local.googleClientId,
+          googleClientSecret: prevConfig.local.googleClientSecret,
+          googleOAuthClientType: "web",
+        }
+      : bundled.available
+        ? {
+            googleClientId: bundled.googleClientId,
+            googleClientSecret: bundled.googleClientSecret,
+            googleOAuthClientType: "desktop",
+          }
+        : {
+            googleClientId: null,
+            googleClientSecret: null,
+            googleOAuthClientType: null,
+          };
+
+    if (prevConfig?.localSecrets) {
+      let started;
+      try {
+        started = await ensureEmbeddedServer({
+          ownerSecret: prevConfig.localSecrets.ownerSecret,
+          envelopeKey: prevConfig.localSecrets.envelopeKey,
+          cronSecret: prevConfig.localSecrets.cronSecret,
+          preferredPort:
+            prevSupStatus?.port ?? prevConfig.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
+          ...targetServerOAuth,
+        });
       } catch (err) {
         await restorePreviousLocalServerState(prevSupStatus, prevConfig);
         return {
@@ -1999,6 +2540,7 @@ async function boot() {
         getStandaloneConfigOptions(),
       );
       if (!isSettingsOpActive(myOpGen)) {
+        await rollbackPersistedConfigAfterFailedTransition(prevConfig);
         await restorePreviousLocalServerState(prevSupStatus, prevConfig);
         return { ok: false, cancelled: true, error: "Operation cancelled." };
       }
@@ -2013,9 +2555,11 @@ async function boot() {
       const commitRes = await commitActiveConfig(saved.config, started.origin, {
         clearBrowserStorage: prevConfig.mode !== "local",
       });
-      return commitRes.ok
-        ? { ok: true }
-        : { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
+      if (!commitRes.ok) {
+        await restoreOnboardingAfterFailedLocalCommit(prevSupStatus, prevConfig, prevOriginUrl);
+        return { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
+      }
+      return { ok: true };
     }
 
     const saved = await saveLocalModeConfig(
@@ -2037,8 +2581,7 @@ async function boot() {
         envelopeKey: saved.config.localSecrets.envelopeKey,
         cronSecret: saved.config.localSecrets.cronSecret,
         preferredPort: saved.config.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
-        googleClientId: null,
-        googleClientSecret: null,
+        ...targetServerOAuth,
       });
     } catch (err) {
       await rollbackPersistedCloudIfAllowed(prevConfig);
@@ -2058,9 +2601,11 @@ async function boot() {
     const commitRes = await commitActiveConfig(saved.config, started.origin, {
       clearBrowserStorage: true,
     });
-    return commitRes.ok
-      ? { ok: true }
-      : { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
+    if (!commitRes.ok) {
+      await restoreOnboardingAfterFailedLocalCommit(prevSupStatus, prevConfig, prevOriginUrl);
+      return { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
+    }
+    return { ok: true };
   });
 
   ipcMain.handle("davecal:onboarding-verify-cloud", async (event, payload) => {
@@ -2100,7 +2645,7 @@ async function boot() {
       return { ok: false, error: probeRes.error ?? "Unable to verify cloud server." };
     }
 
-    // Save verified cloud config BEFORE stopping the running local server so any write failure
+    // Save verified cloud config before stopping the running local server so any write failure
     // leaves the working local calendar intact.
     const saved = await saveCloudModeConfig(
       {
@@ -2112,14 +2657,7 @@ async function boot() {
     if (!isSettingsOpActive(myOpGen)) {
       if (prevConfig?.mode === "local" && prevConfig.local) {
         await saveLocalModeConfig(
-          hasStoredLocalGoogleOAuth(prevConfig)
-            ? {
-                googleClientId: prevConfig.local.googleClientId,
-                googleClientSecret: prevConfig.local.googleClientSecret,
-                skipOAuth: false,
-                preferredPort: prevConfig.local.preferredPort,
-              }
-            : { skipOAuth: true, preferredPort: prevConfig.local.preferredPort },
+          buildLocalRestoreInput(prevConfig),
           getStandaloneConfigOptions(),
         ).catch(() => {});
       } else {
@@ -2139,14 +2677,7 @@ async function boot() {
       // Restore previous working config if persistent authentication/load failed.
       if (prevConfig?.ok && prevConfig.mode === "local" && prevConfig.local) {
         const restored = await saveLocalModeConfig(
-          hasStoredLocalGoogleOAuth(prevConfig)
-            ? {
-                googleClientId: prevConfig.local.googleClientId,
-                googleClientSecret: prevConfig.local.googleClientSecret,
-                skipOAuth: false,
-                preferredPort: prevConfig.local.preferredPort,
-              }
-            : { skipOAuth: true, preferredPort: prevConfig.local.preferredPort },
+          buildLocalRestoreInput(prevConfig),
           getStandaloneConfigOptions(),
         ).catch(() => null);
         if (restored?.ok && restored.config) {
@@ -2382,15 +2913,14 @@ async function boot() {
 
   if (configuredMode === "local" && activeConfig.localSecrets) {
     screenMode = "app";
-    const useOAuth = hasStoredLocalGoogleOAuth(activeConfig);
+    const effectiveOAuth = toServerOAuthArgs(getEffectiveLocalOAuth(activeConfig));
     try {
       const started = await ensureEmbeddedServer({
         ownerSecret: activeConfig.localSecrets.ownerSecret,
         envelopeKey: activeConfig.localSecrets.envelopeKey,
         cronSecret: activeConfig.localSecrets.cronSecret,
         preferredPort: activeConfig.local?.preferredPort ?? DEFAULT_PREFERRED_PORT,
-        googleClientId: useOAuth ? activeConfig.local.googleClientId : null,
-        googleClientSecret: useOAuth ? activeConfig.local.googleClientSecret : null,
+        ...effectiveOAuth,
       });
       validatedApp = validateAppUrl(started.origin);
       store.setOrigin(validatedApp.origin);

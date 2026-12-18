@@ -154,7 +154,7 @@ test("dual vault adapters target personal my.1password.com, keep secrets out of 
       secretVal,
     );
 
-    // Ensure secret values NEVER appeared in argv logs of either subprocess.
+    // Ensure secret values never appeared in argv logs of either subprocess.
     const opInvocations = readFileSync(opLog, "utf8");
     const secInvocations = readFileSync(secLog, "utf8");
     assert.ok(!opInvocations.includes(secretVal));
@@ -236,7 +236,7 @@ test("scripts/vault.ts CLI init reuses stored vault keys, backup-tokens works wi
     assert.ok(originalEnvelopeKey);
 
     // Seed account in real PGlite, then verify fresh shell (no env, no .env.local) preserves vault key on re-init
-    // and backup-tokens loads the stored key automatically without manual env export!
+    // and backup-tokens loads the stored key automatically without manual env export.
     await upsertConnectedGoogleAccount(db, {
       googleSub: "sub-cli-backup",
       email: "backup@gmail.com",
@@ -250,10 +250,10 @@ test("scripts/vault.ts CLI init reuses stored vault keys, backup-tokens works wi
     delete process.env.DAVECAL_OWNER_SECRET;
     delete process.env.CRON_SECRET;
 
-    // backup-tokens works directly from Keychain/1Password without env or .env.local!
+    // backup-tokens works directly from Keychain/1Password without env or .env.local.
     assert.equal(await runVaultCli(["backup-tokens"]), 0);
 
-    // init in fresh checkout reuses existing vault keys instead of overwriting DAVECAL_ENVELOPE_KEY!
+    // init in fresh checkout reuses existing vault keys instead of overwriting DAVECAL_ENVELOPE_KEY.
     assert.equal(await runVaultCli(["init"]), 0);
     const envAfterReinit = readFileSync(path.join(dir, ".env.local"), "utf8");
     assert.equal(
@@ -390,7 +390,7 @@ test("vault init --env-only works from 0644 .env.example without vault CLIs, enf
     assert.equal(wiredMap.get("DAVECAL_APP_ORIGIN"), "http://localhost:3141");
     assert.equal(wiredMap.get("GOOGLE_CLIENT_ID"), "local-client-id.example");
 
-    // Attempting to rebind destination origin without rotating/forcing is rejected!
+    // Attempting to rebind destination origin without rotating/forcing is rejected.
     await assert.rejects(
       () =>
         provisionGoogleOAuth({
@@ -429,7 +429,7 @@ test("vault init --env-only works from 0644 .env.example without vault CLIs, enf
       vercelWrites.find((w) => w.key === "DAVECAL_APP_ORIGIN")?.value,
       "https://calendar.example.com",
     );
-    // Local .env.local retains http://localhost:3141 untouched!
+    // Local .env.local retains http://localhost:3141 untouched.
     assert.equal(parseEnvFile(readFileSync(envPath, "utf8")).get("DAVECAL_APP_URL"), "http://localhost:3141");
 
     // Denied/timed-out Keychain lookup during local vault provisioning aborts immediately without mutating .env.local.

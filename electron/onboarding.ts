@@ -91,7 +91,7 @@ export function validateOnboardingAppUrl(rawUrl: string): ValidatedUrl {
   if (parsed.protocol === "https:") {
     // HTTPS allowed for all hosts.
   } else if (parsed.protocol === "http:" && loopback) {
-    // HTTP allowed strictly for loopback.
+    // HTTP allowed only for loopback.
   } else {
     throw new Error("Server URL must use https:// (http:// is allowed only for localhost).");
   }

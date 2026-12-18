@@ -14,6 +14,7 @@ import {
   getGoogleOAuthClientConfig,
   MissingRefreshTokenError,
   upsertConnectedGoogleAccount,
+  verifyRetainedRefreshTokenForAccount,
 } from "../../../../../server/google/oauth";
 import { syncAccount } from "../../../../../server/sync/engine";
 import { bestEffortBackupRefreshToken } from "../../../../../server/vault";
@@ -91,18 +92,33 @@ export async function GET(request: Request): Promise<NextResponse> {
     });
     const profile = await fetchGoogleUserInfo(tokens.access_token);
     const db = await getDb();
+    let effectiveRefreshToken = tokens.refresh_token ?? null;
+    if (!effectiveRefreshToken) {
+      // Validate any retained refresh token before committing account updates so a rejected
+      // token from a previous OAuth client never clears sync_error or mutates token_version.
+      const verified = await verifyRetainedRefreshTokenForAccount(db, {
+        googleSub: profile.sub,
+        email: profile.email,
+        clientId,
+        clientSecret,
+      });
+      if (verified.rotatedRefreshToken) {
+        effectiveRefreshToken = verified.rotatedRefreshToken;
+      }
+    }
+
     const { account } = await upsertConnectedGoogleAccount(db, {
       googleSub: profile.sub,
       email: profile.email,
       displayName: profile.name ?? profile.email,
-      refreshToken: tokens.refresh_token,
+      refreshToken: effectiveRefreshToken,
       accessToken: tokens.access_token,
       expiresInSeconds: tokens.expires_in,
       scope: tokens.scope,
     });
 
-    if (tokens.refresh_token) {
-      await bestEffortBackupRefreshToken(profile.email, tokens.refresh_token).catch(() => {});
+    if (effectiveRefreshToken) {
+      await bestEffortBackupRefreshToken(profile.email, effectiveRefreshToken).catch(() => {});
     }
 
     await syncAccount(db, account.id).catch(() => {});

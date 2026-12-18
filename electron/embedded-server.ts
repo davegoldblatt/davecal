@@ -88,6 +88,7 @@ export interface EmbeddedServerRuntimeConfig {
   preferredPort?: number;
   googleClientId?: string | null;
   googleClientSecret?: string | null;
+  googleOAuthClientType?: "desktop" | "web" | null;
 }
 
 export interface EmbeddedServerSupervisorOptions extends EmbeddedServerRuntimeConfig {
@@ -159,6 +160,7 @@ interface BuildEnvParams {
   cronSecret: string;
   googleClientId?: string | null;
   googleClientSecret?: string | null;
+  googleOAuthClientType?: "desktop" | "web" | null;
 }
 
 export function resolveDefaultStandaloneDir(options: {
@@ -229,6 +231,9 @@ export function buildEmbeddedServerEnv(params: BuildEnvParams): Record<string, s
   if (clientId && clientSecret) {
     childEnv.GOOGLE_CLIENT_ID = clientId;
     childEnv.GOOGLE_CLIENT_SECRET = clientSecret;
+    if (params.googleOAuthClientType === "desktop") {
+      childEnv.DAVECAL_GOOGLE_OAUTH_CLIENT_TYPE = "desktop";
+    }
   }
 
   return childEnv;
@@ -366,6 +371,7 @@ function normalizeRuntimeConfig(
   preferredPort: number;
   googleClientId: string | null;
   googleClientSecret: string | null;
+  googleOAuthClientType: "desktop" | "web" | null;
   hasGoogleOAuth: boolean;
 } {
   const standaloneDir = path.resolve((override?.standaloneDir ?? base.standaloneDir).trim());
@@ -414,6 +420,18 @@ function normalizeRuntimeConfig(
     (override && "googleClientSecret" in override
       ? override.googleClientSecret
       : base.googleClientSecret)?.trim() || null;
+  const rawClientType =
+    override && "googleOAuthClientType" in override
+      ? override.googleOAuthClientType
+      : base.googleOAuthClientType;
+  const googleOAuthClientType: "desktop" | "web" | null =
+    googleClientId && googleClientSecret
+      ? rawClientType === "desktop"
+        ? "desktop"
+        : rawClientType === "web"
+          ? "web"
+          : null
+      : null;
 
   return {
     standaloneDir,
@@ -426,6 +444,7 @@ function normalizeRuntimeConfig(
     preferredPort,
     googleClientId,
     googleClientSecret,
+    googleOAuthClientType,
     hasGoogleOAuth: Boolean(googleClientId && googleClientSecret),
   };
 }
@@ -443,7 +462,8 @@ function isSameRuntimeConfig(
     a.cronSecret === b.cronSecret &&
     a.preferredPort === b.preferredPort &&
     a.googleClientId === b.googleClientId &&
-    a.googleClientSecret === b.googleClientSecret
+    a.googleClientSecret === b.googleClientSecret &&
+    a.googleOAuthClientType === b.googleOAuthClientType
   );
 }
 
@@ -482,6 +502,7 @@ export function createEmbeddedServerSupervisor(
     preferredPort: options.preferredPort ?? DEFAULT_PREFERRED_PORT,
     googleClientId: options.googleClientId ?? null,
     googleClientSecret: options.googleClientSecret ?? null,
+    googleOAuthClientType: options.googleOAuthClientType ?? null,
   };
 
   let state: EmbeddedServerState = "stopped";
@@ -577,6 +598,7 @@ export function createEmbeddedServerSupervisor(
       cronSecret: cfg.cronSecret,
       googleClientId: cfg.googleClientId,
       googleClientSecret: cfg.googleClientSecret,
+      googleOAuthClientType: cfg.googleOAuthClientType,
     });
 
     const child = spawn(nodeExecPath, ["-e", PARENT_WATCH_BOOTSTRAP, cfg.serverScriptPath], {

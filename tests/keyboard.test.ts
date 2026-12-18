@@ -254,7 +254,7 @@ test("j/k focus never arms RSVP, while selected event routes y/n/m to exact part
     ],
   });
 
-  // Grid focus via j/k does NOT trigger RSVP on y/n/m (`m` stays month view).
+  // Grid focus via j/k does not trigger RSVP on y/n/m (`m` stays month view).
   const focusedOnlyCtx = makeContext({
     visibleEvents: [sharedEvent],
     allEvents: [sharedEvent],

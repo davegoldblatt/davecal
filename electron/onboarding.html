@@ -446,6 +446,92 @@
         color: var(--dim);
         text-align: center;
       }
+
+      .hero-box {
+        background: linear-gradient(180deg, rgba(37, 99, 235, 0.12), rgba(22, 27, 41, 0.92));
+        border: 1px solid rgba(96, 165, 250, 0.28);
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 14px;
+      }
+
+      .hero-title {
+        margin: 8px 0 4px;
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .hero-desc {
+        margin: 0;
+        font-size: 12.5px;
+        color: var(--muted);
+        line-height: 1.5;
+      }
+
+      .custom-oauth-details {
+        border: 1px solid var(--border);
+        border-radius: 11px;
+        background: rgba(255, 255, 255, 0.02);
+        padding: 10px 12px;
+      }
+
+      .custom-oauth-details > summary {
+        list-style: none;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 600;
+        color: #d1d5db;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        user-select: none;
+        -webkit-app-region: no-drag;
+      }
+
+      .custom-oauth-details > summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .custom-oauth-details > summary::after {
+        content: "▸";
+        color: var(--muted);
+        font-size: 12px;
+        transition: transform 120ms ease;
+      }
+
+      .custom-oauth-details[open] > summary::after {
+        transform: rotate(90deg);
+      }
+
+      .custom-oauth-body {
+        margin-top: 12px;
+      }
+
+      .custom-oauth-details.always-open {
+        border: none;
+        background: transparent;
+        padding: 0;
+      }
+
+      .custom-oauth-details.always-open > summary {
+        display: none;
+      }
+
+      .custom-oauth-details.always-open .custom-oauth-body {
+        margin-top: 0;
+      }
+
+      .btn-danger-ghost {
+        background: transparent;
+        border-color: rgba(248, 113, 113, 0.35);
+        color: #fca5a5;
+      }
+
+      .btn-danger-ghost:hover:not(:disabled) {
+        background: rgba(248, 113, 113, 0.1);
+        color: #fecaca;
+      }
     </style>
   </head>
   <body>
@@ -459,7 +545,7 @@
               <h1 id="setup-heading">davecal</h1>
             </div>
             <p id="setup-subtitle" class="subtitle">
-              Choose how davecal runs on this Mac. Run 100% locally with zero cloud or connect to your hosted server.
+              Keep everything local on this Mac, or connect to your own server.
             </p>
           </div>
           <button
@@ -506,7 +592,7 @@
         <!-- TAB 1: LOCAL STANDALONE -->
         <div id="panel-local" class="panel" role="tabpanel" aria-labelledby="tab-local">
           <div class="badges">
-            <span class="badge badge-ok" title="Embedded PostgreSQL storage with auto-encrypted local secrets">
+            <span class="badge badge-ok" title="Local database folder on this Mac">
               <span class="dot-status ready" aria-hidden="true"></span>
               <span id="pglite-path-label" class="badge-code">~/Library/Application Support/davecal/pglite</span>
             </span>
@@ -519,85 +605,129 @@
             </span>
           </div>
 
-          <div class="box">
-            <div class="box-label-row">
-              <label class="field-label" for="redirect-uri-input" style="margin-bottom: 0">
-                Authorized redirect URI
-              </label>
-              <button id="open-gcloud-btn" class="link-btn" type="button">
-                Open Google Cloud Console ↗
+          <div id="bundled-oauth-hero" class="hero-box" hidden>
+            <div class="badges" style="margin-bottom: 6px">
+              <span class="badge badge-ok">
+                <span class="dot-status ready" aria-hidden="true"></span>
+                <span>Ready to connect</span>
+              </span>
+            </div>
+            <h2 class="hero-title">Connect your Google accounts</h2>
+            <p class="hero-desc">
+              Events and tokens stay on your Mac. Connect personal Gmail and work Google Workspace accounts in one place.
+            </p>
+            <div class="actions" style="margin-top: 12px">
+              <button id="local-connect-bundled-btn" class="btn btn-primary" type="button">
+                Connect Google Calendar
+              </button>
+              <button id="local-skip-bundled-btn" class="btn btn-secondary" type="button">
+                Open Empty Calendar
               </button>
             </div>
-            <div class="uri-row">
-              <input
-                id="redirect-uri-input"
-                class="uri-input"
-                type="text"
-                readonly
-                value="http://localhost:3141/api/accounts/oauth/callback"
-                aria-label="Authorized redirect URI"
-              />
-              <button id="copy-redirect-btn" class="btn btn-secondary btn-small" type="button">
-                Copy
-              </button>
-            </div>
-            <ol class="steps">
-              <li>Enable <strong>Google Calendar API</strong> in your Google Cloud project.</li>
-              <li>Under <strong>Google Auth Platform → Audience</strong>, add your Google email(s) under <strong>Test Users</strong>.</li>
-              <li>Create a <strong>Web application</strong> OAuth Client with the Redirect URI above, then paste the ID &amp; Secret below.</li>
-            </ol>
           </div>
 
-          <form id="local-form" novalidate>
-            <div class="field">
-              <label class="field-label" for="google-client-id">GOOGLE_CLIENT_ID</label>
-              <input
-                id="google-client-id"
-                name="googleClientId"
-                class="text-input mono"
-                type="text"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="your-client-id.apps.googleusercontent.com"
-              />
-            </div>
-
-            <div class="field">
-              <label class="field-label" for="google-client-secret">GOOGLE_CLIENT_SECRET</label>
-              <div class="input-wrap">
-                <input
-                  id="google-client-secret"
-                  name="googleClientSecret"
-                  class="text-input mono with-toggle"
-                  type="password"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="Paste your Google OAuth Client Secret"
-                />
-                <button
-                  id="toggle-google-secret"
-                  class="toggle-btn"
-                  type="button"
-                  aria-label="Show Google Client Secret"
-                  aria-pressed="false"
-                >
-                  Show
-                </button>
+          <details id="custom-oauth-details" class="custom-oauth-details always-open" open>
+            <summary id="custom-oauth-summary">
+              Use your own Google OAuth client
+            </summary>
+            <div class="custom-oauth-body">
+              <div id="custom-oauth-active-box" class="box" hidden>
+                <div class="box-label-row" style="margin-bottom: 4px">
+                  <span class="field-label" style="margin-bottom: 0">Custom Google Cloud OAuth active</span>
+                  <button
+                    id="clear-custom-oauth-btn"
+                    class="btn btn-danger-ghost btn-small"
+                    type="button"
+                  >
+                    Clear Custom OAuth &amp; Use Built-In Default
+                  </button>
+                </div>
+                <p class="hint" style="margin-top: 2px">
+                  Switching between a custom OAuth client and the built-in default preserves your local calendar data, but previously connected Google accounts will need to be reconnected.
+                </p>
               </div>
-              <p id="local-secret-hint" class="hint">
-                Stored locally in macOS Keychain (with auto-generated local encryption keys). Never sent anywhere except Google OAuth.
-              </p>
-            </div>
 
-            <div class="actions">
-              <button id="local-save-connect-btn" class="btn btn-primary" type="submit">
-                Save &amp; Connect Google Calendar
-              </button>
-              <button id="local-skip-btn" class="btn btn-secondary" type="button">
-                Skip OAuth for Now — Open Empty Local Calendar
-              </button>
+              <div class="box">
+                <div class="box-label-row">
+                  <label class="field-label" for="redirect-uri-input" style="margin-bottom: 0">
+                    Authorized redirect URI
+                  </label>
+                  <button id="open-gcloud-btn" class="link-btn" type="button">
+                    Open Google Cloud Console ↗
+                  </button>
+                </div>
+                <div class="uri-row">
+                  <input
+                    id="redirect-uri-input"
+                    class="uri-input"
+                    type="text"
+                    readonly
+                    value="http://localhost:3141/api/accounts/oauth/callback"
+                    aria-label="Authorized redirect URI"
+                  />
+                  <button id="copy-redirect-btn" class="btn btn-secondary btn-small" type="button">
+                    Copy
+                  </button>
+                </div>
+                <ol class="steps">
+                  <li>Enable <strong>Google Calendar API</strong> in your Google Cloud project.</li>
+                  <li>Under <strong>Google Auth Platform → Audience</strong>, add your Google email(s) under <strong>Test Users</strong>.</li>
+                  <li>Create a <strong>Web application</strong> OAuth Client with the Redirect URI above, then paste the ID &amp; Secret below.</li>
+                </ol>
+              </div>
+
+              <form id="local-form" novalidate>
+                <div class="field">
+                  <label class="field-label" for="google-client-id">GOOGLE_CLIENT_ID</label>
+                  <input
+                    id="google-client-id"
+                    name="googleClientId"
+                    class="text-input mono"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="your-client-id.apps.googleusercontent.com"
+                  />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="google-client-secret">GOOGLE_CLIENT_SECRET</label>
+                  <div class="input-wrap">
+                    <input
+                      id="google-client-secret"
+                      name="googleClientSecret"
+                      class="text-input mono with-toggle"
+                      type="password"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="Paste your Google OAuth Client Secret"
+                    />
+                    <button
+                      id="toggle-google-secret"
+                      class="toggle-btn"
+                      type="button"
+                      aria-label="Show Google Client Secret"
+                      aria-pressed="false"
+                    >
+                      Show
+                    </button>
+                  </div>
+                  <p id="local-secret-hint" class="hint">
+                    Stored locally in macOS Keychain (with auto-generated local encryption keys). Never sent anywhere except Google OAuth.
+                  </p>
+                </div>
+
+                <div class="actions">
+                  <button id="local-save-connect-btn" class="btn btn-primary" type="submit">
+                    Save &amp; Connect Google Calendar
+                  </button>
+                  <button id="local-skip-btn" class="btn btn-secondary" type="button">
+                    Skip OAuth for Now — Open Empty Local Calendar
+                  </button>
+                </div>
+              </form>
             </div>
-          </form>
+          </details>
         </div>
 
         <!-- TAB 2: CLOUD URL -->

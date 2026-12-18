@@ -1275,6 +1275,10 @@ export class DesktopCalendarStore {
     return this.soloAccountId;
   }
 
+  getAccounts(): AccountRecord[] {
+    return Array.from(this.accounts.values());
+  }
+
   setOrigin(nextOrigin: string): void {
     if (this.origin === nextOrigin) return;
     this.origin = nextOrigin;

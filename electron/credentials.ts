@@ -151,7 +151,7 @@ export function validateAppUrl(rawUrl: string): ValidatedAppUrl {
   if (parsed.protocol === "https:") {
     // Allowed for all valid hosts.
   } else if (parsed.protocol === "http:" && loopback) {
-    // Loopback http is allowed strictly for local development servers.
+    // Loopback http is allowed only for local development servers.
   } else {
     throw new Error(
       `App URL must use https:// (http:// is allowed only for loopback): ${parsed.origin}`,

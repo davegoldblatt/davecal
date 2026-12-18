@@ -2055,7 +2055,7 @@ export async function deleteCalendarEvent(
     });
   }
 
-  // Guard: single-event delete must never target a recurring master ID directly
+  // single-event delete must never target a recurring master ID directly
   if (row.recurring_event_id && row.google_event_id === row.recurring_event_id) {
     throw new WritebackError(
       400,

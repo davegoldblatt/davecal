@@ -696,7 +696,7 @@ test("Edit Event attendee management adds/removes guests, auto-commits pending i
       invalid: [],
     });
 
-    // Malformed text left in attendeeInput fails closed instead of silently dropping
+    // Malformed text left in attendeeInput rejects safely instead of silently dropping
     const badPending = buildChangedUpdatePayload(
       { ...form, attendeeInput: "broken-email@" },
       tz,
@@ -974,7 +974,7 @@ test("updating an event propagates immediately across all subscribed mirrors of 
       },
     );
 
-    // All 5 rows (primary + 3 mirrors of alex.personal@gmail.com + 1 duplicate on Work primary) moved to Dec 19!
+    // All 5 rows (primary + 3 mirrors of alex.personal@gmail.com + 1 duplicate on Work primary) moved to Dec 19.
     assert.equal(result.updatedEvents.length, 5);
     assert.equal(patchedUrls.length, 2); // Patched alex.personal@gmail.com AND alex@acme.example
 
@@ -990,7 +990,7 @@ test("updating an event propagates immediately across all subscribed mirrors of 
     for (const r of movedRows.rows) {
       assert.equal(r.start_iso, "2026-12-19T20:00:00.000Z");
       if (r.sub_calendar_id === "cal-v-sub") {
-        // freeBusyReader mirror moved to Dec 19 while keeping "(No title)" privacy!
+        // freeBusyReader mirror moved to Dec 19 while keeping "(No title)" privacy.
         assert.equal(r.title, "(No title)");
       } else {
         assert.equal(r.title, "Pet Vet Checkup");

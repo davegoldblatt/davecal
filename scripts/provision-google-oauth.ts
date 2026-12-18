@@ -199,7 +199,7 @@ export async function provisionGoogleOAuth(options: {
     DAVECAL_APP_ORIGIN: target.origin,
   };
 
-  // Write Keychain/1Password BEFORE .env.local so a failed Keychain write never leaves .env.local half-retargeted.
+  // Write Keychain/1Password before .env.local so a failed Keychain write never leaves .env.local half-retargeted.
   if (parsed.syncVault) {
     const vaultRes = await setDualVaultSecrets(payload, options.vaultOptions);
     if (!vaultRes.keychainOk) throw new Error(`Keychain sync failed: ${vaultRes.errors.join("; ")}`);

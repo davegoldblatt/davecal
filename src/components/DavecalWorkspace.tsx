@@ -86,7 +86,7 @@ interface DavecalDesktopBridge {
   openExternalMeeting?: (url: string) => Promise<{ ok?: boolean; error?: string } | unknown>;
   startGoogleOAuth?: (startPath: string) => Promise<{ ok?: boolean; error?: string } | unknown>;
   onFocusEvent?: (callback: (eventId: string) => void) => () => void;
-  onRefreshRequested?: (callback: () => void) => () => void;
+  onRefreshRequested?: (callback: (options?: { pullOnly?: boolean }) => void) => () => void;
 }
 
 declare global {
@@ -322,7 +322,7 @@ export function DavecalWorkspace() {
     ],
   );
 
-  // Strictly the events visible inside the active rendered horizon (`Day`, `N-Day`, `Week`, `Month`)
+  // Only the events visible inside the active rendered horizon (`Day`, `N-Day`, `Week`, `Month`)
   const horizonVisibleEvents = useMemo(
     () => filterEventsForActiveHorizon(mergedEvents, activeRange),
     [mergedEvents, activeRange],
@@ -393,7 +393,7 @@ export function DavecalWorkspace() {
     setEditAttendeeHighlight(0);
   }, [editAttendeeQuery]);
 
-  // Sync renderer state (including authRequired lock signal!) to Electron BEFORE redirecting on 401
+  // Sync renderer state (including authRequired lock signal) to Electron before redirecting on 401
   const docIdRef = useRef<string>("");
   const revRef = useRef<number>(0);
   useEffect(() => {
@@ -487,8 +487,12 @@ export function DavecalWorkspace() {
     if (typeof window === "undefined" || !window.davecalDesktop) {
       return;
     }
-    const unsubRefresh = window.davecalDesktop.onRefreshRequested?.(() => {
-      void cache.syncNow(true);
+    const unsubRefresh = window.davecalDesktop.onRefreshRequested?.((options) => {
+      if (options && typeof options === "object" && options.pullOnly === true) {
+        void cache.pullDeltas();
+      } else {
+        void cache.syncNow(true);
+      }
     });
     const unsubFocus = window.davecalDesktop.onFocusEvent?.((targetId) => {
       const matchesTarget = (ev: MergedCalendarEvent) =>
@@ -804,7 +808,7 @@ export function DavecalWorkspace() {
         } else {
           showToast(`Failed to create "${request.title || "event"}": ${message}`, "error");
         }
-        // Rethrow so QuickCreateBar keeps the draft open and surfaces the error inline!
+        // Rethrow so QuickCreateBar keeps the draft open and surfaces the error inline.
         throw err instanceof Error ? err : new Error(message);
       } finally {
         if (quickCreateEpochRef.current === submitEpoch) {
@@ -878,7 +882,7 @@ export function DavecalWorkspace() {
     [cache, showToast],
   );
 
-  // Open Edit Modal: loads strictly from target account's raw CalendarEventRecord, fail-closed on disappeared copy
+  // Open Edit Modal: loads only from target account's raw CalendarEventRecord, abort safely on disappeared copy
   const handleOpenEdit = useCallback(
     (
       event: MergedCalendarEvent,
@@ -943,7 +947,7 @@ export function DavecalWorkspace() {
       const submitEpoch = editModal.modalEpoch;
       setEditSubmitting(true);
 
-      // Always read the latest cached record at submit time so retries after a 409 refresh carry the fresh etag!
+      // Always read the latest cached record at submit time so retries after a 409 refresh carry the fresh etag.
       const liveExisting = cache.events.find((ev) => ev.id === editModal.eventId) ?? null;
       const nowIso = new Date().toISOString();
       const buildProjectedRecord = (
@@ -1108,7 +1112,7 @@ export function DavecalWorkspace() {
     [cache, editModal, primaryTimeZone, showToast],
   );
 
-  // Delete Event handler: fail-closed if pinned participation copy disappeared on sync!
+  // Delete Event handler: abort safely if pinned participation copy disappeared on sync.
   const handleDeleteEvent = useCallback(
     async (
       event: MergedCalendarEvent,
@@ -1259,7 +1263,7 @@ export function DavecalWorkspace() {
     nDays,
     anchorDate,
     timeZone: primaryTimeZone,
-    // Strictly pass events visible in the active grid horizon so j/k/y/n/m/Delete never hit off-screen weeks!
+    // Only pass events visible in the active grid horizon so j/k/y/n/m/Delete never hit off-screen weeks.
     visibleEvents: horizonVisibleEvents,
     accounts: controls.orderedAccounts,
     focusedMergeKey,

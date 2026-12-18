@@ -214,7 +214,7 @@ test("EventPopover targets exact sub-calendar participation copy and dispatches 
     { eventId: "evt-work-team", subCalId: "cal-work-team", status: "tentative" },
   ]);
 
-  // Shift+M and repeat keyholds must NOT dispatch RSVP actions.
+  // Shift+M and repeat keyholds must not dispatch RSVP actions.
   const shiftM = dispatchPopoverKeyAction({
     key: "M",
     shiftKey: true,
@@ -238,7 +238,7 @@ test("EventPopover targets exact sub-calendar participation copy and dispatches 
   assert.equal(repeatedY, false);
   assert.equal(rsvpCalls.length, 1);
 
-  // Disappearing selected copy fails closed (returns null, blocks Delete, shows warning).
+  // Disappearing selected copy rejects safely (returns null, blocks Delete, shows warning).
   const refreshedWithoutSecondCopy = makeMultiAccountEvent({
     participations: sharedEvent.participations.slice(0, 2),
   });

@@ -35,6 +35,12 @@ if (process.isMainFrame) {
       saveLocalAndConnect(payload) {
         return ipcRenderer.invoke("davecal:onboarding-save-local-and-connect", payload);
       },
+      connectBundledLocal() {
+        return ipcRenderer.invoke("davecal:onboarding-connect-bundled-local");
+      },
+      clearCustomOAuth() {
+        return ipcRenderer.invoke("davecal:onboarding-clear-custom-oauth");
+      },
       skipOAuthLocal() {
         return ipcRenderer.invoke("davecal:onboarding-skip-oauth-local");
       },
@@ -103,8 +109,8 @@ if (process.isMainFrame) {
         if (typeof callback !== "function") {
           return () => {};
         }
-        const listener = () => {
-          callback();
+        const listener = (_event, options) => {
+          callback(options);
         };
         ipcRenderer.on("davecal:refresh-requested", listener);
         return () => {

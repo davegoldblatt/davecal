@@ -96,6 +96,7 @@ export interface SaveLocalModeInput {
   googleClientId?: string | null;
   googleClientSecret?: string | null;
   skipOAuth?: boolean;
+  useBundledOAuth?: boolean;
   preferredPort?: number;
 }
 
@@ -1054,6 +1055,7 @@ export async function saveLocalModeConfig(
   let validatedClientId: string | null = null;
   let validatedClientSecret: string | null = null;
   let skipOAuth = Boolean(input.skipOAuth);
+  const useBundledOAuth = Boolean(input.useBundledOAuth);
 
   try {
     if (input.preferredPort !== undefined) {
@@ -1063,9 +1065,12 @@ export async function saveLocalModeConfig(
     const rawSecret =
       typeof input.googleClientSecret === "string" ? input.googleClientSecret.trim() : "";
 
-    if (skipOAuth && !rawId && !rawSecret) {
+    if ((skipOAuth || useBundledOAuth) && !rawId && !rawSecret) {
       validatedClientId = null;
       validatedClientSecret = null;
+      if (useBundledOAuth) {
+        skipOAuth = false;
+      }
     } else if (!rawId && !rawSecret) {
       throw new Error(
         "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required unless skipOAuth is enabled.",
@@ -1118,6 +1123,193 @@ export async function saveLocalModeConfig(
         skipOAuth,
         preferredPort: validatedPort ?? basePort,
       },
+      cloud: preservedCloud,
+    };
+
+    const preferredBackend = existing.status === "found" ? existing.backend : "initial";
+    const requireSealedFile = existing.status === "found" && existing.sealedFile;
+    const persisted = await persistAuthoritativeConfig(
+      creds,
+      nextStored,
+      preferredBackend,
+      options,
+      effectiveEnv,
+      service,
+      requireSealedFile,
+    );
+    if (!persisted.ok) {
+      return {
+        ok: false,
+        status: persisted.status,
+        storageBackend: persisted.backend,
+        recoveryRequired: true,
+        reason: persisted.detail,
+        config: null,
+      };
+    }
+
+    const source = persisted.backend === "file" ? "standalone-file" : "standalone-keychain";
+    return {
+      ok: true,
+      status: "ok",
+      storageBackend: persisted.backend,
+      recoveryRequired: false,
+      reason: null,
+      config: toResolvedFromStored(nextStored, source, persisted.backend, null),
+    };
+  });
+}
+
+export async function clearLocalCustomOAuthConfig(
+  input: { preferredPort?: number } = {},
+  options: StandaloneConfigOptions = {},
+): Promise<SaveStandaloneConfigResult> {
+  const creds = await loadCredentialsModule();
+  const effectiveEnv = creds.resolveEffectiveDesktopEnv({
+    baseEnv: options.env ?? process.env,
+    dotEnvPath: options.dotEnvPath,
+  });
+  const service = creds.resolveKeychainService({
+    service: options.service,
+    env: effectiveEnv,
+  });
+  const queueKey = service;
+
+  let validatedPort: number | undefined;
+  try {
+    if (input.preferredPort !== undefined) {
+      validatedPort = validatePort(input.preferredPort);
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      status: "error",
+      storageBackend: "none",
+      recoveryRequired: false,
+      reason: err instanceof Error ? err.message : "Invalid local port.",
+      config: null,
+    };
+  }
+
+  return enqueueSerialized(queueKey, async () => {
+    const existing = await loadAuthoritativeStateForMutation(creds, options, effectiveEnv, service);
+    if (existing.status === "recovery") {
+      return {
+        ok: false,
+        status: existing.vaultStatus,
+        storageBackend: existing.backend,
+        recoveryRequired: true,
+        reason: existing.reason,
+        config: null,
+      };
+    }
+
+    const baseSecrets =
+      existing.status === "found" ? existing.config.localSecrets : generateLocalSecrets();
+    const baseMode: DesktopMode =
+      existing.status === "found"
+        ? existing.config.mode
+        : existing.legacyCloud
+          ? "cloud"
+          : "unconfigured";
+    const basePort =
+      existing.status === "found" ? existing.config.local.preferredPort : DEFAULT_LOCAL_PORT;
+    const preservedCloud =
+      existing.status === "found" ? existing.config.cloud : existing.legacyCloud;
+
+    const nextStored: StoredStandaloneConfigV1 = {
+      version: 1,
+      mode: baseMode,
+      localSecrets: baseSecrets,
+      local: {
+        googleClientId: null,
+        googleClientSecret: null,
+        skipOAuth: false,
+        preferredPort: validatedPort ?? basePort,
+      },
+      cloud: preservedCloud,
+    };
+
+    const preferredBackend = existing.status === "found" ? existing.backend : "initial";
+    const requireSealedFile = existing.status === "found" && existing.sealedFile;
+    const persisted = await persistAuthoritativeConfig(
+      creds,
+      nextStored,
+      preferredBackend,
+      options,
+      effectiveEnv,
+      service,
+      requireSealedFile,
+    );
+    if (!persisted.ok) {
+      return {
+        ok: false,
+        status: persisted.status,
+        storageBackend: persisted.backend,
+        recoveryRequired: true,
+        reason: persisted.detail,
+        config: null,
+      };
+    }
+
+    const source = persisted.backend === "file" ? "standalone-file" : "standalone-keychain";
+    return {
+      ok: true,
+      status: "ok",
+      storageBackend: persisted.backend,
+      recoveryRequired: false,
+      reason: null,
+      config: toResolvedFromStored(nextStored, source, persisted.backend, null),
+    };
+  });
+}
+
+export async function restoreUnconfiguredModeConfig(
+  options: StandaloneConfigOptions = {},
+): Promise<SaveStandaloneConfigResult> {
+  const creds = await loadCredentialsModule();
+  const effectiveEnv = creds.resolveEffectiveDesktopEnv({
+    baseEnv: options.env ?? process.env,
+    dotEnvPath: options.dotEnvPath,
+  });
+  const service = creds.resolveKeychainService({
+    service: options.service,
+    env: effectiveEnv,
+  });
+  const queueKey = service;
+
+  return enqueueSerialized(queueKey, async () => {
+    const existing = await loadAuthoritativeStateForMutation(creds, options, effectiveEnv, service);
+    if (existing.status === "recovery") {
+      return {
+        ok: false,
+        status: existing.vaultStatus,
+        storageBackend: existing.backend,
+        recoveryRequired: true,
+        reason: existing.reason,
+        config: null,
+      };
+    }
+
+    const baseSecrets =
+      existing.status === "found" ? existing.config.localSecrets : generateLocalSecrets();
+    const baseLocal: LocalModeConfig =
+      existing.status === "found"
+        ? existing.config.local
+        : {
+            googleClientId: null,
+            googleClientSecret: null,
+            skipOAuth: false,
+            preferredPort: DEFAULT_LOCAL_PORT,
+          };
+    const preservedCloud =
+      existing.status === "found" ? existing.config.cloud : existing.legacyCloud;
+
+    const nextStored: StoredStandaloneConfigV1 = {
+      version: 1,
+      mode: "unconfigured",
+      localSecrets: baseSecrets,
+      local: baseLocal,
       cloud: preservedCloud,
     };
 

@@ -51,7 +51,7 @@ test("middleware and route handlers enforce owner auth, Bearer precedence, CSRF 
     const mwApi = await middleware(new NextRequest("http://localhost:3141/api/bootstrap"));
     assert.equal(mwApi.status, 401);
 
-    // 3. Missing owner secret fails closed.
+    // 3. Missing owner secret rejects safely.
     delete process.env.DAVECAL_OWNER_SECRET;
     const mwNoSecret = await middleware(new NextRequest("http://localhost:3141/api/bootstrap"));
     assert.equal(mwNoSecret.status, 503);
@@ -160,7 +160,7 @@ test("middleware and route handlers enforce owner auth, Bearer precedence, CSRF 
     assert.equal(mwRejectedCallback.status, 401);
     assert.match(mwRejectedCallback.headers.get("set-cookie") ?? "", /davecal_oauth_state=;/);
 
-    // Callback with DIFFERENT browser session sid must reject state and clear state cookie.
+    // Callback with different browser session sid must reject state and clear state cookie.
     const otherSession = await signSessionToken(process.env.DAVECAL_OWNER_SECRET);
     const wrongSessionCallback = await oauthCallbackGet(
       new Request(

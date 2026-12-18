@@ -180,7 +180,7 @@ function computeTimedDaySlice(
     }
   }
 
-  // Compute the actual visible interval BEFORE packing so upward-shifted late-night cards
+  // Compute the actual visible interval before packing so upward-shifted late-night cards
   // (e.g. 23:55-23:59 expanded to 15m -> 23:45-24:00) collide cleanly with earlier neighbors.
   const rawDuration = Math.max(0, endMinutes - startMinutes);
   const clampedMinVisual = Math.min(1440, Math.max(1, minVisualMinutes));

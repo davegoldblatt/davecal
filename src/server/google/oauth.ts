@@ -63,6 +63,7 @@ export function buildGoogleOAuthUrl(params: {
   state: string;
   codeVerifier: string;
   loginHint?: string;
+  includeGrantedScopes?: boolean;
 }): string {
   const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   url.searchParams.set("client_id", params.clientId);
@@ -71,7 +72,9 @@ export function buildGoogleOAuthUrl(params: {
   url.searchParams.set("scope", GOOGLE_CALENDAR_SCOPES.join(" "));
   url.searchParams.set("access_type", "offline");
   url.searchParams.set("prompt", "consent");
-  url.searchParams.set("include_granted_scopes", "true");
+  if (params.includeGrantedScopes !== false) {
+    url.searchParams.set("include_granted_scopes", "true");
+  }
   url.searchParams.set("state", params.state);
   url.searchParams.set("code_challenge", computePkceChallenge(params.codeVerifier));
   url.searchParams.set("code_challenge_method", "S256");
@@ -332,6 +335,88 @@ export async function upsertConnectedGoogleAccount(
   }
 
   return result;
+}
+
+export async function verifyRetainedRefreshTokenForAccount(
+  db: DbClient,
+  params: {
+    googleSub: string;
+    email: string;
+    clientId: string;
+    clientSecret: string;
+    envelopeKey?: string;
+    fetchFn?: typeof fetch;
+  },
+): Promise<{ rotatedRefreshToken: string | null }> {
+  const normalizedEmail = params.email.toLowerCase();
+  const credRes = await db.query<{
+    google_sub: string;
+    encrypted_refresh_token: string;
+  }>(
+    `SELECT a.google_sub, c.encrypted_refresh_token
+     FROM accounts a
+     JOIN account_credentials c ON c.account_id = a.id
+     WHERE a.google_sub = $1 OR a.email = $2
+     LIMIT 1`,
+    [params.googleSub, normalizedEmail],
+  );
+  if (credRes.rows.length === 0) {
+    throw new MissingRefreshTokenError();
+  }
+
+  const row = credRes.rows[0];
+  const envelopeKey = params.envelopeKey ?? getRequiredEnvelopeKey();
+  const refreshToken = decryptRefreshToken(
+    row.encrypted_refresh_token,
+    envelopeKey,
+    row.google_sub,
+  );
+
+  const fetchFn = params.fetchFn ?? fetch;
+  const body = new URLSearchParams({
+    client_id: params.clientId,
+    client_secret: params.clientSecret,
+    refresh_token: refreshToken,
+    grant_type: "refresh_token",
+  });
+
+  let res: Response;
+  try {
+    res = await fetchFn("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    });
+  } catch {
+    throw new OAuthExchangeError(
+      "Temporarily unable to verify your Google account token with Google. Please retry connecting your account.",
+    );
+  }
+
+  const data = (await res.json().catch(() => ({}))) as GoogleTokenResponse & {
+    error?: string;
+    error_description?: string;
+  };
+  if (!res.ok || !data.access_token) {
+    const errCode = typeof data.error === "string" ? data.error.toLowerCase() : "";
+    if (
+      errCode === "invalid_grant" ||
+      errCode === "invalid_client" ||
+      errCode === "unauthorized_client"
+    ) {
+      throw new OAuthExchangeError(
+        "Google did not return a new refresh token, and the stored refresh token is not valid for the active OAuth client. Revoke prior davecal access in your Google Account permissions and reconnect.",
+      );
+    }
+    throw new OAuthExchangeError(
+      `Google temporarily rejected token verification (${data.error_description ?? data.error ?? `HTTP ${res.status}`}). Please retry connecting your account.`,
+    );
+  }
+
+  return {
+    rotatedRefreshToken:
+      data.refresh_token && data.refresh_token !== refreshToken ? data.refresh_token : null,
+  };
 }
 
 export async function getValidGoogleAccessToken(

@@ -51,10 +51,30 @@ jobs:
         run: npm run check:oss && npm run typecheck && npm test
 
       - name: Build standalone macOS ARM64 DMG and ZIP
-        run: npm run electron:build -- --dmg
+        shell: bash
+        env:
+          DAVECAL_BUNDLED_GOOGLE_CLIENT_ID: ${{ secrets.DAVECAL_BUNDLED_GOOGLE_CLIENT_ID }}
+          DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET: ${{ secrets.DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET }}
+          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_TAG_RELEASE" = "true" ]; then
+            npm run electron:build -- --dmg --require-bundled-oauth
+          else
+            npm run electron:build -- --dmg
+          fi
 
       - name: Verify mounted DMG standalone server and generate SHA256SUMS.txt
-        run: node --import tsx scripts/verify-release-bundle.ts release
+        shell: bash
+        env:
+          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_TAG_RELEASE" = "true" ]; then
+            node --import tsx scripts/verify-release-bundle.ts release --require-bundled-oauth
+          else
+            node --import tsx scripts/verify-release-bundle.ts release
+          fi
 
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@v7

@@ -1,9 +1,9 @@
 {
   "name": "davecal",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
-  "description": "Independent keyboard-first unified multi-Google-account calendar (web + macOS desktop)",
+  "description": "Fast, keyboard-driven calendar for multiple Google accounts (macOS + web)",
   "scripts": {
     "dev": "next dev --port 3141",
     "build": "next build",

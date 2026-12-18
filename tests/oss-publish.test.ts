@@ -26,7 +26,7 @@ test("publishOssSnapshot publishes parent-isolated orphan root + incremental sna
     git(privateWork, ["config", "user.name", "Private Dev"]);
     git(privateWork, ["config", "user.email", "private.person" + "@" + "unapproved-corp.io"]);
 
-    // Commit #1 in private history contains sensitive pre-scrub data that must NEVER enter publicBare.
+    // Commit #1 in private history contains sensitive pre-scrub data that must never enter publicBare.
     writeFileSync(
       path.join(privateWork, "app.ts"),
       `export const legacyOwner = "${"secret.person" + "@" + "unapproved-corp.io"}";\n`,

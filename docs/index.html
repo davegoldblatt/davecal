@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>davecal — Keyboard-driven calendar for multiple Google accounts</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        padding: 56px 24px;
+        background: #0d1017;
+        color: #f3f4f6;
+        font: 16px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      }
+      main { max-width: 640px; margin: 0 auto; }
+      h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }
+      p { color: #cbd5e1; margin: 0 0 18px; }
+      .cta {
+        display: inline-block;
+        background: #2563eb;
+        color: #fff;
+        text-decoration: none;
+        font-weight: 600;
+        padding: 10px 16px;
+        border-radius: 8px;
+        margin-right: 10px;
+      }
+      .secondary {
+        display: inline-block;
+        color: #93c5fd;
+        text-decoration: none;
+        padding: 10px 4px;
+      }
+      ul { color: #cbd5e1; padding-left: 20px; }
+      li { margin-bottom: 8px; }
+      footer { margin-top: 40px; padding-top: 18px; border-top: 1px solid rgba(255,255,255,0.1); font-size: 14px; color: #94a3b8; }
+      footer a { color: #93c5fd; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>davecal</h1>
+      <p>
+        A fast, keyboard-driven calendar for people juggling multiple Google accounts.
+        Runs locally on macOS with a menu-bar countdown and one-key meeting joiner, or self-hosted on the web.
+      </p>
+      <p>
+        <a class="cta" href="https://github.com/davegoldblatt/davecal/releases/latest/download/davecal-arm64.dmg">Download for macOS (Apple Silicon)</a>
+        <a class="secondary" href="https://github.com/davegoldblatt/davecal">Source on GitHub →</a>
+      </p>
+      <ul>
+        <li>Put personal Gmail and work Google Workspace calendars on one grid with merged duplicate invites.</li>
+        <li>Navigate with single-key shortcuts (<code>h/j/k/l</code>, <code>c</code> quick-create, <code>a</code> drag-to-copy availability, <code>z</code> extra timezones).</li>
+        <li>Join your next Meet, Zoom, Teams, or Webex call from anywhere with <code>Cmd+Shift+J</code>.</li>
+        <li>Local embedded Postgres database on your Mac — no account with us and no hosted middleman server.</li>
+      </ul>
+      <footer>
+        MIT Licensed · <a href="./privacy.html">Privacy Policy</a> · <a href="https://github.com/davegoldblatt/davecal">GitHub</a>
+      </footer>
+    </main>
+  </body>
+</html>

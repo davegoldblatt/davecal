@@ -56,21 +56,21 @@ test("extractBusyIntervals and trimSlotsAgainstEvents filter appropriately acros
       startIso: "2026-12-15T18:30:00.000Z",
       endIso: "2026-12-15T19:00:00.000Z",
     }),
-    // Cancelled event should NOT block
+    // Cancelled event should not block
     makeEvent({
       mergeKey: "cancelled",
       startIso: "2026-12-15T19:00:00.000Z",
       endIso: "2026-12-15T20:00:00.000Z",
       status: "cancelled",
     }),
-    // Declined across all accounts should NOT block
+    // Declined across all accounts should not block
     makeEvent({
       mergeKey: "declined",
       startIso: "2026-12-15T20:00:00.000Z",
       endIso: "2026-12-15T21:00:00.000Z",
       isDeclinedAll: true,
     }),
-    // All-day banner should NOT wipe out timed grid slots by default
+    // All-day banner should not wipe out timed grid slots by default
     makeEvent({
       mergeKey: "allday",
       startIso: "2026-12-15T00:00:00.000Z",
@@ -100,7 +100,7 @@ test("extractBusyIntervals and trimSlotsAgainstEvents filter appropriately acros
     { startIso: "2026-12-15T19:00:00.000Z", endIso: "2026-12-15T20:00:00.000Z" },
   ]);
 
-  // Merging adjacent selections BEFORE subtracting busy & applying 15m min preserves 10:00 - 10:40!
+  // Merging adjacent selections before subtracting busy & applying 15m min preserves 10:00 - 10:40.
   const mergedBeforeTrim = trimSlotsAgainstEvents(
     [
       { startIso: "2026-12-15T18:00:00.000Z", endIso: "2026-12-15T18:30:00.000Z" },

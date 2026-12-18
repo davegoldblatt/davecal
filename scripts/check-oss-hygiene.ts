@@ -82,7 +82,7 @@ export function scanFileContentForHygiene(relPath: string, content: string): Hyg
       /davegoldblatt/i.test(line) &&
       !BUNDLE_ID_ALLOWED_FILES.has(relPath) &&
       !(relPath === "LICENSE" && /Copyright \(c\)/i.test(line)) &&
-      !(relPath === "README.md" && /github\.com\/davegoldblatt\/davecal/i.test(line))
+      !/github\.com\/davegoldblatt\/davecal|davegoldblatt\.github\.io\/davecal/i.test(line)
     ) {
       push(lineNo, "personal-identifier", "Contains personal author handle outside LICENSE, GitHub URL, or bundle ID.");
     }

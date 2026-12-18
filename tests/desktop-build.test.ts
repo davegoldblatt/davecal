@@ -15,7 +15,9 @@ import {
   installAppBundleSafely,
   parseBuildArgs,
   RELEASE_ARTIFACT_NAME,
+  resolveBuildBundledOAuthFromEnv,
   resolveBuildTargets,
+  stageBundledOAuthResource,
   stageStandaloneBundle,
   verifyCompiledElectronEntries,
   verifyStagedStandaloneDir,
@@ -88,6 +90,7 @@ test("compileElectronTypeScript auto-discovers sorted electron/*.ts files and em
   try {
     const projectRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
     const discovered = discoverElectronTsEntries(path.join(projectRoot, "electron"));
+    assert.ok(discovered.includes("bundled-oauth.ts"));
     assert.ok(discovered.includes("credentials.ts"));
     assert.ok(discovered.includes("embedded-server.ts"));
     assert.ok(discovered.includes("menubar.ts"));
@@ -304,5 +307,83 @@ test("installAppBundleSafely refuses mismatched existing bundle ID and rolls bac
     assert.deepEqual(leftovers, []);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("resolveBuildBundledOAuthFromEnv fails fast on partial/invalid/missing-required config and stageBundledOAuthResource wires extraResources", () => {
+  assert.equal(resolveBuildBundledOAuthFromEnv({}, { required: false }), null);
+
+  assert.throws(
+    () => resolveBuildBundledOAuthFromEnv({}, { required: true }),
+    /Missing required bundled Google OAuth credentials/,
+  );
+
+  assert.throws(
+    () =>
+      resolveBuildBundledOAuthFromEnv({
+        DAVECAL_BUNDLED_GOOGLE_CLIENT_ID: "synthetic-bundled-client-id-only",
+      }),
+    /Partial bundled Google OAuth configuration/,
+  );
+
+  assert.throws(
+    () =>
+      resolveBuildBundledOAuthFromEnv({
+        DAVECAL_BUNDLED_GOOGLE_CLIENT_ID: "synthetic-bundled-client-id-123",
+        DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET: "bad secret with space",
+      }),
+    (err: unknown) =>
+      err instanceof Error && !err.message.includes("bad secret with space"),
+  );
+
+  const valid = resolveBuildBundledOAuthFromEnv({
+    DAVECAL_BUNDLED_GOOGLE_CLIENT_ID: "  synthetic-bundled-client-id-123  ",
+    DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET: "  synthetic-bundled-secret-456  ",
+  });
+  assert.deepEqual(valid, {
+    googleClientId: "synthetic-bundled-client-id-123",
+    googleClientSecret: "synthetic-bundled-secret-456",
+  });
+
+  const reqFlag = parseBuildArgs(["--dmg", "--require-bundled-oauth"]);
+  assert.equal(reqFlag.requireBundledOAuth, true);
+
+  const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "davecal-oauth-stage-test-"));
+  try {
+    const stagedPath = stageBundledOAuthResource(tmpStage, valid!);
+    assert.equal(path.basename(stagedPath), "bundled-oauth.json");
+    const parsed = JSON.parse(fs.readFileSync(stagedPath, "utf8")) as {
+      version: number;
+      googleClientId: string;
+      googleClientSecret: string;
+    };
+    assert.deepEqual(parsed, {
+      version: 1,
+      googleClientId: "synthetic-bundled-client-id-123",
+      googleClientSecret: "synthetic-bundled-secret-456",
+    });
+
+    const cfg = createMacBuilderConfig({
+      projectRoot: "/tmp/davecal-test",
+      outDir: "release",
+      iconPath: "/tmp/davecal-test/dist-electron/assets/icon.icns",
+      targets: ["dir", "dmg", "zip"],
+      standaloneStageRoot: "/tmp/davecal-stage",
+      bundledOAuthStageRoot: tmpStage,
+    });
+    assert.deepEqual(cfg.extraResources, [
+      {
+        from: path.resolve("/tmp/davecal-stage"),
+        to: ".",
+        filter: ["standalone/**/*"],
+      },
+      {
+        from: path.resolve(tmpStage),
+        to: ".",
+        filter: ["bundled-oauth.json"],
+      },
+    ]);
+  } finally {
+    fs.rmSync(tmpStage, { recursive: true, force: true });
   }
 });

@@ -160,7 +160,7 @@ test("resolveDesktopCredentials rejects partial or mismatched Keychain records w
   assert.equal(partialRes.ownerSecret, null);
   assert.equal(partialRes.reason, "partial_or_unbound_credential");
 
-  // Secret-only Keychain record is allowed strictly for default loopback localhost:3141, never for URL override.
+  // Secret-only Keychain record is allowed only for default loopback localhost:3141, never for URL override.
   const localOnlyRunner: CommandRunner = async (_bin, args) => {
     const acct = args[args.indexOf("-a") + 1];
     if (acct === KEYCHAIN_OWNER_SECRET_ACCOUNT) {
@@ -445,7 +445,7 @@ test("interrupted Keychain replacement preserves existing credential pair atomic
     return { exitCode: 1, stdout: "", stderr: "unexpected", timedOut: false };
   };
 
-  // Failed replacement sync must leave the old bound pair intact, never mixed with new URL!
+  // Failed replacement sync must leave the old bound pair intact, never mixed with new URL.
   const failedSync = await syncKeychainFromOnePassword({ runner });
   assert.equal(failedSync.ok, false);
   const afterFailOld = await resolveDesktopCredentials({ env: {}, runner });
@@ -588,7 +588,7 @@ test("exchangeOwnerSession verifies cookie via /api/auth/session, fails on 404/5
     assert.equal(okRes.mode, "cookie");
     assert.equal(okRes.status, 200);
 
-    // 2. Non-2xx verification responses (404, 500, 503) MUST fail preserving status.
+    // 2. Non-2xx verification responses (404, 500, 503) must fail preserving status.
     for (const badStatus of [404, 500, 503] as const) {
       sessionVerifyStatus = badStatus;
       const badRes = await exchangeOwnerSession({
@@ -623,7 +623,7 @@ test("exchangeOwnerSession verifies cookie via /api/auth/session, fails on 404/5
     assert.equal(unauthRes.authenticated, false);
     assert.equal(unauthRes.status, 401);
 
-    // 5. 404 on /api/auth/login falls back to scoped bearer strictly on allowed read endpoints.
+    // 5. 404 on /api/auth/login falls back to scoped bearer only on allowed read endpoints.
     serverMode = "notfound";
     const fallbackRes = await exchangeOwnerSession({
       appUrl: baseUrl,
@@ -680,7 +680,7 @@ test("resolveEffectiveDesktopEnv loads .env.local atomically in unpackaged dev w
     assert.equal(fromFile.appUrl, "http://localhost:3141");
     assert.equal(fromFile.ownerSecret, "dev$secret$from$file");
 
-    // 2. Partial process.env (URL without secret) takes atomic precedence and MUST NOT silently adopt .env.local's loopback secret!
+    // 2. Partial process.env (URL without secret) takes atomic precedence and must not silently adopt .env.local's loopback secret.
     const partialBase = { DAVECAL_APP_URL: "https://remote.example.com" };
     const notMixed = resolveEffectiveDesktopEnv({ baseEnv: partialBase, dotEnvPath });
     assert.equal(notMixed.DAVECAL_OWNER_SECRET, undefined);

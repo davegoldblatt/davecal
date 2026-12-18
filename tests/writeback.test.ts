@@ -537,7 +537,7 @@ test("API auth gate, create + Meet, replay vs outside edit vs removed guest/Meet
     createdDirectly.summary = "Externally Renamed on Google";
     createdDirectly.etag = '"etag-ext-99"';
 
-    // Exact unchanged replay returns "Externally Renamed on Google" without overwriting!
+    // Exact unchanged replay returns "Externally Renamed on Google" without overwriting.
     const unchangedReplayRes = await eventsPost(
       new NextRequest("http://localhost:3141/api/events", {
         method: "POST",
@@ -552,7 +552,7 @@ test("API auth gate, create + Meet, replay vs outside edit vs removed guest/Meet
     assert.equal(unchangedBody.event.title, "Externally Renamed on Google");
 
     // 4) Delayed response concurrency guard: first create stalls after Google insert,
-    // second retry edits to "Second Title" and commits Postgres first; delayed response must NOT revert Postgres to "First Title"
+    // second retry edits to "Second Title" and commits Postgres first; delayed response must not revert Postgres to "First Title"
     let releaseFirstInsertResponse!: () => void;
     const firstInsertGate = new Promise<void>((resolve) => {
       releaseFirstInsertResponse = resolve;
@@ -798,7 +798,7 @@ test("multi-account RSVP answers strictly one participant and rejects non-attend
     );
     assert.equal(mismatchRes.status, 400);
 
-    // Non-attendee guard: must NOT add the account as a new guest
+    // Non-attendee guard: must not add the account as a new guest
     const nonAttendeeRes = await eventRsvpPost(
       new NextRequest(`http://localhost:3141/api/events/${seeded.na.id}/rsvp`, {
         method: "POST",
@@ -842,7 +842,7 @@ test("multi-account RSVP answers strictly one participant and rejects non-attend
     );
     assert.equal(rsvpRes.status, 200);
 
-    // Verify ONLY the `self: true` entry changed on Google; the second email entry stayed `needsAction`!
+    // Verify only the `self: true` entry changed on Google; the second email entry stayed `needsAction`.
     const googleAttendees = store.eventsByCal.get(work.googleCalendarId)!.get(workOcc1.id)!.attendees!;
     assert.equal(
       googleAttendees.find((a) => a.email === "team-shared@acme.example")?.responseStatus,
@@ -925,7 +925,7 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
       ],
       etag: '"master-etag-1"',
     };
-    // occ1 originalStart is Dec 10, moved AFTER Dec 17 cutoff to Dec 18 -> MUST survive split!
+    // occ1 originalStart is Dec 10, moved after Dec 17 cutoff to Dec 18 -> must survive split.
     const occ1: SimulatedGoogleEvent = {
       id: "weekly_master_20261210T180000Z",
       iCalUID: "weekly-master@google.com",
@@ -948,7 +948,7 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
       end: { dateTime: "2026-12-17T18:30:00Z", timeZone: "America/Los_Angeles" },
       etag: '"occ2-etag"',
     };
-    // occ3 originalStart is Dec 24, moved BEFORE Dec 17 cutoff to Dec 15 -> MUST be tombstoned on Dec 17 split!
+    // occ3 originalStart is Dec 24, moved before Dec 17 cutoff to Dec 15 -> must be tombstoned on Dec 17 split.
     const occ3: SimulatedGoogleEvent = {
       id: "weekly_master_20261224T180000Z",
       iCalUID: "weekly-master@google.com",
@@ -1027,9 +1027,9 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
     occ2.etag = '"occ2-etag"';
     await db.query(`UPDATE events SET etag = $1 WHERE id = $2`, ['"occ2-etag"', rows.r2.id]);
 
-    // 2) Split-series partial failure regression test:
-    // Google accepts the split series edit, then occurrence lookup (/instances for new series) returns 429!
-    // Must fail cleanly (502), retain existing local occurrences, NOT return master as an occurrence card!
+    // 2) Split-series partial failure 
+    // Google accepts the split series edit, then occurrence lookup (/instances for new series) returns 429.
+    // Must fail cleanly (502), retain existing local occurrences, not return master as an occurrence card.
     store.onInstances = (_calId, mId, defaultInstances) => {
       if (mId !== master.id) {
         return jsonResponse({ error: { code: 429, message: "Rate Limited" } }, 429);
@@ -1050,7 +1050,7 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
       { params: Promise.resolve({ id: rows.r2.id }) },
     );
     assert.equal(expandFailRes.status, 502);
-    // Existing local occurrences MUST remain intact (NOT hidden/cancelled!)
+    // Existing local occurrences must remain intact (not hidden/cancelled)
     const stillActive = await db.query<{ id: string }>(
       `SELECT id FROM events WHERE id IN ($1, $2, $3) AND deleted_at IS NULL`,
       [rows.r1.id, rows.r2.id, rows.r3.id],
@@ -1058,7 +1058,7 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
     assert.equal(stillActive.rows.length, 3);
 
     // Now Google removes the old occ2 (already split off) AND /instances stops returning 429.
-    // Retry with the same idempotencyKey + edited title "Weekly Sync v3" must STILL succeed cleanly!
+    // Retry with the same idempotencyKey + edited title "Weekly Sync v3" must still succeed cleanly.
     store.eventsByCal.get(work.googleCalendarId)!.delete(occ2.id);
     store.onInstances = undefined;
 
@@ -1104,12 +1104,12 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
       [rows.r1.id, rows.r2.id, rows.r3.id],
     );
     const delMap = new Map(oldOccCheck.rows.map((r) => [r.id, r.deleted_at]));
-    // occ1 (originalStart Dec 10, moved to Dec 18) MUST survive; occ2 & occ3 (moved to Dec 15) MUST be tombstoned
+    // occ1 (originalStart Dec 10, moved to Dec 18) must survive; occ2 & occ3 (moved to Dec 15) must be tombstoned
     assert.equal(delMap.get(rows.r1.id), null);
     assert.notEqual(delMap.get(rows.r2.id), null);
     assert.notEqual(delMap.get(rows.r3.id), null);
 
-    // Deleting the MIDDLE occurrence (updatedEvents[1]) with scope=single must leave 1st & 3rd intact!
+    // Deleting the middle occurrence (updatedEvents[1]) with scope=single must leave 1st & 3rd intact.
     const middleOcc = splitPayload.updatedEvents[1];
     const delMiddleRes = await eventDelete(
       new NextRequest(`http://localhost:3141/api/events/${middleOcc.id}`, {

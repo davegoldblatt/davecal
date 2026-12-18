@@ -23,6 +23,12 @@
   const openGcloudBtn = document.getElementById("open-gcloud-btn");
 
   const localForm = document.getElementById("local-form");
+  const bundledOAuthHero = document.getElementById("bundled-oauth-hero");
+  const localConnectBundledBtn = document.getElementById("local-connect-bundled-btn");
+  const localSkipBundledBtn = document.getElementById("local-skip-bundled-btn");
+  const customOAuthDetails = document.getElementById("custom-oauth-details");
+  const customOAuthActiveBox = document.getElementById("custom-oauth-active-box");
+  const clearCustomOAuthBtn = document.getElementById("clear-custom-oauth-btn");
   const googleClientIdInput = document.getElementById("google-client-id");
   const googleClientSecretInput = document.getElementById("google-client-secret");
   const toggleGoogleSecretBtn = document.getElementById("toggle-google-secret");
@@ -55,13 +61,16 @@
     statusBanner.className = `alert ${kind === "info" ? "alert-info" : "alert-error"}`;
   }
 
-  function setBusy(nextBusy, label) {
+  function setBusy(nextBusy, label, busySource) {
     busy = Boolean(nextBusy);
     const controls = [
       tabLocal,
       tabCloud,
       cancelBtn,
       retryCredentialsBtn,
+      localConnectBundledBtn,
+      localSkipBundledBtn,
+      clearCustomOAuthBtn,
       localSaveConnectBtn,
       localSkipBtn,
       cloudConnectBtn,
@@ -70,15 +79,29 @@
     for (const el of controls) {
       if (el) el.disabled = busy;
     }
+    if (localConnectBundledBtn) {
+      localConnectBundledBtn.textContent =
+        busy && busySource === "bundled-connect" && label
+          ? label
+          : "Connect Google Calendar";
+    }
+    if (clearCustomOAuthBtn) {
+      clearCustomOAuthBtn.textContent =
+        busy && busySource === "clear-custom" && label
+          ? label
+          : "Clear Custom OAuth & Use Built-In Default";
+    }
     if (localSaveConnectBtn) {
       localSaveConnectBtn.textContent =
-        busy && activeTab === "local" && label
+        busy && busySource === "custom-connect" && label
           ? label
-          : "Save & Connect Google Calendar";
+          : currentState?.hasBundledOAuth
+            ? "Save Custom OAuth & Connect Google Calendar"
+            : "Save & Connect Google Calendar";
     }
     if (cloudConnectBtn) {
       cloudConnectBtn.textContent =
-        busy && activeTab === "cloud" && label ? label : "Verify & Connect";
+        busy && busySource === "cloud-connect" && label ? label : "Verify & Connect";
     }
   }
 
@@ -116,8 +139,8 @@
     }
     if (subtitleEl) {
       subtitleEl.textContent = state.canCancel
-        ? "Switch between local standalone mode and a hosted cloud URL, or rotate your Google OAuth credentials."
-        : "Choose how davecal runs on this Mac. Run 100% locally with zero cloud or connect to your hosted server.";
+        ? "Switch between local mode and a hosted server, or update your Google OAuth keys."
+        : "Keep everything local on this Mac, or connect to your own server.";
     }
 
     if (pglitePathLabel && typeof state.pgliteDisplayPath === "string" && state.pgliteDisplayPath) {
@@ -157,8 +180,45 @@
       showBanner("error", state.recoveryReason);
     }
 
+    const hasBundledOAuth = Boolean(state.hasBundledOAuth);
+    const usingCustomOAuth = Boolean(state.usingCustomOAuth);
+
     if (oauthConfiguredBadge) {
-      oauthConfiguredBadge.hidden = !state.hasGoogleOAuth;
+      if (usingCustomOAuth) {
+        oauthConfiguredBadge.hidden = false;
+        oauthConfiguredBadge.textContent = "Custom Google OAuth configured";
+      } else if (hasBundledOAuth) {
+        oauthConfiguredBadge.hidden = false;
+        oauthConfiguredBadge.textContent = "Built-in Google OAuth ready";
+      } else {
+        oauthConfiguredBadge.hidden = true;
+      }
+    }
+
+    if (bundledOAuthHero) {
+      bundledOAuthHero.hidden = !(hasBundledOAuth && !usingCustomOAuth);
+    }
+
+    if (customOAuthActiveBox) {
+      customOAuthActiveBox.hidden = !(hasBundledOAuth && usingCustomOAuth);
+    }
+
+    if (customOAuthDetails) {
+      if (hasBundledOAuth) {
+        customOAuthDetails.classList.remove("always-open");
+        if (!initializedDefaults) {
+          customOAuthDetails.open = usingCustomOAuth;
+        }
+      } else {
+        customOAuthDetails.classList.add("always-open");
+        customOAuthDetails.open = true;
+      }
+    }
+
+    if (localSaveConnectBtn && !busy) {
+      localSaveConnectBtn.textContent = hasBundledOAuth
+        ? "Save Custom OAuth & Connect Google Calendar"
+        : "Save & Connect Google Calendar";
     }
 
     if (localSecretHint) {
@@ -168,14 +228,24 @@
             ? "Stored locally in an OS-encrypted config file inside your profile folder."
             : "Keychain and OS encryption are unavailable; config falls back to an owner-only (0600) local file in your profile folder."
           : "Stored locally in macOS Keychain (with auto-generated local encryption keys).";
-      localSecretHint.textContent = state.hasGoogleOAuth
-        ? `Google OAuth credentials are already saved. Paste a new Client ID and Secret above to rotate them, or switch/open without overwriting. ${storageDetail}`
-        : `${storageDetail} Never sent anywhere except Google OAuth.`;
+      localSecretHint.textContent = usingCustomOAuth
+        ? `Custom Google OAuth credentials are saved. Paste a new Client ID and Secret above to rotate them, or clear them to use the built-in default. ${storageDetail}`
+        : hasBundledOAuth
+          ? `Optional override: paste your own Google Cloud Web OAuth credentials here if you prefer not to use the built-in Desktop client. Switching OAuth clients requires reconnecting existing accounts. ${storageDetail}`
+          : `${storageDetail} Never sent anywhere except Google OAuth.`;
+    }
+
+    if (localSkipBundledBtn) {
+      localSkipBundledBtn.textContent =
+        state.configuredMode === "local"
+          ? "Open Calendar"
+          : "Open Empty Calendar";
     }
 
     if (localSkipBtn) {
-      localSkipBtn.textContent = state.hasGoogleOAuth
-        ? "Open Local Calendar (Keep Saved Google OAuth)"
+      localSkipBtn.hidden = hasBundledOAuth && !usingCustomOAuth;
+      localSkipBtn.textContent = usingCustomOAuth
+        ? "Open Local Calendar (Keep Saved Custom OAuth)"
         : state.configuredMode === "local"
           ? "Open Local Calendar Without OAuth"
           : "Skip OAuth for Now — Open Empty Local Calendar";
@@ -275,11 +345,78 @@
     }
   });
 
+  async function handleOpenLocalWithoutPrompt() {
+    if (busy) return;
+    showBanner(null, "");
+    setBusy(true, "Opening Local Calendar…", "local-skip");
+    try {
+      const res = await api.skipOAuthLocal();
+      if (!res || !res.ok) {
+        showBanner("error", (res && res.error) || "Failed to open local calendar.");
+        setBusy(false);
+      }
+    } catch (err) {
+      showBanner("error", err instanceof Error ? err.message : "Failed to open local calendar.");
+      setBusy(false);
+    }
+  }
+
+  localConnectBundledBtn?.addEventListener("click", async () => {
+    if (busy) return;
+    showBanner(null, "");
+    setBusy(true, "Opening Google Sign-In…", "bundled-connect");
+    try {
+      const res = await api.connectBundledLocal();
+      if (!res || !res.ok) {
+        showBanner("error", (res && res.error) || "Failed to start built-in Google Sign-In.");
+        setBusy(false);
+      }
+    } catch (err) {
+      showBanner(
+        "error",
+        err instanceof Error ? err.message : "Failed to start built-in Google Sign-In.",
+      );
+      setBusy(false);
+    }
+  });
+
+  localSkipBundledBtn?.addEventListener("click", () => {
+    void handleOpenLocalWithoutPrompt();
+  });
+
+  clearCustomOAuthBtn?.addEventListener("click", async () => {
+    if (busy) return;
+    showBanner(null, "");
+    setBusy(true, "Switching to Built-In Default…", "clear-custom");
+    try {
+      const res = await api.clearCustomOAuth();
+      if (!res || !res.ok) {
+        showBanner("error", (res && res.error) || "Failed to clear custom Google OAuth.");
+        setBusy(false);
+        return;
+      }
+      if (googleClientIdInput) googleClientIdInput.value = "";
+      if (googleClientSecretInput) googleClientSecretInput.value = "";
+      if (customOAuthDetails) customOAuthDetails.open = false;
+      if (res.state) {
+        applyState(res.state);
+      }
+      showBanner(
+        "info",
+        "Custom OAuth cleared. Built-in Google OAuth is now active. Reconnect any previously linked Google accounts so refresh tokens match the built-in client.",
+      );
+      setBusy(false);
+    } catch (err) {
+      showBanner("error", err instanceof Error ? err.message : "Failed to clear custom Google OAuth.");
+      setBusy(false);
+    }
+  });
+
   localForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (busy) return;
     showBanner(null, "");
-    setBusy(true, "Saving & Connecting…");
+    setBusy(true, "Saving & Connecting…", "custom-connect");
     try {
       const res = await api.saveLocalAndConnect({
         googleClientId: googleClientIdInput?.value ?? "",
@@ -303,27 +440,15 @@
     }
   });
 
-  localSkipBtn?.addEventListener("click", async () => {
-    if (busy) return;
-    showBanner(null, "");
-    setBusy(true, "Opening Local Calendar…");
-    try {
-      const res = await api.skipOAuthLocal();
-      if (!res || !res.ok) {
-        showBanner("error", (res && res.error) || "Failed to open local calendar.");
-        setBusy(false);
-      }
-    } catch (err) {
-      showBanner("error", err instanceof Error ? err.message : "Failed to open local calendar.");
-      setBusy(false);
-    }
+  localSkipBtn?.addEventListener("click", () => {
+    void handleOpenLocalWithoutPrompt();
   });
 
   cloudForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (busy) return;
     showBanner(null, "");
-    setBusy(true, "Verifying Connection…");
+    setBusy(true, "Verifying Connection…", "cloud-connect");
     try {
       const res = await api.verifyAndConnectCloud({
         appUrl: cloudUrlInput?.value ?? "",

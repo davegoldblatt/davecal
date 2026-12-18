@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy Policy — davecal</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        padding: 56px 24px;
+        background: #0d1017;
+        color: #f3f4f6;
+        font: 16px/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      }
+      main { max-width: 640px; margin: 0 auto; }
+      h1 { font-size: 26px; margin: 0 0 8px; letter-spacing: -0.02em; }
+      h2 { font-size: 18px; margin: 28px 0 8px; }
+      p, li { color: #cbd5e1; }
+      a { color: #93c5fd; }
+      .meta { color: #94a3b8; font-size: 14px; margin-bottom: 24px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>davecal Privacy Policy</h1>
+      <p class="meta">Last updated: December 18, 2026</p>
+
+      <p>
+        <strong>Short version:</strong> davecal has no developer-operated servers, no telemetry, and no analytics.
+        Your calendar events and Google tokens stay on your own Mac (or on your own self-hosted server if you deploy one yourself).
+      </p>
+
+      <h2>What Google data davecal accesses</h2>
+      <p>When you connect a Google account, davecal requests:</p>
+      <ul>
+        <li>Basic account profile (<code>openid</code>, <code>email</code>, <code>profile</code>) to label and color-code your connected accounts.</li>
+        <li>Google Calendar read and event write access (<code>calendar.readonly</code> and <code>calendar.events</code>) to display your calendars and save events, edits, and RSVPs you make in the app.</li>
+      </ul>
+
+      <h2>Where your data is stored</h2>
+      <p>
+        In the macOS desktop app, calendar data is stored locally on your computer inside your user folder
+        (<code>~/Library/Application Support/davecal</code>), and OAuth refresh tokens are encrypted locally using keys stored in macOS Keychain.
+        If you choose to self-host the web app, data is stored strictly in the PostgreSQL database you provision and control.
+      </p>
+
+      <h2>Data sharing and retention</h2>
+      <p>
+        davecal communicates directly between your machine (or your self-hosted instance) and Google's APIs.
+        No calendar data, email addresses, or tokens are ever transmitted to the developer or any third party.
+        Removing a connected account in davecal or deleting your local data folder deletes the stored calendar data and tokens immediately, and you can revoke access anytime from your Google Account permissions page.
+      </p>
+
+      <p>
+        davecal's use and transfer of information received from Google APIs adheres to the
+        <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+        including the Limited Use requirements.
+      </p>
+
+      <p><a href="./index.html">← Back to davecal</a> · <a href="https://github.com/davegoldblatt/davecal">Source code on GitHub</a></p>
+    </main>
+  </body>
+</html>

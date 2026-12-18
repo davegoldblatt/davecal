@@ -169,7 +169,7 @@ test("mergeRawEventsForDesktop solo overrides disabled account, keeps recurring 
   assert.equal(normalMerged.length, 1);
   assert.equal(normalMerged[0].primaryAccountId, "acc-1");
 
-  // Soloing disabled accWork shows accWork's two distinct recurring occurrences!
+  // Soloing disabled accWork shows accWork's two distinct recurring occurrences.
   const soloMerged = mergeRawEventsForDesktop({
     accounts: [accPersonal, accWork],
     calendars: [cal1, cal2],
@@ -272,7 +272,7 @@ test("resolveJoinTarget handles global shortcut fallback and HUD exact occurrenc
   const globalTarget = resolveJoinTarget(events, nowMs);
   assert.equal(globalTarget?.title, "1:1");
 
-  // When an active meeting DOES have a link, HUD for an upcoming call still joins the HUD's displayed occurrence!
+  // When an active meeting does have a link, HUD for an upcoming call still joins the HUD's displayed occurrence.
   const bothWithLinks = mergeRawEventsForDesktop({
     accounts: [acc],
     calendars: [cal],
@@ -332,7 +332,7 @@ test("DesktopCalendarStore preserves solo selection across polls, prevents pre-h
     serverTimeIso: "2026-12-11T18:00:00Z",
   });
 
-  // Pre-hydration renderer sync with empty events must NOT wipe polled events, while preserving solo.
+  // Pre-hydration renderer sync with empty events must not wipe polled events, while preserving solo.
   store.applyRendererSync({
     origin: "https://cal.example.com",
     documentId: "doc-1",
@@ -347,7 +347,7 @@ test("DesktopCalendarStore preserves solo selection across polls, prevents pre-h
   assert.equal(store.getEffectiveMergedEvents().length, 1);
   assert.equal(store.getEffectiveMergedEvents()[0].title, "Work Sync");
 
-  // Pending poll arrives later: soloAccountId stays acc-2, new event merges for acc-2!
+  // Pending poll arrives later: soloAccountId stays acc-2, new event merges for acc-2.
   const evWork2 = makeEvent({
     id: "ev-work-2",
     accountId: "acc-2",
@@ -439,7 +439,7 @@ test("DesktopCalendarStore preserves solo selection across polls, prevents pre-h
   assert.equal(store.getCursor(), "12");
   assert.equal(store.getEffectiveMergedEvents().some((e) => e.primaryEventId === "ev-work-2"), false);
 
-  // Delayed renderer sync with older serverCursor=11 keeps local soloAccountId/enabled overrides but discards stale event rows!
+  // Delayed renderer sync with older serverCursor=11 keeps local soloAccountId/enabled overrides but discards stale event rows.
   store.applyRendererSync({
     documentId: "doc-1",
     isHydrated: true,
@@ -495,7 +495,7 @@ test("getInvitedMergedEvents keeps invited meetings + own self-created appointme
     accessRole: "reader",
   });
 
-  // 1. Subscribed teammate meeting where Google marked the teammate `self: true` (NOT the owner!) -> MUST BE EXCLUDED
+  // 1. Subscribed teammate meeting where Google marked the teammate `self: true` (not the owner) -> must BE excluded
   const teammateOnly = makeEvent({
     id: "ev-teammate-only",
     accountId: "acc-work",
@@ -511,7 +511,7 @@ test("getInvitedMergedEvents keeps invited meetings + own self-created appointme
     ],
   });
 
-  // 2. Teammate 0-attendee solo reminder + subscribed sports schedule block -> MUST BE EXCLUDED
+  // 2. Teammate 0-attendee solo reminder + subscribed sports schedule block -> must BE excluded
   const teammateSoloReminder = makeEvent({
     id: "ev-teammate-bill",
     accountId: "acc-work",
@@ -533,7 +533,7 @@ test("getInvitedMergedEvents keeps invited meetings + own self-created appointme
     attendees: [],
   });
 
-  // 3. Owner's own 0-attendee personal appointment ("Vision checkup") duplicated across Personal & Work with 2 iCalUids -> MUST BE INCLUDED ONCE
+  // 3. Owner's own 0-attendee personal appointment ("Vision checkup") duplicated across Personal & Work with 2 iCalUids -> must BE included once
   const visionPersonal = makeEvent({
     id: "ev-vision-pers",
     accountId: "acc-pers",
@@ -559,7 +559,7 @@ test("getInvitedMergedEvents keeps invited meetings + own self-created appointme
     attendees: [],
   });
 
-  // 4. Real meeting owner is invited to on work email at the same 22:30Z slot -> MUST BE INCLUDED
+  // 4. Real meeting owner is invited to on work email at the same 22:30Z slot -> must BE included
   const realInvite = makeEvent({
     id: "ev-release",
     accountId: "acc-work",
@@ -576,7 +576,7 @@ test("getInvitedMergedEvents keeps invited meetings + own self-created appointme
     ],
   });
 
-  // 5. Meeting owner declined -> MUST BE EXCLUDED
+  // 5. Meeting owner declined -> must BE excluded
   const declinedInvite = makeEvent({
     id: "ev-declined-self",
     accountId: "acc-pers",
@@ -688,7 +688,7 @@ test("resolveMenuBarSnapshot prioritizes Accepted > Maybe > Unresponded, renders
 
   const ownEmails = ["alex@acme.example", "alex.personal@gmail.com"];
   const snapTwo = resolveMenuBarSnapshot(mergedTwo, nowMs, { ownEmails });
-  // Accepted wins over Unresponded even though Accepted ends later (19:45 vs 19:30), and both titles appear side-by-side!
+  // Accepted wins over Unresponded even though Accepted ends later (19:45 vs 19:30), and both titles appear side-by-side.
   assert.equal(snapTwo.trayTitle, "12m · Investor Sync / Vendor Pitch");
   assert.equal(snapTwo.joinTarget?.title, "Investor Sync");
   assert.deepEqual(
@@ -696,7 +696,7 @@ test("resolveMenuBarSnapshot prioritizes Accepted > Maybe > Unresponded, renders
     ["Investor Sync", "Vendor Pitch"],
   );
 
-  // Adding the 19:15Z staggered overlap appends (+1) and includes all 3 joinable overlapping calls!
+  // Adding the 19:15Z staggered overlap appends (+1) and includes all 3 joinable overlapping calls.
   const mergedWithStagger = mergeRawEventsForDesktop({
     accounts: [accWork, accPers],
     calendars: [calWork, calPers],
@@ -865,7 +865,7 @@ test("projectMergedEventsForDesktopIpc drops old history, keeps +200d join fallb
   assert.equal(projectedToday.description, null);
   assert.equal(projectedToday.attendees.length, 1);
 
-  // Uninvited multi-guest event keeps 1 sentinel guest so it is NOT misclassified as a 0-attendee self appointment!
+  // Uninvited multi-guest event keeps 1 sentinel guest so it is not misclassified as a 0-attendee self appointment.
   const storeFull = new DesktopCalendarStore("https://calendar.example.com");
   storeFull.applyRendererSync({
     origin: "https://calendar.example.com",

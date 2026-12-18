@@ -118,7 +118,7 @@ test("parseQuickEvent handles 'for 30 minutes', compound durations, ranges, and 
 });
 
 test("parseQuickEvent resolves omitted-year explicit-zone dates and DST transitions accurately regardless of host TZ", () => {
-  // Stage 2 regression: March 7, 2026 23:30 UTC -> "March 8 2:30am UTC" must resolve to 2026 (NOT 2027)
+  // March 7, 2026 23:30 UTC -> "March 8 2:30am UTC" must resolve to 2026 (not 2027)
   const marchNow = new Date("2026-03-07T23:30:00.000Z");
   const marchExplicit = parseQuickEvent({
     input: "Deploy March 8 2:30am UTC",
@@ -173,7 +173,7 @@ test("parseQuickEvent preserves all-day dates, multi-day ranges, and initialSlot
   assert.equal(multiDay.allDayStartDate, "2026-12-20");
   assert.equal(multiDay.allDayEndDateExclusive, "2026-12-23");
 
-  // A 24-hour timed slot must NOT be misclassified as all-day when initialSlotIsAllDay is false
+  // A 24-hour timed slot must not be misclassified as all-day when initialSlotIsAllDay is false
   const timed24hSlot = {
     startIso: "2026-12-15T08:00:00.000Z",
     endIso: "2026-12-16T08:00:00.000Z",
@@ -414,7 +414,7 @@ test("QuickCreateBar renders color-coded target-account pill, non-primary sub-ca
   assert.equal(readOnlyHtml.includes("Select target account"), true);
   assert.equal(readOnlyHtml.includes("Write failed"), true);
 
-  // Explicit disabled account must NOT silently fall back to another enabled account
+  // Explicit disabled account must not silently fall back to another enabled account
   const fallbackHtml = renderToStaticMarkup(
     React.createElement(QuickCreateBar, {
       open: true,
@@ -464,7 +464,7 @@ test("parseQuickEvent rejects partial/malformed emails, handles DST half-hour sn
   assert.equal(nyeRange.allDayStartDate, "2026-12-31");
   assert.equal(nyeRange.allDayEndDateExclusive, "2027-01-03");
 
-  // Timed Los Angeles slot starting at 00:00Z (4:00 PM PST on Dec 15) must anchor on Dec 15, NOT Dec 16
+  // Timed Los Angeles slot starting at 00:00Z (4:00 PM PST on Dec 15) must anchor on Dec 15, not Dec 16
   const midnightUtcTimedSlot = {
     startIso: "2026-12-16T00:00:00.000Z", // Dec 15 4:00 PM PST
     endIso: "2026-12-16T00:30:00.000Z",
@@ -479,7 +479,7 @@ test("parseQuickEvent rejects partial/malformed emails, handles DST half-hour sn
   assert.equal(coffeeOnSlot.startIso, "2026-12-16T00:00:00.000Z");
   assert.equal(coffeeOnSlot.endIso, "2026-12-16T00:30:00.000Z");
 
-  // Half-hour default snaps must always advance strictly into the future across Spring Forward & Fall Back DST
+  // Half-hour default snaps must always advance only into the future across Spring Forward & Fall Back DST
   const springNow = new Date("2026-03-08T09:45:00.000Z"); // 1:45 AM PST
   const springDraft = parseQuickEvent({
     input: "Quick chat",

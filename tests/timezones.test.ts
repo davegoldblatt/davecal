@@ -167,7 +167,7 @@ test("resolveWallRangeToMs and getZonedDayBoundsMs handle Spring Forward and Fal
   assert.equal(later15.endMs - later15.startMs, 15 * 60_000);
   assert.equal(later15.startMs - earlier15.startMs, 60 * 60_000);
 
-  // 1:45am - 2:00am in occurrence 1 must stay 15m (ending 09:00Z = 1:00am PST), not 75m!
+  // 1:45am - 2:00am in occurrence 1 must stay 15m (ending 09:00Z = 1:00am PST), not 75m.
   const boundary15 = resolveWallRangeToMs("2026-11-01", 105, 120, "America/Los_Angeles", "earlier");
   assert.ok(boundary15);
   assert.equal(boundary15.endMs - boundary15.startMs, 15 * 60_000);

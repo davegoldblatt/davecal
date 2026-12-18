@@ -54,6 +54,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     state,
     codeVerifier,
     loginHint,
+    includeGrantedScopes: process.env.DAVECAL_GOOGLE_OAUTH_CLIENT_TYPE !== "desktop",
   });
 
   const response = NextResponse.redirect(googleUrl);

@@ -5,6 +5,10 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  BUNDLED_OAUTH_FILENAME,
+  resolveBundledGoogleOAuth,
+} from "../electron/bundled-oauth";
 
 export const RELEASE_ASSET_FILENAMES = ["davecal-arm64.dmg", "davecal-arm64.zip"] as const;
 export const DEFAULT_SHA256_FILENAME = "SHA256SUMS.txt";
@@ -436,9 +440,49 @@ function detachDmgMount(mountPoint: string): void {
   }
 }
 
-export async function verifyReleaseDirectory(releaseDir: string): Promise<{
+export function validateBundledOAuthInAppBundle(
+  appBundlePath: string,
+  options: { required?: boolean } = {},
+): boolean {
+  const resourcesDir = path.join(appBundlePath, "Contents", "Resources");
+  const bundledPath = path.join(resourcesDir, BUNDLED_OAUTH_FILENAME);
+  if (!fs.existsSync(bundledPath)) {
+    if (options.required) {
+      throw new Error(
+        `Missing required bundled OAuth resource inside mounted bundle: Contents/Resources/${BUNDLED_OAUTH_FILENAME}`,
+      );
+    }
+    return false;
+  }
+
+  const stat = fs.lstatSync(bundledPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(
+      `Invalid bundled OAuth resource inside mounted bundle (must be a regular non-symlink file): Contents/Resources/${BUNDLED_OAUTH_FILENAME}`,
+    );
+  }
+
+  // Explicitly pass env: {} so host environment variables cannot mask a malformed packaged JSON file.
+  const resolved = resolveBundledGoogleOAuth({
+    isPackaged: true,
+    resourcesPath: resourcesDir,
+    env: {},
+  });
+  if (!resolved.available || resolved.source !== "resource") {
+    throw new Error(
+      `Mounted bundle Contents/Resources/${BUNDLED_OAUTH_FILENAME} failed strict validation.`,
+    );
+  }
+  return true;
+}
+
+export async function verifyReleaseDirectory(
+  releaseDir: string,
+  options: { requireBundledOAuth?: boolean } = {},
+): Promise<{
   sumsPath: string;
   health: SmokeTestResult["health"];
+  hasBundledOAuth: boolean;
 }> {
   if (process.platform !== "darwin") {
     throw new Error("verifyReleaseDirectory requires macOS (hdiutil) to mount and verify .dmg bundles.");
@@ -480,6 +524,9 @@ export async function verifyReleaseDirectory(releaseDir: string): Promise<{
     }
 
     const validated = validateStandaloneDir(standaloneDir);
+    const hasBundledOAuth = validateBundledOAuthInAppBundle(appBundlePath, {
+      required: options.requireBundledOAuth,
+    });
     const smoke = await smokeTestStandaloneServer({
       executablePath,
       serverJsPath: validated.serverJsPath,
@@ -491,9 +538,9 @@ export async function verifyReleaseDirectory(releaseDir: string): Promise<{
     await verifySha256Sums(resolvedReleaseDir, DEFAULT_SHA256_FILENAME, RELEASE_ASSET_FILENAMES);
 
     console.log(
-      `Verified mounted DMG standalone server (driver=${smoke.health.driver}, static=${validated.sampleStaticAssetUrlPath}) and ${sumsPath}.`,
+      `Verified mounted DMG standalone server (driver=${smoke.health.driver}, bundledOAuth=${hasBundledOAuth}, static=${validated.sampleStaticAssetUrlPath}) and ${sumsPath}.`,
     );
-    return { sumsPath, health: smoke.health };
+    return { sumsPath, health: smoke.health, hasBundledOAuth };
   } finally {
     if (mounted) {
       detachDmgMount(mountPoint);
@@ -507,8 +554,20 @@ const isMainEntrypoint =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMainEntrypoint) {
-  const targetDir = process.argv[2] ?? "release";
-  verifyReleaseDirectory(targetDir).catch((err) => {
+  const cliArgs = process.argv.slice(2);
+  let targetDir = "release";
+  let requireBundledOAuth = false;
+  for (const arg of cliArgs) {
+    if (arg === "--require-bundled-oauth") {
+      requireBundledOAuth = true;
+    } else if (!arg.startsWith("-")) {
+      targetDir = arg;
+    } else {
+      console.error(`Unknown flag: ${arg}`);
+      process.exit(1);
+    }
+  }
+  verifyReleaseDirectory(targetDir, { requireBundledOAuth }).catch((err) => {
     console.error("Release bundle verification failed:", err);
     process.exit(1);
   });

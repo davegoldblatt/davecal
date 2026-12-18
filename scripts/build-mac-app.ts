@@ -4,6 +4,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  BUNDLED_OAUTH_CLIENT_ID_ENV,
+  BUNDLED_OAUTH_CLIENT_SECRET_ENV,
+  BUNDLED_OAUTH_FILENAME,
+  resolveBundledGoogleOAuth,
+  validateBundledGoogleOAuthPair,
+} from "../electron/bundled-oauth";
 import { compileElectronTypeScript } from "../electron/compile.mjs";
 import { createAppIconPng } from "../electron/png.mjs";
 
@@ -23,6 +30,7 @@ export interface BuildCliOptions {
   skipNextBuild: boolean;
   thin: boolean;
   stageOnly: boolean;
+  requireBundledOAuth: boolean;
   help: boolean;
   outDir: string;
   applicationsDir: string;
@@ -34,6 +42,12 @@ export interface MacBuilderConfigOptions {
   iconPath: string;
   targets: MacTargetType[];
   standaloneStageRoot?: string;
+  bundledOAuthStageRoot?: string;
+}
+
+export interface BundledOAuthBuildCredentials {
+  googleClientId: string;
+  googleClientSecret: string;
 }
 
 export interface StagedStandaloneVerification {
@@ -52,6 +66,7 @@ export function parseBuildArgs(argv: readonly string[]): BuildCliOptions {
     skipNextBuild: false,
     thin: false,
     stageOnly: false,
+    requireBundledOAuth: false,
     help: false,
     outDir: DEFAULT_OUT_DIR,
     applicationsDir: DEFAULT_APPLICATIONS_DIR,
@@ -73,6 +88,8 @@ export function parseBuildArgs(argv: readonly string[]): BuildCliOptions {
       options.thin = true;
     } else if (arg === "--stage-only") {
       options.stageOnly = true;
+    } else if (arg === "--require-bundled-oauth") {
+      options.requireBundledOAuth = true;
     } else if (arg === "--help" || arg === "-h") {
       options.help = true;
     } else if (arg === "--out-dir") {
@@ -97,19 +114,95 @@ export function resolveBuildTargets(
   return options.dirOnly ? ["dir"] : ["dir", "dmg", "zip"];
 }
 
+export function resolveBuildBundledOAuthFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  options: { required?: boolean } = {},
+): BundledOAuthBuildCredentials | null {
+  const rawId = env[BUNDLED_OAUTH_CLIENT_ID_ENV]?.trim() ?? "";
+  const rawSecret = env[BUNDLED_OAUTH_CLIENT_SECRET_ENV]?.trim() ?? "";
+
+  if (!rawId && !rawSecret) {
+    if (options.required) {
+      throw new Error(
+        `Missing required bundled Google OAuth credentials: set both ${BUNDLED_OAUTH_CLIENT_ID_ENV} and ${BUNDLED_OAUTH_CLIENT_SECRET_ENV}.`,
+      );
+    }
+    return null;
+  }
+
+  if (!rawId || !rawSecret) {
+    throw new Error(
+      `Partial bundled Google OAuth configuration: both ${BUNDLED_OAUTH_CLIENT_ID_ENV} and ${BUNDLED_OAUTH_CLIENT_SECRET_ENV} must be set together.`,
+    );
+  }
+
+  const validated = validateBundledGoogleOAuthPair({
+    googleClientId: rawId,
+    googleClientSecret: rawSecret,
+  });
+  if (!validated.ok || !validated.googleClientId || !validated.googleClientSecret) {
+    throw new Error(validated.error ?? "Invalid bundled Google OAuth credentials.");
+  }
+
+  return {
+    googleClientId: validated.googleClientId,
+    googleClientSecret: validated.googleClientSecret,
+  };
+}
+
+export function stageBundledOAuthResource(
+  stageRoot: string,
+  creds: BundledOAuthBuildCredentials,
+): string {
+  const validated = validateBundledGoogleOAuthPair(creds);
+  if (!validated.ok || !validated.googleClientId || !validated.googleClientSecret) {
+    throw new Error(validated.error ?? "Invalid bundled Google OAuth credentials.");
+  }
+  const resolvedStageRoot = path.resolve(stageRoot);
+  fs.mkdirSync(resolvedStageRoot, { recursive: true, mode: 0o700 });
+  const targetPath = path.join(resolvedStageRoot, BUNDLED_OAUTH_FILENAME);
+  const payload = JSON.stringify(
+    {
+      version: 1,
+      googleClientId: validated.googleClientId,
+      googleClientSecret: validated.googleClientSecret,
+    },
+    null,
+    2,
+  );
+  fs.writeFileSync(targetPath, `${payload}\n`, { encoding: "utf8", mode: 0o644 });
+  fs.chmodSync(targetPath, 0o644);
+  return targetPath;
+}
+
+function buildSanitizedChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  delete cleanEnv[BUNDLED_OAUTH_CLIENT_ID_ENV];
+  delete cleanEnv[BUNDLED_OAUTH_CLIENT_SECRET_ENV];
+  return cleanEnv;
+}
+
 export function createMacBuilderConfig(opts: MacBuilderConfigOptions) {
   const outDirResolved = path.resolve(opts.projectRoot, opts.outDir);
-  const extraResources = opts.standaloneStageRoot
-    ? [
-        {
-          // Use the parent staging root with `standalone/**/*` so electron-builder
-          // preserves `standalone/node_modules/**/*` (root-level `node_modules` is excluded).
-          from: path.resolve(opts.standaloneStageRoot),
-          to: ".",
-          filter: ["standalone/**/*"],
-        },
-      ]
-    : undefined;
+  const extraResources: Array<{ from: string; to: string; filter: string[] }> = [];
+  if (opts.standaloneStageRoot) {
+    extraResources.push({
+      // Use the parent staging root with `standalone/**/*` so electron-builder
+      // preserves `standalone/node_modules/**/*` (root-level `node_modules` is excluded).
+      from: path.resolve(opts.standaloneStageRoot),
+      to: ".",
+      filter: ["standalone/**/*"],
+    });
+  }
+  if (opts.bundledOAuthStageRoot) {
+    extraResources.push({
+      from: path.resolve(opts.bundledOAuthStageRoot),
+      to: ".",
+      filter: [BUNDLED_OAUTH_FILENAME],
+    });
+  }
 
   return {
     appId: APP_ID,
@@ -123,7 +216,7 @@ export function createMacBuilderConfig(opts: MacBuilderConfigOptions) {
     },
     asar: true,
     npmRebuild: false,
-    ...(extraResources ? { extraResources } : {}),
+    ...(extraResources.length > 0 ? { extraResources } : {}),
     files: [
       "electron/**/*",
       "!electron/**/*.ts",
@@ -628,7 +721,7 @@ export function runNextStandaloneBuild(projectRoot: string): void {
     cwd: projectRoot,
     stdio: "inherit",
     env: {
-      ...process.env,
+      ...buildSanitizedChildEnv(process.env),
       NEXT_TELEMETRY_DISABLED: "1",
     },
   });
@@ -687,6 +780,7 @@ export function ensureAppIconAssets(projectRoot: string): string {
 }
 
 export function verifyCompiledElectronEntries(outDir: string): void {
+  const bundledOAuthUrl = pathToFileURL(path.join(outDir, "bundled-oauth.mjs")).href;
   const credentialsUrl = pathToFileURL(path.join(outDir, "credentials.mjs")).href;
   const menubarUrl = pathToFileURL(path.join(outDir, "menubar.mjs")).href;
   const embeddedServerUrl = pathToFileURL(path.join(outDir, "embedded-server.mjs")).href;
@@ -694,11 +788,13 @@ export function verifyCompiledElectronEntries(outDir: string): void {
   const onboardingUrl = pathToFileURL(path.join(outDir, "onboarding.mjs")).href;
 
   const probeScript = `
+    import * as bo from ${JSON.stringify(bundledOAuthUrl)};
     import * as creds from ${JSON.stringify(credentialsUrl)};
     import * as mb from ${JSON.stringify(menubarUrl)};
     import * as srv from ${JSON.stringify(embeddedServerUrl)};
     import * as sc from ${JSON.stringify(standaloneConfigUrl)};
     import * as ob from ${JSON.stringify(onboardingUrl)};
+    const requiredBo = ["resolveBundledGoogleOAuth", "validateBundledGoogleOAuthPair", "resolveEffectiveLocalOAuth"];
     const requiredCreds = ["resolveDesktopCredentials", "exchangeOwnerSession", "validateAppUrl"];
     const requiredMb = ["DesktopCalendarStore", "resolveMenuBarSnapshot", "validateConferenceUrl", "resolveJoinTarget"];
     const requiredSrv = [
@@ -711,6 +807,8 @@ export function verifyCompiledElectronEntries(outDir: string): void {
     const requiredSc = [
       "resolveStandaloneDesktopConfig",
       "saveLocalModeConfig",
+      "clearLocalCustomOAuthConfig",
+      "restoreUnconfiguredModeConfig",
       "saveCloudModeConfig",
     ];
     const requiredOb = [
@@ -720,6 +818,9 @@ export function verifyCompiledElectronEntries(outDir: string): void {
       "strictExchangeOwnerSession",
       "resolveGoogleOAuthLaunchUrl",
     ];
+    for (const k of requiredBo) {
+      if (typeof bo[k] !== "function") throw new Error("Missing bundled-oauth export: " + k);
+    }
     for (const k of requiredCreds) {
       if (typeof creds[k] !== "function") throw new Error("Missing credentials export: " + k);
     }
@@ -738,7 +839,7 @@ export function verifyCompiledElectronEntries(outDir: string): void {
   `;
 
   const res = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
-    env: { ...process.env, NODE_OPTIONS: "" },
+    env: { ...buildSanitizedChildEnv(process.env), NODE_OPTIONS: "" },
     encoding: "utf8",
   });
   if (res.status !== 0) {
@@ -763,11 +864,12 @@ export function readBundleIdentifier(appBundlePath: string): string {
 
 export function verifyBuiltAppBundle(
   appBundlePath: string,
-  options: { thin?: boolean } = {},
+  options: { thin?: boolean; expectBundledOAuth?: boolean } = {},
 ): {
   bundleId: string;
   asarEntries: string[];
   standalone: StagedStandaloneVerification | null;
+  hasBundledOAuth: boolean;
 } {
   if (!fs.existsSync(appBundlePath)) {
     throw new Error(`Built app bundle not found: ${appBundlePath}`);
@@ -805,6 +907,7 @@ export function verifyBuiltAppBundle(
     "electron/onboarding-renderer.js",
     "electron/user-data-path.mjs",
     "electron/png.mjs",
+    "dist-electron/bundled-oauth.mjs",
     "dist-electron/credentials.mjs",
     "dist-electron/embedded-server.mjs",
     "dist-electron/menubar.mjs",
@@ -848,7 +951,36 @@ export function verifyBuiltAppBundle(
     standalone = verifyStagedStandaloneDir(path.join(resourcesDir, "standalone"));
   }
 
-  return { bundleId, asarEntries, standalone };
+  const bundledOAuthPath = path.join(resourcesDir, BUNDLED_OAUTH_FILENAME);
+  const bundledExists = fs.existsSync(bundledOAuthPath);
+  if (options.expectBundledOAuth && !bundledExists) {
+    throw new Error(
+      `Missing expected bundled OAuth resource in app bundle: Contents/Resources/${BUNDLED_OAUTH_FILENAME}`,
+    );
+  }
+  let hasBundledOAuth = false;
+  if (bundledExists) {
+    const stat = fs.lstatSync(bundledOAuthPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(
+        `Invalid bundled OAuth resource (must be a regular non-symlink file): Contents/Resources/${BUNDLED_OAUTH_FILENAME}`,
+      );
+    }
+    // Pass env: {} so build-time environment variables cannot mask a malformed packaged JSON file.
+    const resolved = resolveBundledGoogleOAuth({
+      isPackaged: true,
+      resourcesPath: resourcesDir,
+      env: {},
+    });
+    if (!resolved.available || resolved.source !== "resource") {
+      throw new Error(
+        `Packaged Contents/Resources/${BUNDLED_OAUTH_FILENAME} failed strict validation.`,
+      );
+    }
+    hasBundledOAuth = true;
+  }
+
+  return { bundleId, asarEntries, standalone, hasBundledOAuth };
 }
 
 export function installAppBundleSafely(
@@ -933,13 +1065,22 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
   const options = parseBuildArgs(argv);
   if (options.help) {
     console.log(
-      "Usage: node --import tsx scripts/build-mac-app.ts [--dir] [--dmg] [--thin] [--skip-next-build] [--stage-only] [--install] [--out-dir <dir>] [--applications-dir <dir>] [--skip-compile]",
+      "Usage: node --import tsx scripts/build-mac-app.ts [--dir] [--dmg] [--thin] [--require-bundled-oauth] [--skip-next-build] [--stage-only] [--install] [--out-dir <dir>] [--applications-dir <dir>] [--skip-compile]",
     );
     return { appBundlePath: "", installedPath: null };
+  }
+  if (options.thin && options.requireBundledOAuth) {
+    throw new Error("--require-bundled-oauth cannot be combined with --thin.");
   }
 
   const __filename = fileURLToPath(import.meta.url);
   const projectRoot = path.resolve(path.dirname(__filename), "..");
+
+  const bundledOAuthCreds = options.stageOnly
+    ? null
+    : resolveBuildBundledOAuthFromEnv(process.env, {
+        required: !options.thin && options.requireBundledOAuth,
+      });
 
   if (options.stageOnly) {
     if (!options.skipNextBuild) {
@@ -964,6 +1105,7 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
   verifyCompiledElectronEntries(distElectronDir);
 
   let tempStageRoot: string | undefined;
+  let bundledOAuthStageRoot: string | undefined;
   try {
     if (!options.thin) {
       if (!options.skipNextBuild) {
@@ -971,6 +1113,14 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
       }
       tempStageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "davecal-standalone-stage-"));
       stageStandaloneBundle(projectRoot, tempStageRoot);
+
+      if (bundledOAuthCreds) {
+        bundledOAuthStageRoot = fs.mkdtempSync(
+          path.join(os.tmpdir(), "davecal-bundled-oauth-stage-"),
+        );
+        fs.chmodSync(bundledOAuthStageRoot, 0o700);
+        stageBundledOAuthResource(bundledOAuthStageRoot, bundledOAuthCreds);
+      }
     }
 
     const iconPath = ensureAppIconAssets(projectRoot);
@@ -981,6 +1131,7 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
       iconPath,
       targets,
       standaloneStageRoot: tempStageRoot,
+      bundledOAuthStageRoot,
     });
 
     const require = createRequire(import.meta.url);
@@ -1015,7 +1166,10 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
       "mac-arm64",
       `${PRODUCT_NAME}.app`,
     );
-    verifyBuiltAppBundle(appBundlePath, { thin: options.thin });
+    verifyBuiltAppBundle(appBundlePath, {
+      thin: options.thin,
+      expectBundledOAuth: Boolean(bundledOAuthStageRoot),
+    });
 
     let installedPath: string | null = null;
     if (options.install) {
@@ -1027,6 +1181,9 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
   } finally {
     if (tempStageRoot) {
       fs.rmSync(tempStageRoot, { recursive: true, force: true });
+    }
+    if (bundledOAuthStageRoot) {
+      fs.rmSync(bundledOAuthStageRoot, { recursive: true, force: true });
     }
   }
 }

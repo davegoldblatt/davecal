@@ -268,7 +268,7 @@ export function searchEvents(
     }
 
     const daysAway = Math.abs(entry.startMs - nowMs) / 86_400_000;
-    // Small recency tie-breaker (0..25) keeps match-field hierarchy strictly dominant.
+    // Small recency tie-breaker (0..25) keeps match-field hierarchy only dominant.
     score += 25 / (1 + daysAway / 14);
     if (event.isDeclinedAll) {
       score -= 15;

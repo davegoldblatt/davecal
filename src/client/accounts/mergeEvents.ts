@@ -298,7 +298,7 @@ export function mergeCrossAccountEvents(
     }
   }
 
-  // Deduplicate conflicting copies by event.id BEFORE filtering cancelled/deleted records
+  // Deduplicate conflicting copies by event.id before filtering cancelled/deleted records
   // so a stale active copy can never slip past a newer cancellation/tombstone.
   const latestByEventId = new Map<string, CalendarEventRecord>();
   for (const event of input.events) {

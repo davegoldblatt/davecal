@@ -26,8 +26,10 @@ import {
 } from "../electron/credentials";
 import {
   buildLocalEmbeddedServerEnv,
+  clearLocalCustomOAuthConfig,
   KEYCHAIN_STANDALONE_CONFIG_ACCOUNT,
   resolveStandaloneDesktopConfig,
+  restoreUnconfiguredModeConfig,
   saveCloudModeConfig,
   saveLocalModeConfig,
   STANDALONE_CONFIG_FILENAME,
@@ -827,5 +829,79 @@ test("ts.transpileModule emits plain Node ESM standalone-config.mjs that dynamic
     });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("saveLocalModeConfig(useBundledOAuth) and clearLocalCustomOAuthConfig preserve active Cloud/Local mode and localSecrets", async () => {
+  const userDataDir = mkdtempSync(path.join(tmpdir(), "davecal-sc-bundled-"));
+  try {
+    const kc = createFakeKeychainRunner();
+    const service = "com.example.davecal.bundled";
+
+    const init = await resolveStandaloneDesktopConfig({ env: {}, userDataDir, service, runner: kc.runner });
+    assert.equal(init.ok, true);
+    assert.ok(init.localSecrets);
+
+    // 1. Save local mode with bundled OAuth (no custom credentials, skipOAuth=false).
+    const bundledLocal = await saveLocalModeConfig(
+      { useBundledOAuth: true, preferredPort: 3145 },
+      { env: {}, userDataDir, service, runner: kc.runner },
+    );
+    assert.equal(bundledLocal.ok, true);
+    assert.equal(bundledLocal.config?.mode, "local");
+    assert.equal(bundledLocal.config?.local?.googleClientId, null);
+    assert.equal(bundledLocal.config?.local?.googleClientSecret, null);
+    assert.equal(bundledLocal.config?.local?.skipOAuth, false);
+    assert.equal(bundledLocal.config?.local?.preferredPort, 3145);
+    assert.deepEqual(bundledLocal.config?.localSecrets, init.localSecrets);
+
+    // 2. Save custom local OAuth, then switch to Cloud mode (which preserves custom local OAuth).
+    const customLocal = await saveLocalModeConfig(
+      {
+        googleClientId: "custom-local-client-id-abc",
+        googleClientSecret: "custom-local-secret-def",
+        preferredPort: 3145,
+      },
+      { env: {}, userDataDir, service, runner: kc.runner },
+    );
+    assert.equal(customLocal.ok, true);
+    assert.equal(customLocal.config?.local?.googleClientId, "custom-local-client-id-abc");
+
+    const cloudSaved = await saveCloudModeConfig(
+      {
+        appUrl: "https://calendar.example.com",
+        ownerSecret: "cloud-owner-secret-value-1234567890",
+      },
+      { env: {}, userDataDir, service, runner: kc.runner },
+    );
+    assert.equal(cloudSaved.ok, true);
+    assert.equal(cloudSaved.config?.mode, "cloud");
+    assert.equal(cloudSaved.config?.local?.googleClientId, "custom-local-client-id-abc");
+
+    // 3. Clearing custom OAuth while in Cloud mode must preserve mode === "cloud".
+    const clearedInCloud = await clearLocalCustomOAuthConfig(
+      {},
+      { env: {}, userDataDir, service, runner: kc.runner },
+    );
+    assert.equal(clearedInCloud.ok, true);
+    assert.equal(clearedInCloud.config?.mode, "cloud");
+    assert.equal(clearedInCloud.config?.cloud?.origin, "https://calendar.example.com");
+    assert.equal(clearedInCloud.config?.local?.googleClientId, null);
+    assert.equal(clearedInCloud.config?.local?.googleClientSecret, null);
+    assert.equal(clearedInCloud.config?.local?.skipOAuth, false);
+    assert.deepEqual(clearedInCloud.config?.localSecrets, init.localSecrets);
+
+    // 4. Restoring unconfigured mode on first-run failure preserves localSecrets cleanly.
+    const revertedUnconfigured = await restoreUnconfiguredModeConfig({
+      env: {},
+      userDataDir,
+      service,
+      runner: kc.runner,
+    });
+    assert.equal(revertedUnconfigured.ok, true);
+    assert.equal(revertedUnconfigured.config?.mode, "unconfigured");
+    assert.deepEqual(revertedUnconfigured.config?.localSecrets, init.localSecrets);
+  } finally {
+    rmSync(userDataDir, { recursive: true, force: true });
   }
 });

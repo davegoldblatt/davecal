@@ -335,7 +335,7 @@ test("optimistic create replaces temp ID on commit and retargets follow-up pendi
     ["temp-1"],
   );
 
-  // Server responds with canonical ID; cursor stays at 10 (not advanced by single write!).
+  // Server responds with canonical ID; cursor stays at 10 (not advanced by single write).
   createOp.commit(
     makeEvent("evt-real-1", "acc-1", "cal-1", {
       title: "Draft Lunch",
@@ -950,7 +950,7 @@ test("lower-cursor resetRequired clears stale tombstones, withdraws stale events
     ["evt-reborn", "evt-split-2", "evt-split-3"],
   );
 
-  // Delayed deletion at seq 19 must NOT erase evt-reborn already confirmed at seq 20.
+  // Delayed deletion at seq 19 must not erase evt-reborn already confirmed at seq 20.
   store.applyConfirmedServerChanges({
     expectedGeneration: store.getSyncGeneration(),
     expectedResetEpoch: store.getResetEpoch(),

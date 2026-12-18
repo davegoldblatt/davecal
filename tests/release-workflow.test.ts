@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   smokeTestStandaloneServer,
+  validateBundledOAuthInAppBundle,
   validateStandaloneDir,
   verifySha256Sums,
   writeSha256Sums,
@@ -243,6 +244,53 @@ test("validateStandaloneDir enforces PGlite assets and rejects leaked .env files
       /SHA-256 mismatch/,
     );
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("validateBundledOAuthInAppBundle rejects malformed packaged JSON even when valid env credentials exist", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "davecal-bundled-verify-"));
+  const prevId = process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_ID;
+  const prevSecret = process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET;
+  process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_ID = "valid-env-client-id-12345";
+  process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET = "valid-env-secret-67890";
+
+  try {
+    const appDir = path.join(tmpDir, "davecal.app");
+    const resourcesDir = path.join(appDir, "Contents", "Resources");
+    fs.mkdirSync(resourcesDir, { recursive: true });
+
+    // Absent file: optional returns false, required throws.
+    assert.equal(validateBundledOAuthInAppBundle(appDir, { required: false }), false);
+    assert.throws(
+      () => validateBundledOAuthInAppBundle(appDir, { required: true }),
+      /Missing required bundled OAuth resource/,
+    );
+
+    // Malformed packaged JSON must fail even though process.env has valid credentials.
+    const bundledPath = path.join(resourcesDir, "bundled-oauth.json");
+    fs.writeFileSync(bundledPath, "{not-valid-json", "utf8");
+    assert.throws(
+      () => validateBundledOAuthInAppBundle(appDir, { required: true }),
+      /failed strict validation/,
+    );
+
+    // Valid packaged JSON passes only as source === "resource".
+    fs.writeFileSync(
+      bundledPath,
+      JSON.stringify({
+        version: 1,
+        googleClientId: "packaged-resource-client-id-123",
+        googleClientSecret: "packaged-resource-secret-456",
+      }),
+      "utf8",
+    );
+    assert.equal(validateBundledOAuthInAppBundle(appDir, { required: true }), true);
+  } finally {
+    if (prevId === undefined) delete process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_ID;
+    else process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_ID = prevId;
+    if (prevSecret === undefined) delete process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET;
+    else process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET = prevSecret;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
