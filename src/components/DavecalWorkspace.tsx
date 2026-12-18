@@ -1,0 +1,2274 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  CalendarEventRecord,
+  CalendarViewMode,
+  CreateEventRequest,
+  MergedAccountParticipation,
+  MergedCalendarEvent,
+  TimeSlotRange,
+} from "../types/calendar";
+import { useCalendarCache } from "../client/cache";
+import {
+  mergeCrossAccountEvents,
+  useAccountControls,
+} from "../client/accounts";
+import {
+  DEFAULT_HOUR_HEIGHT_PX,
+  type DateHorizonRange,
+  buildDateRange,
+  formatDateKeyInTimeZone,
+  getDefaultTimeZone,
+} from "../client/layout";
+import {
+  openExternalMeetingUrl,
+  useVimcalKeyboard,
+  type ActiveOverlay,
+} from "../client/keyboard";
+import { stepAnchorDate } from "../client/keyboard/dates";
+import { resolveJoinableMeeting } from "../client/keyboard/events";
+import {
+  buildAttendeeSuggestions,
+  filterAttendeeSuggestions,
+} from "../client/nlp";
+import {
+  computeWorkingHourOverlap,
+  normalizeTimeZones,
+  toggleTimeZone,
+} from "../client/slots/timezones";
+import {
+  addEditFormAttendees,
+  buildChangedUpdatePayload,
+  buildOptimisticEditedAttendees,
+  createClientIdempotencyKey,
+  createEditFormState,
+  filterEventsForActiveHorizon,
+  findSiblingCachedEventRecords,
+  parseAttendeeEmailTokens,
+  projectMergedEventsForDesktopIpc,
+  removeEditFormAttendee,
+  resolveDefaultWriteAccountId,
+  resolveEventAnchorDate,
+  resolveTargetParticipationFailClosed,
+  toggleEditFormAllDay,
+  updateEditFormEndLocal,
+  updateEditFormStartLocal,
+  type EditEventFormState,
+} from "../client/workspace/workspaceHelpers";
+import { AccountBar } from "./AccountBar";
+import { CalendarGrid } from "./grid/CalendarGrid";
+import {
+  EventPopover,
+  getParticipationKey,
+  isWritableParticipationRole,
+  type RsvpResponseChoice,
+} from "./EventPopover";
+import { CommandCenter } from "./CommandCenter";
+import { ShortcutHud } from "./ShortcutHud";
+import { SearchModal } from "./SearchModal";
+import {
+  QuickCreateBar,
+  type QuickCreateGhostDraft,
+} from "./QuickCreateBar";
+import {
+  SlotsDayColumnOverlay,
+  SlotsOverlay,
+  useSlotsSession,
+} from "./SlotsOverlay";
+import {
+  TimezoneGutterBody,
+  TimezoneGutterHeader,
+} from "./TimezoneGutter";
+
+interface DavecalDesktopBridge {
+  syncState?: (payload: unknown) => void;
+  openExternalMeeting?: (url: string) => Promise<{ ok?: boolean; error?: string } | unknown>;
+  startGoogleOAuth?: (startPath: string) => Promise<{ ok?: boolean; error?: string } | unknown>;
+  onFocusEvent?: (callback: (eventId: string) => void) => () => void;
+  onRefreshRequested?: (callback: () => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    davecalDesktop?: DavecalDesktopBridge;
+  }
+}
+
+const GHOST_MERGE_KEY = "__quick_create_ghost__";
+// Deterministic SSR anchor date updated immediately on client mount to avoid build-week SSR hydration drift.
+const SSR_FALLBACK_ANCHOR = new Date("2026-01-01T12:00:00.000Z");
+
+export function DavecalWorkspace() {
+  const cache = useCalendarCache({ autoInit: true });
+  const [toast, setToast] = useState<{ message: string; priority: "normal" | "error" } | null>(null);
+
+  const showToast = useCallback((msg: string, priority: "normal" | "error" = "normal") => {
+    setToast((prev) => {
+      if (prev?.priority === "error" && priority === "normal") {
+        return prev;
+      }
+      return { message: msg, priority };
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), toast.priority === "error" ? 6000 : 4000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const controls = useAccountControls({
+    accounts: cache.accounts,
+    calendars: cache.calendars,
+    onPatchError: (_accountId, message) => showToast(message),
+  });
+
+  const [isClientMounted, setIsClientMounted] = useState<boolean>(false);
+  const [primaryTimeZone, setPrimaryTimeZone] = useState<string>("UTC");
+  const [todayKey, setTodayKey] = useState<string>("2026-01-01");
+  const [viewMode, setViewModeState] = useState<CalendarViewMode>("week");
+  const [nDays, setNDays] = useState<number>(4);
+  const [anchorDate, setAnchorDate] = useState<Date>(SSR_FALLBACK_ANCHOR);
+  const [allDayExpanded, setAllDayExpanded] = useState<boolean>(false);
+  const didMountInitRef = useRef<boolean>(false);
+
+  const bootstrapCache = cache.bootstrap;
+  useEffect(() => {
+    if (didMountInitRef.current) {
+      return;
+    }
+    didMountInitRef.current = true;
+
+    const detectedTz = getDefaultTimeZone();
+    const now = new Date();
+    setPrimaryTimeZone(detectedTz);
+    setTodayKey(formatDateKeyInTimeZone(now.getTime(), detectedTz));
+    setAnchorDate(now);
+    setIsClientMounted(true);
+
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      const oauthErr = url.searchParams.get("oauth_error");
+      const connected = url.searchParams.get("connected");
+      if (oauthErr) {
+        showToast(`Google connection error: ${oauthErr}`);
+        url.searchParams.delete("oauth_error");
+        window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+      } else if (connected) {
+        showToast("Google Calendar account connected");
+        url.searchParams.delete("connected");
+        window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+        void bootstrapCache();
+      }
+    }
+  }, [bootstrapCache, showToast]);
+
+  useEffect(() => {
+    if (!isClientMounted) return;
+    const refreshTodayKey = () => {
+      const nextKey = formatDateKeyInTimeZone(Date.now(), primaryTimeZone);
+      setTodayKey((prev) => (prev === nextKey ? prev : nextKey));
+    };
+    refreshTodayKey();
+    const timer = window.setInterval(refreshTodayKey, 60_000);
+    return () => window.clearInterval(timer);
+  }, [isClientMounted, primaryTimeZone]);
+
+  const activeRange: DateHorizonRange = useMemo(
+    () =>
+      buildDateRange({
+        mode: viewMode,
+        anchorDate,
+        nDays,
+        timeZone: primaryTimeZone,
+        todayKey: isClientMounted ? todayKey : "2026-01-01",
+      }),
+    [anchorDate, isClientMounted, nDays, primaryTimeZone, todayKey, viewMode],
+  );
+
+  // Selection & Popover state
+  const [focusedMergeKey, setFocusedMergeKey] = useState<string | null>(null);
+  const [selectedMergeKey, setSelectedMergeKey] = useState<string | null>(null);
+  const [popoverOpen, setPopoverOpen] = useState<boolean>(false);
+  const [popoverTriggerEl, setPopoverTriggerEl] = useState<HTMLElement | null>(null);
+  const [popoverAnchorRect, setPopoverAnchorRect] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [activeParticipation, setActiveParticipation] =
+    useState<MergedAccountParticipation | null>(null);
+  const [pinnedParticipationKey, setPinnedParticipationKey] = useState<string | null>(null);
+
+  // Overlays & Modes
+  const [commandCenterOpen, setCommandCenterOpen] = useState<boolean>(false);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [shortcutHudOpen, setShortcutHudOpen] = useState<boolean>(false);
+  const [quickCreateOpen, setQuickCreateOpen] = useState<boolean>(false);
+  const [quickCreateSlot, setQuickCreateSlot] = useState<TimeSlotRange | null>(null);
+  const [quickCreateAccountId, setQuickCreateAccountId] = useState<string | null>(null);
+  const [quickCreateSubCalId, setQuickCreateSubCalId] = useState<string | null>(null);
+  const [quickCreateSubmitting, setQuickCreateSubmitting] = useState<boolean>(false);
+  const [quickCreateError, setQuickCreateError] = useState<string | null>(null);
+  const [ghostDraft, setGhostDraft] = useState<QuickCreateGhostDraft | null>(null);
+  const quickCreateEpochRef = useRef<number>(0);
+
+  const [slotsActive, setSlotsActive] = useState<boolean>(false);
+  const [timezoneGutterOpen, setTimezoneGutterOpen] = useState<boolean>(false);
+  const [displayTimeZones, setDisplayTimeZones] = useState<string[]>(["UTC"]);
+  const [tzPickerOpen, setTzPickerOpen] = useState<boolean>(false);
+
+  const [editModal, setEditModal] = useState<EditEventFormState | null>(null);
+  const [editSubmitting, setEditSubmitting] = useState<boolean>(false);
+  const [editAttendeeHighlight, setEditAttendeeHighlight] = useState<number>(0);
+  const [editDismissedAttendeeQuery, setEditDismissedAttendeeQuery] = useState<string | null>(null);
+  const editEpochRef = useRef<number>(0);
+
+  // Changing Solo account resets any stale manual Quick Create target override
+  useEffect(() => {
+    setQuickCreateAccountId(null);
+    setQuickCreateSubCalId(null);
+  }, [controls.effectiveSoloAccountId]);
+
+  useEffect(() => {
+    setDisplayTimeZones((prev) => normalizeTimeZones(prev, primaryTimeZone));
+  }, [primaryTimeZone]);
+
+  // Periodic background Google Calendar sync (every 3 min + on window focus when stale)
+  const lastAutoSyncMsRef = useRef<number>(Date.now());
+  const syncNowAction = cache.syncNow;
+  useEffect(() => {
+    if (cache.authRequired) return;
+
+    const triggerBackgroundSync = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      lastAutoSyncMsRef.current = Date.now();
+      void syncNowAction(true);
+    };
+
+    const intervalId = window.setInterval(triggerBackgroundSync, 3 * 60_000);
+    const onFocusOrVisible = () => {
+      if (
+        (typeof document === "undefined" || document.visibilityState === "visible") &&
+        Date.now() - lastAutoSyncMsRef.current >= 2 * 60_000
+      ) {
+        triggerBackgroundSync();
+      }
+    };
+
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [cache.authRequired, syncNowAction]);
+
+  // Switching to Month view always exits Slots mode cleanly (Month view has no hourly drag surface)
+  const setViewMode = useCallback((nextMode: CalendarViewMode, nextNDays?: number) => {
+    setViewModeState(nextMode);
+    if (nextNDays !== undefined) {
+      setNDays(nextNDays);
+    }
+    if (nextMode === "month") {
+      setSlotsActive(false);
+      setTzPickerOpen(false);
+    }
+  }, []);
+
+  const closeQuickCreate = useCallback(() => {
+    quickCreateEpochRef.current += 1;
+    setQuickCreateOpen(false);
+    setQuickCreateSubmitting(false);
+    setGhostDraft(null);
+    setQuickCreateSlot(null);
+    setQuickCreateError(null);
+    setQuickCreateAccountId(null);
+    setQuickCreateSubCalId(null);
+  }, []);
+
+  const closeTransientDialogs = useCallback(
+    (options?: { keepQuickCreate?: boolean }) => {
+      setCommandCenterOpen(false);
+      setSearchOpen(false);
+      setShortcutHudOpen(false);
+      setPopoverOpen(false);
+      setTzPickerOpen(false);
+      if (!options?.keepQuickCreate) {
+        closeQuickCreate();
+      }
+    },
+    [closeQuickCreate],
+  );
+
+  const mergedEvents = useMemo(
+    () =>
+      mergeCrossAccountEvents({
+        events: cache.events,
+        accounts: cache.accounts,
+        calendars: cache.calendars,
+        soloAccountId: controls.effectiveSoloAccountId,
+      }),
+    [
+      cache.events,
+      cache.accounts,
+      cache.calendars,
+      controls.effectiveSoloAccountId,
+    ],
+  );
+
+  // Strictly the events visible inside the active rendered horizon (`Day`, `N-Day`, `Week`, `Month`)
+  const horizonVisibleEvents = useMemo(
+    () => filterEventsForActiveHorizon(mergedEvents, activeRange),
+    [mergedEvents, activeRange],
+  );
+
+  const allAccountsVisible = useMemo(
+    () =>
+      controls.effectiveSoloAccountId === null &&
+      cache.accounts.every((account) => account.enabled),
+    [cache.accounts, controls.effectiveSoloAccountId],
+  );
+
+  const allMergedEvents = useMemo(() => {
+    if (!searchOpen) {
+      return allAccountsVisible ? mergedEvents : [];
+    }
+    if (allAccountsVisible) {
+      return mergedEvents;
+    }
+    return mergeCrossAccountEvents({
+      events: cache.events,
+      accounts: cache.accounts.map((a) => ({ ...a, enabled: true })),
+      calendars: cache.calendars,
+      soloAccountId: null,
+    });
+  }, [allAccountsVisible, cache.accounts, cache.calendars, cache.events, mergedEvents, searchOpen]);
+
+  const attendeeSuggestionsCacheRef = useRef<{
+    events: readonly CalendarEventRecord[];
+    accounts: readonly (typeof cache.accounts)[number][];
+    suggestions: ReturnType<typeof buildAttendeeSuggestions>;
+  } | null>(null);
+
+  const needsAttendeeSuggestions = quickCreateOpen || editModal !== null;
+  const knownAttendees = useMemo(() => {
+    if (!needsAttendeeSuggestions) {
+      return attendeeSuggestionsCacheRef.current?.suggestions ?? [];
+    }
+    const cached = attendeeSuggestionsCacheRef.current;
+    if (cached && cached.events === cache.events && cached.accounts === cache.accounts) {
+      return cached.suggestions;
+    }
+    const next = buildAttendeeSuggestions(cache.events, cache.accounts);
+    attendeeSuggestionsCacheRef.current = {
+      events: cache.events,
+      accounts: cache.accounts,
+      suggestions: next,
+    };
+    return next;
+  }, [cache.accounts, cache.events, needsAttendeeSuggestions]);
+
+  const editAttendeeQuery = editModal?.attendeeInput.trim() ?? "";
+  const editAttendeeSuggestions = useMemo(() => {
+    if (!editModal || !editAttendeeQuery) {
+      return [];
+    }
+    if (editDismissedAttendeeQuery === editAttendeeQuery) {
+      return [];
+    }
+    const excluded = [
+      ...editModal.guestEmails,
+      ...(editModal.organizerEmail ? [editModal.organizerEmail] : []),
+    ];
+    return filterAttendeeSuggestions(knownAttendees, editAttendeeQuery, excluded, 5);
+  }, [editModal, editAttendeeQuery, editDismissedAttendeeQuery, knownAttendees]);
+
+  useEffect(() => {
+    setEditAttendeeHighlight(0);
+  }, [editAttendeeQuery]);
+
+  // Sync renderer state (including authRequired lock signal!) to Electron BEFORE redirecting on 401
+  const docIdRef = useRef<string>("");
+  const revRef = useRef<number>(0);
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.davecalDesktop?.syncState) {
+      if (!docIdRef.current) {
+        docIdRef.current = createClientIdempotencyKey();
+      }
+      revRef.current += 1;
+      if (cache.authRequired) {
+        window.davecalDesktop.syncState({
+          documentId: docIdRef.current,
+          revision: revRef.current,
+          origin: window.location.origin,
+          isHydrated: cache.isHydrated,
+          authRequired: true,
+          resetPending: false,
+          serverCursor: null,
+          soloAccountId: null,
+          accounts: [],
+          calendars: [],
+          mergedEvents: [],
+        });
+      } else if (cache.isResetting) {
+        window.davecalDesktop.syncState({
+          documentId: docIdRef.current,
+          revision: revRef.current,
+          origin: window.location.origin,
+          isHydrated: false,
+          authRequired: false,
+          resetPending: true,
+          serverCursor: null,
+          soloAccountId: controls.effectiveSoloAccountId,
+          accounts: [],
+          calendars: [],
+          mergedEvents: [],
+        });
+      } else {
+        window.davecalDesktop.syncState({
+          documentId: docIdRef.current,
+          revision: revRef.current,
+          origin: window.location.origin,
+          isHydrated: cache.isHydrated,
+          authRequired: false,
+          resetPending: false,
+          serverCursor: cache.cursor,
+          soloAccountId: controls.effectiveSoloAccountId,
+          accounts: cache.accounts,
+          calendars: cache.calendars,
+          mergedEvents: cache.isHydrated
+            ? projectMergedEventsForDesktopIpc(mergedEvents, Date.now(), cache.accounts)
+            : undefined,
+        });
+      }
+    }
+    if (cache.authRequired && typeof window !== "undefined") {
+      window.location.assign("/login");
+    }
+  }, [
+    cache.isHydrated,
+    cache.isResetting,
+    cache.authRequired,
+    cache.cursor,
+    cache.accounts,
+    cache.calendars,
+    controls.effectiveSoloAccountId,
+    mergedEvents,
+  ]);
+
+  const selectEventForInspection = useCallback(
+    (ev: MergedCalendarEvent, anchorEl?: HTMLElement | null) => {
+      setSelectedMergeKey((prev) => {
+        if (prev !== ev.mergeKey) {
+          setPinnedParticipationKey(null);
+          setActiveParticipation(null);
+        }
+        return ev.mergeKey;
+      });
+      setFocusedMergeKey(ev.mergeKey);
+      setPopoverTriggerEl(anchorEl ?? null);
+      setPopoverAnchorRect(anchorEl ? anchorEl.getBoundingClientRect() : null);
+      setCommandCenterOpen(false);
+      setSearchOpen(false);
+      setShortcutHudOpen(false);
+      closeQuickCreate();
+      setPopoverOpen(true);
+    },
+    [closeQuickCreate],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.davecalDesktop) {
+      return;
+    }
+    const unsubRefresh = window.davecalDesktop.onRefreshRequested?.(() => {
+      void cache.syncNow(true);
+    });
+    const unsubFocus = window.davecalDesktop.onFocusEvent?.((targetId) => {
+      const matchesTarget = (ev: MergedCalendarEvent) =>
+        ev.mergeKey === targetId ||
+        ev.primaryEventId === targetId ||
+        ev.participations.some((p) => p.eventId === targetId);
+
+      let found = mergedEvents.find(matchesTarget);
+      if (!found && !allAccountsVisible) {
+        const unfilteredMerged = mergeCrossAccountEvents({
+          events: cache.events,
+          accounts: cache.accounts.map((a) => ({ ...a, enabled: true })),
+          calendars: cache.calendars,
+          soloAccountId: null,
+        });
+        found = unfilteredMerged.find(matchesTarget);
+      }
+      if (!found) return;
+
+      // If hidden by Solo or disabled account, reveal so the focused event actually renders on the grid
+      const visibleNow = mergedEvents.some((ev) => ev.mergeKey === found.mergeKey);
+      if (!visibleNow) {
+        if (controls.effectiveSoloAccountId) {
+          controls.setSoloAccountId(null);
+        }
+        const primaryAcc = cache.accounts.find((a) => a.id === found.primaryAccountId);
+        if (primaryAcc && !primaryAcc.enabled) {
+          void controls.patchAccount(primaryAcc.id, { enabled: true }).catch(() => {});
+        }
+      }
+
+      const jumpDate = resolveEventAnchorDate(found, primaryTimeZone);
+      if (jumpDate) {
+        setAnchorDate(jumpDate);
+      }
+      selectEventForInspection(found, null);
+    });
+    return () => {
+      unsubRefresh?.();
+      unsubFocus?.();
+    };
+  }, [allAccountsVisible, cache, controls, mergedEvents, primaryTimeZone, selectEventForInspection]);
+
+  const handleOpenMeetingUrl = useCallback(
+    async (url: string) => {
+      if (typeof window !== "undefined" && window.davecalDesktop?.openExternalMeeting) {
+        try {
+          const result = (await window.davecalDesktop.openExternalMeeting(url)) as {
+            ok?: boolean;
+            error?: string;
+          } | null;
+          if (!result || result.ok === false) {
+            showToast(result?.error || "Meeting link was blocked or unsupported");
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : "Failed to open meeting link");
+        }
+        return;
+      }
+      if (!openExternalMeetingUrl(url)) {
+        showToast("Invalid or unsupported meeting link");
+      }
+    },
+    [showToast],
+  );
+
+  const handleAddAccount = useCallback(() => {
+    if (typeof window !== "undefined" && window.davecalDesktop?.startGoogleOAuth) {
+      void window.davecalDesktop
+        .startGoogleOAuth("/api/accounts/oauth/start")
+        .then((res) => {
+          const typed = res as { ok?: boolean; error?: string } | null;
+          if (typed && typed.ok === false && typed.error) {
+            showToast(typed.error);
+          }
+        })
+        .catch(() => showToast("Failed to launch Google OAuth"));
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.location.assign("/api/accounts/oauth/start");
+    }
+  }, [showToast]);
+
+  const handleSyncNow = useCallback(async () => {
+    await cache.syncNow(true);
+  }, [cache]);
+
+  const handleToggleTimezoneGutter = useCallback(() => {
+    setTimezoneGutterOpen((prev) => {
+      const next = !prev;
+      if (!next) {
+        setTzPickerOpen(false);
+      } else {
+        setDisplayTimeZones((zones) => {
+          const normalized = normalizeTimeZones(zones, primaryTimeZone);
+          if (normalized.length > 1) return normalized;
+          const fallbackSecondary =
+            primaryTimeZone === "America/New_York"
+              ? "America/Los_Angeles"
+              : "America/New_York";
+          return normalizeTimeZones([primaryTimeZone, fallbackSecondary], primaryTimeZone);
+        });
+      }
+      return next;
+    });
+  }, [primaryTimeZone]);
+
+  const visibleDayKeys = useMemo(
+    () =>
+      viewMode === "month" || !activeRange
+        ? []
+        : activeRange.days.map((d) => d.dateKey),
+    [activeRange, viewMode],
+  );
+
+  const activeZonesForSlots = useMemo(
+    () =>
+      timezoneGutterOpen
+        ? normalizeTimeZones(displayTimeZones, primaryTimeZone)
+        : [primaryTimeZone],
+    [displayTimeZones, primaryTimeZone, timezoneGutterOpen],
+  );
+
+  const slotsSession = useSlotsSession({
+    active: slotsActive,
+    days: visibleDayKeys,
+    primaryTimeZone,
+    displayTimeZones: activeZonesForSlots,
+    events: mergedEvents,
+    onExit: () => {
+      setSlotsActive(false);
+      setTzPickerOpen(false);
+    },
+    onCopy: (_text, ok) => {
+      if (ok) showToast("Copied availability slots to clipboard");
+    },
+  });
+
+  // Synthesize ghost block onto the active horizon events when QuickCreateBar is open
+  const gridEvents = useMemo(() => {
+    if (!quickCreateOpen || !ghostDraft) {
+      return horizonVisibleEvents;
+    }
+    const ghostEvent: MergedCalendarEvent = {
+      mergeKey: GHOST_MERGE_KEY,
+      iCalUid: null,
+      primaryEventId: GHOST_MERGE_KEY,
+      primaryAccountId: ghostDraft.accountId,
+      primaryColorHex: ghostDraft.colorHex,
+      primaryShortLabel: `${ghostDraft.shortLabel} · New`,
+      title: ghostDraft.title || "New event",
+      description: null,
+      location: ghostDraft.location,
+      htmlLink: null,
+      conferenceUrl: ghostDraft.createMeetLink ? "https://meet.google.com/new" : null,
+      startIso: ghostDraft.startIso,
+      endIso: ghostDraft.endIso,
+      isAllDay: ghostDraft.isAllDay,
+      timeZone: ghostDraft.timeZone,
+      status: "tentative",
+      organizerEmail: null,
+      attendees: ghostDraft.attendeeEmails.map((email) => ({
+        email,
+        responseStatus: "needsAction",
+      })),
+      recurringEventId: null,
+      isDeclinedAll: false,
+      isTentativeOnly: true,
+      isMutedOnly: false,
+      participations: [
+        {
+          accountId: ghostDraft.accountId,
+          subCalendarId: ghostDraft.subCalendarId ?? "primary",
+          eventId: GHOST_MERGE_KEY,
+          googleEventId: GHOST_MERGE_KEY,
+          email: "",
+          shortLabel: ghostDraft.shortLabel,
+          colorHex: ghostDraft.colorHex,
+          selfResponseStatus: "accepted",
+          isMutedCalendar: false,
+          accessRole: "owner",
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+    return [...horizonVisibleEvents, ghostEvent];
+  }, [ghostDraft, horizonVisibleEvents, quickCreateOpen]);
+
+  const selectedEvent = useMemo(
+    () =>
+      selectedMergeKey
+        ? horizonVisibleEvents.find((ev) => ev.mergeKey === selectedMergeKey) ?? null
+        : null,
+    [horizonVisibleEvents, selectedMergeKey],
+  );
+
+  // Close popover & clear stale selection whenever selected event leaves the visible horizon
+  useEffect(() => {
+    if (selectedMergeKey && activeRange && !selectedEvent) {
+      setPopoverOpen(false);
+      setSelectedMergeKey(null);
+      setPinnedParticipationKey(null);
+      setActiveParticipation(null);
+    }
+  }, [activeRange, selectedEvent, selectedMergeKey]);
+
+  const defaultTargetAccountId = useMemo(
+    () =>
+      resolveDefaultWriteAccountId({
+        soloAccountId: controls.effectiveSoloAccountId,
+        manualAccountId: quickCreateAccountId,
+        visibleAccounts: controls.visibleAccounts,
+        orderedAccounts: controls.orderedAccounts,
+      }),
+    [
+      controls.effectiveSoloAccountId,
+      controls.orderedAccounts,
+      controls.visibleAccounts,
+      quickCreateAccountId,
+    ],
+  );
+
+  const openQuickCreate = useCallback(
+    (slotRange?: TimeSlotRange | null) => {
+      quickCreateEpochRef.current += 1;
+      closeTransientDialogs({ keepQuickCreate: true });
+      setSlotsActive(false);
+      setQuickCreateSubmitting(false);
+      setQuickCreateError(null);
+      setQuickCreateAccountId(null);
+      setQuickCreateSubCalId(null);
+      setQuickCreateSlot(slotRange ?? null);
+      setQuickCreateOpen(true);
+    },
+    [closeTransientDialogs],
+  );
+
+  // Create Event handler: rethrows errors so QuickCreateBar retains draft & displays error
+  const handleCreateSubmit = useCallback(
+    async (
+      request: CreateEventRequest,
+      meta: { idempotencyKey: string },
+    ) => {
+      const submitEpoch = quickCreateEpochRef.current;
+      setQuickCreateSubmitting(true);
+      setQuickCreateError(null);
+
+      const account = cache.accounts.find((a) => a.id === request.accountId);
+      const subCal =
+        cache.calendars.find((c) => c.id === request.subCalendarId) ??
+        cache.calendars.find((c) => c.accountId === request.accountId && c.primary) ??
+        cache.calendars.find((c) => c.accountId === request.accountId);
+
+      const nowIso = new Date().toISOString();
+      const tempId = `optimistic-${meta.idempotencyKey}`;
+      const optimisticRecord: CalendarEventRecord = {
+        id: tempId,
+        accountId: request.accountId,
+        subCalendarId: subCal?.id ?? request.subCalendarId ?? "primary",
+        googleEventId: tempId,
+        iCalUid: null,
+        status: "confirmed",
+        title: request.title,
+        description: request.description ?? null,
+        location: request.location ?? null,
+        htmlLink: null,
+        conferenceUrl: null,
+        startIso: request.startIso,
+        endIso: request.endIso,
+        isAllDay: Boolean(request.isAllDay),
+        timeZone: request.timeZone ?? primaryTimeZone,
+        organizerEmail: account?.email ?? null,
+        selfResponseStatus: "accepted",
+        attendees: (request.attendeeEmails ?? []).map((email) => ({
+          email,
+          responseStatus: "needsAction",
+        })),
+        recurringEventId: null,
+        etag: null,
+        deletedAt: null,
+        changeSeq: cache.cursor ?? "0",
+        updatedAt: nowIso,
+      };
+
+      const mutation = cache.applyOptimisticEventUpsert(optimisticRecord);
+
+      try {
+        const res = await fetch("/api/events", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": meta.idempotencyKey,
+          },
+          body: JSON.stringify(request),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          event?: CalendarEventRecord;
+          error?: string;
+        };
+        if (!res.ok || !data.event) {
+          throw new Error(data.error || `Failed to create event (${res.status})`);
+        }
+        mutation.commit(data.event);
+        showToast(`Created "${data.event.title}" on ${account?.shortLabel ?? "calendar"}`);
+        void cache.pullDeltas();
+        // Note: QuickCreateBar checks its own openEpochRef and invokes onClose() upon resolution.
+      } catch (err) {
+        mutation.rollback();
+        const message = err instanceof Error ? err.message : "Failed to create event";
+        if (quickCreateEpochRef.current === submitEpoch) {
+          setQuickCreateError(message);
+        } else {
+          showToast(`Failed to create "${request.title || "event"}": ${message}`, "error");
+        }
+        // Rethrow so QuickCreateBar keeps the draft open and surfaces the error inline!
+        throw err instanceof Error ? err : new Error(message);
+      } finally {
+        if (quickCreateEpochRef.current === submitEpoch) {
+          setQuickCreateSubmitting(false);
+        }
+      }
+    },
+    [cache, primaryTimeZone, showToast],
+  );
+
+  // RSVP handler
+  const handleRsvp = useCallback(
+    async (
+      eventId: string,
+      accountId: string,
+      responseStatus: RsvpResponseChoice,
+    ) => {
+      const existing = cache.events.find((e) => e.id === eventId);
+      const account = cache.accounts.find((a) => a.id === accountId);
+      const mutation = existing
+        ? cache.applyOptimisticEventUpsert({
+            ...existing,
+            selfResponseStatus: responseStatus,
+            attendees: existing.attendees.map((att) =>
+              att.self ||
+              (account && att.email.toLowerCase() === account.email.toLowerCase())
+                ? { ...att, responseStatus }
+                : att,
+            ),
+            updatedAt: new Date().toISOString(),
+          })
+        : null;
+
+      try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        };
+        if (existing?.etag) {
+          headers["If-Match"] = existing.etag;
+        }
+        const res = await fetch(`/api/events/${encodeURIComponent(eventId)}/rsvp`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ accountId, responseStatus }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          event?: CalendarEventRecord;
+          currentEvent?: CalendarEventRecord;
+          error?: string;
+        };
+        if (!res.ok || !data.event) {
+          if (data.currentEvent) {
+            cache.applyOptimisticEventUpsert(data.currentEvent).commit(data.currentEvent);
+          }
+          throw new Error(data.error || `RSVP failed (${res.status})`);
+        }
+        mutation?.commit(data.event);
+        const label =
+          responseStatus === "accepted"
+            ? "Yes"
+            : responseStatus === "declined"
+              ? "No"
+              : "Maybe";
+        showToast(`RSVP'd ${label}`);
+        void cache.pullDeltas();
+      } catch (err) {
+        mutation?.rollback();
+        showToast(err instanceof Error ? err.message : "Failed to update RSVP");
+      }
+    },
+    [cache, showToast],
+  );
+
+  // Open Edit Modal: loads strictly from target account's raw CalendarEventRecord, fail-closed on disappeared copy
+  const handleOpenEdit = useCallback(
+    (
+      event: MergedCalendarEvent,
+      explicitParticipation?: MergedAccountParticipation | null,
+      requirePinnedMatch = false,
+    ) => {
+      const target =
+        explicitParticipation !== undefined
+          ? explicitParticipation
+          : resolveTargetParticipationFailClosed(
+              event,
+              requirePinnedMatch ? pinnedParticipationKey : null,
+            );
+      if (!target) {
+        showToast("Selected calendar copy is no longer available");
+        return;
+      }
+      if (!isWritableParticipationRole(target.accessRole)) {
+        showToast("This calendar event is read-only");
+        return;
+      }
+      const rawRecord = cache.events.find((e) => e.id === target.eventId);
+      if (!rawRecord) {
+        showToast("Selected calendar copy is no longer in local cache");
+        return;
+      }
+      editEpochRef.current += 1;
+      const formState = createEditFormState({
+        modalEpoch: editEpochRef.current,
+        event,
+        participation: target,
+        rawRecord,
+        timeZone: primaryTimeZone,
+      });
+      if (!formState) {
+        showToast("This calendar event is read-only");
+        return;
+      }
+      closeTransientDialogs();
+      setEditAttendeeHighlight(0);
+      setEditDismissedAttendeeQuery(null);
+      setEditModal(formState);
+    },
+    [cache.events, closeTransientDialogs, pinnedParticipationKey, primaryTimeZone, showToast],
+  );
+
+  const handleSaveEdit = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!editModal) return;
+
+      const diff = buildChangedUpdatePayload(editModal, primaryTimeZone);
+      if ("error" in diff) {
+        showToast(diff.error);
+        return;
+      }
+      if (!diff.changed) {
+        setEditModal(null);
+        return;
+      }
+
+      const submitEpoch = editModal.modalEpoch;
+      setEditSubmitting(true);
+
+      // Always read the latest cached record at submit time so retries after a 409 refresh carry the fresh etag!
+      const liveExisting = cache.events.find((ev) => ev.id === editModal.eventId) ?? null;
+      const nowIso = new Date().toISOString();
+      const buildProjectedRecord = (
+        base: CalendarEventRecord,
+        accessRole?: string,
+      ): CalendarEventRecord => {
+        if (accessRole === "freeBusyReader") {
+          return {
+            ...base,
+            title: "(No title)",
+            startIso: diff.nextStartIso,
+            endIso: diff.nextEndIso,
+            isAllDay:
+              diff.payload.isAllDay !== undefined ? diff.payload.isAllDay : base.isAllDay,
+            updatedAt: nowIso,
+          };
+        }
+        return {
+          ...base,
+          title: diff.payload.title ?? base.title,
+          startIso: diff.nextStartIso,
+          endIso: diff.nextEndIso,
+          isAllDay:
+            diff.payload.isAllDay !== undefined ? diff.payload.isAllDay : base.isAllDay,
+          location:
+            diff.payload.location !== undefined
+              ? diff.payload.location || null
+              : base.location,
+          description:
+            diff.payload.description !== undefined
+              ? diff.payload.description || null
+              : base.description,
+          attendees:
+            diff.payload.attendeeEmails !== undefined
+              ? buildOptimisticEditedAttendees(
+                  base,
+                  diff.payload.attendeeEmails,
+                  editModal.attendeeMetaByEmail,
+                )
+              : base.attendees,
+          updatedAt: nowIso,
+        };
+      };
+
+      const mutationGen = cache.getSyncGeneration();
+      const mutationResetEpoch = cache.getResetEpoch();
+      const siblingTargets =
+        liveExisting && editModal.scope !== "following"
+          ? findSiblingCachedEventRecords({
+              targetRecord: liveExisting,
+              events: cache.events,
+              calendars: cache.calendars,
+              accounts: cache.accounts,
+            })
+          : [];
+      const { mutation, siblingMutations } = cache.batchMutations(() => ({
+        mutation: liveExisting
+          ? cache.applyOptimisticEventUpsert(buildProjectedRecord(liveExisting))
+          : null,
+        siblingMutations: siblingTargets.map(({ record, accessRole }) => ({
+          id: record.id,
+          handle: cache.applyOptimisticEventUpsert(buildProjectedRecord(record, accessRole)),
+        })),
+      }));
+
+      let settledHandles = false;
+      try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Idempotency-Key": editModal.idempotencyKey,
+        };
+        if (liveExisting?.etag) {
+          headers["If-Match"] = liveExisting.etag;
+        }
+        const res = await fetch(
+          `/api/events/${encodeURIComponent(editModal.eventId)}`,
+          {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify(diff.payload),
+          },
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          event?: CalendarEventRecord;
+          updatedEvents?: CalendarEventRecord[];
+          deletedEventIds?: string[];
+          deletedChangeSeq?: string | null;
+          currentEvent?: CalendarEventRecord;
+          error?: string;
+        };
+        if (!res.ok) {
+          settledHandles = true;
+          cache.batchMutations(() => {
+            mutation?.rollback();
+            for (const sib of siblingMutations) {
+              sib.handle.rollback();
+            }
+            if (data.currentEvent) {
+              cache.applyConfirmedServerChanges({
+                expectedGeneration: mutationGen,
+                expectedResetEpoch: mutationResetEpoch,
+                upsertEvents: [data.currentEvent],
+              });
+            }
+          });
+          throw new Error(data.error || `Update failed (${res.status})`);
+        }
+        settledHandles = true;
+        cache.batchMutations(() => {
+          mutation?.commit(data.event);
+          const returnedById = new Map(
+            (data.updatedEvents ?? []).map((rec) => [rec.id, rec]),
+          );
+          const handledIds = new Set<string>();
+          if (data.event) {
+            handledIds.add(data.event.id);
+          }
+          for (const sib of siblingMutations) {
+            const confirmedSibling = returnedById.get(sib.id);
+            if (confirmedSibling) {
+              sib.handle.commit(confirmedSibling);
+              handledIds.add(sib.id);
+            } else {
+              sib.handle.rollback();
+            }
+          }
+          const extraUpserts = (data.updatedEvents ?? []).filter(
+            (rec) => !handledIds.has(rec.id),
+          );
+          const extraDeletes = data.deletedEventIds ?? [];
+          if (extraUpserts.length > 0 || extraDeletes.length > 0) {
+            cache.applyConfirmedServerChanges({
+              expectedGeneration: mutationGen,
+              expectedResetEpoch: mutationResetEpoch,
+              upsertEvents: extraUpserts,
+              deletedEventIds: extraDeletes,
+              deletedChangeSeq: data.deletedChangeSeq ?? data.event?.changeSeq ?? null,
+            });
+          }
+        });
+        setEditModal((current) =>
+          current && current.modalEpoch === submitEpoch ? null : current,
+        );
+        showToast("Event updated");
+        void cache.pullDeltas();
+      } catch (err) {
+        if (!settledHandles) {
+          cache.batchMutations(() => {
+            mutation?.rollback();
+            for (const sib of siblingMutations) {
+              sib.handle.rollback();
+            }
+          });
+        }
+        showToast(err instanceof Error ? err.message : "Failed to update event");
+      } finally {
+        if (editEpochRef.current === submitEpoch) {
+          setEditSubmitting(false);
+        }
+      }
+    },
+    [cache, editModal, primaryTimeZone, showToast],
+  );
+
+  // Delete Event handler: fail-closed if pinned participation copy disappeared on sync!
+  const handleDeleteEvent = useCallback(
+    async (
+      event: MergedCalendarEvent,
+      explicitParticipation?: MergedAccountParticipation | null,
+      requirePinnedMatch = false,
+    ) => {
+      const target =
+        explicitParticipation !== undefined
+          ? explicitParticipation
+          : resolveTargetParticipationFailClosed(
+              event,
+              requirePinnedMatch ? pinnedParticipationKey : null,
+            );
+      if (!target) {
+        showToast("Selected calendar copy is no longer available");
+        return;
+      }
+      if (!isWritableParticipationRole(target.accessRole)) {
+        showToast("Cannot delete read-only calendar event");
+        return;
+      }
+      const existing = cache.events.find((e) => e.id === target.eventId);
+      setPopoverOpen(false);
+      if (selectedMergeKey === event.mergeKey) {
+        setSelectedMergeKey(null);
+        setPinnedParticipationKey(null);
+      }
+      const mutationGen = cache.getSyncGeneration();
+      const mutationResetEpoch = cache.getResetEpoch();
+      const siblingDeleteTargets = existing
+        ? findSiblingCachedEventRecords({
+            targetRecord: existing,
+            events: cache.events,
+            calendars: cache.calendars,
+            accounts: cache.accounts,
+          })
+        : [];
+      const { mutation, siblingDeleteMutations } = cache.batchMutations(() => ({
+        mutation: cache.applyOptimisticEventDelete(target.eventId),
+        siblingDeleteMutations: siblingDeleteTargets.map(({ record }) => ({
+          id: record.id,
+          handle: cache.applyOptimisticEventDelete(record.id),
+        })),
+      }));
+      let settledHandles = false;
+      try {
+        const headers: Record<string, string> = {};
+        if (existing?.etag) {
+          headers["If-Match"] = existing.etag;
+        }
+        const res = await fetch(
+          `/api/events/${encodeURIComponent(target.eventId)}?scope=single`,
+          {
+            method: "DELETE",
+            headers,
+          },
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          deletedEventIds?: string[];
+          changeSeq?: string;
+          currentEvent?: CalendarEventRecord;
+        };
+        if (!res.ok) {
+          settledHandles = true;
+          cache.batchMutations(() => {
+            mutation.rollback();
+            for (const sib of siblingDeleteMutations) {
+              sib.handle.rollback();
+            }
+            if (data.currentEvent) {
+              cache.applyConfirmedServerChanges({
+                expectedGeneration: mutationGen,
+                expectedResetEpoch: mutationResetEpoch,
+                upsertEvents: [data.currentEvent],
+              });
+            }
+          });
+          throw new Error(data.error || `Delete failed (${res.status})`);
+        }
+        settledHandles = true;
+        cache.batchMutations(() => {
+          mutation.commit(data.changeSeq);
+          const confirmedDeletedSet = new Set(data.deletedEventIds ?? [target.eventId]);
+          const handledIds = new Set<string>([target.eventId]);
+          for (const sib of siblingDeleteMutations) {
+            if (confirmedDeletedSet.has(sib.id)) {
+              sib.handle.commit(data.changeSeq);
+              handledIds.add(sib.id);
+            } else {
+              sib.handle.rollback();
+            }
+          }
+          const extraDeletedIds = (data.deletedEventIds ?? []).filter(
+            (deletedId) => !handledIds.has(deletedId),
+          );
+          if (extraDeletedIds.length > 0) {
+            cache.applyConfirmedServerChanges({
+              expectedGeneration: mutationGen,
+              expectedResetEpoch: mutationResetEpoch,
+              deletedEventIds: extraDeletedIds,
+              deletedChangeSeq: data.changeSeq ?? null,
+            });
+          }
+        });
+        showToast(`Deleted "${existing?.title ?? event.title}"`);
+        void cache.pullDeltas();
+      } catch (err) {
+        if (!settledHandles) {
+          cache.batchMutations(() => {
+            mutation.rollback();
+            for (const sib of siblingDeleteMutations) {
+              sib.handle.rollback();
+            }
+          });
+        }
+        showToast(err instanceof Error ? err.message : "Failed to delete event");
+      }
+    },
+    [cache, pinnedParticipationKey, selectedMergeKey, showToast],
+  );
+
+  // Active overlay priority for Vimcal keyboard controller
+  const activeOverlay: ActiveOverlay = useMemo(() => {
+    if (editModal || tzPickerOpen) return "external-modal";
+    if (commandCenterOpen) return "command-center";
+    if (searchOpen) return "search";
+    if (shortcutHudOpen) return "shortcut-hud";
+    if (quickCreateOpen) return "quick-create";
+    if (popoverOpen && selectedEvent) return "event-popover";
+    if (slotsActive) return "slots";
+    return "none";
+  }, [
+    commandCenterOpen,
+    editModal,
+    popoverOpen,
+    quickCreateOpen,
+    searchOpen,
+    selectedEvent,
+    shortcutHudOpen,
+    slotsActive,
+    tzPickerOpen,
+  ]);
+
+  useVimcalKeyboard({
+    enabled: isClientMounted,
+    viewMode,
+    nDays,
+    anchorDate,
+    timeZone: primaryTimeZone,
+    // Strictly pass events visible in the active grid horizon so j/k/y/n/m/Delete never hit off-screen weeks!
+    visibleEvents: horizonVisibleEvents,
+    accounts: controls.orderedAccounts,
+    focusedMergeKey,
+    selectedMergeKey,
+    preferredRsvpAccountId: activeParticipation?.accountId ?? null,
+    preferredRsvpEventId: activeParticipation?.eventId ?? null,
+    preferredRsvpSubCalendarId: activeParticipation?.subCalendarId ?? null,
+    activeOverlay,
+    isModalOpen: Boolean(editModal || tzPickerOpen),
+    isSlotsActive: slotsActive,
+    onStepPeriod: (nextDate) => setAnchorDate(nextDate),
+    onFocusEvent: (ev) => {
+      setFocusedMergeKey(ev.mergeKey);
+      setSelectedMergeKey((prev) => {
+        if (prev !== ev.mergeKey) {
+          setPinnedParticipationKey(null);
+          setActiveParticipation(null);
+        }
+        return ev.mergeKey;
+      });
+    },
+    onToday: () => setAnchorDate(new Date()),
+    onSetView: (mode, nextNDays) => setViewMode(mode, nextNDays),
+    onOpenQuickCreate: () => openQuickCreate(null),
+    onToggleSlots: () => {
+      closeTransientDialogs();
+      if (viewMode === "month") {
+        setViewModeState("week");
+      }
+      setSlotsActive((prev) => !prev);
+    },
+    onExitSlots: () => {
+      if (tzPickerOpen) {
+        setTzPickerOpen(false);
+        return;
+      }
+      if (slotsSession.hasActiveDrag()) {
+        slotsSession.cancelPointerDrag();
+        return;
+      }
+      slotsSession.exit();
+    },
+    onToggleTimezoneGutter: handleToggleTimezoneGutter,
+    onOpenSearch: () => {
+      closeTransientDialogs();
+      setSearchOpen(true);
+    },
+    onCloseSearch: () => setSearchOpen(false),
+    onJoinMeeting: ({ url }) => void handleOpenMeetingUrl(url),
+    onNoMeetingLink: () => {
+      // Fallback: check active/upcoming meetings across all visible accounts (outside current scrolled horizon)
+      const fallback = resolveJoinableMeeting(mergedEvents, selectedEvent);
+      if (fallback) {
+        void handleOpenMeetingUrl(fallback.url);
+      } else {
+        showToast("No upcoming video call link found");
+      }
+    },
+    onRsvpEvent: ({ mergeKey, accountId, eventId, responseStatus }) => {
+      const targetEv = horizonVisibleEvents.find((e) => e.mergeKey === mergeKey);
+      if (!targetEv) return;
+      if (
+        pinnedParticipationKey !== null &&
+        !resolveTargetParticipationFailClosed(targetEv, pinnedParticipationKey)
+      ) {
+        showToast("Selected calendar copy is no longer available");
+        return;
+      }
+      void handleRsvp(eventId, accountId, responseStatus);
+    },
+    onOpenEvent: (ev) => selectEventForInspection(ev, null),
+    onEditEvent: (ev) => handleOpenEdit(ev, undefined, true),
+    onDeleteEvent: (ev) => void handleDeleteEvent(ev, undefined, true),
+    onToggleShortcutHud: () => {
+      const next = !shortcutHudOpen;
+      closeTransientDialogs();
+      setShortcutHudOpen(next);
+    },
+    onCloseShortcutHud: () => setShortcutHudOpen(false),
+    onToggleCommandCenter: () => {
+      const next = !commandCenterOpen;
+      closeTransientDialogs();
+      setCommandCenterOpen(next);
+    },
+    onCloseCommandCenter: () => setCommandCenterOpen(false),
+    onClearSelection: () => {
+      setPopoverOpen(false);
+      setSelectedMergeKey(null);
+      setPinnedParticipationKey(null);
+      setActiveParticipation(null);
+    },
+    onClearFocus: () => setFocusedMergeKey(null),
+    onToggleAccount: (accountId) => controls.toggleAccount(accountId),
+    onSoloAccount: (accountId) => controls.soloAccount(accountId),
+    onShowAllAccounts: () => void controls.showAllAccounts(),
+    onSync: () => void handleSyncNow(),
+  });
+
+  const referenceDateYmd =
+    activeRange?.anchorDateKey ?? SSR_FALLBACK_ANCHOR.toISOString().slice(0, 10);
+  const activeRangeLabel = useMemo(() => {
+    if (!isClientMounted || !activeRange || activeRange.days.length === 0) return "";
+    if (activeRange.mode === "month") {
+      const midDay = activeRange.days.find((d) => d.isCurrentMonth) ?? activeRange.days[0];
+      return `${midDay.monthShort} ${midDay.dateKey.slice(0, 4)}`;
+    }
+    const first = activeRange.days[0];
+    const last = activeRange.days[activeRange.days.length - 1];
+    if (first.dateKey === last.dateKey) {
+      return `${first.fullLabel}, ${first.dateKey.slice(0, 4)}`;
+    }
+    if (first.monthShort === last.monthShort) {
+      return `${first.monthShort} ${first.dayNumber} – ${last.dayNumber}, ${last.dateKey.slice(0, 4)}`;
+    }
+    return `${first.monthShort} ${first.dayNumber} – ${last.monthShort} ${last.dayNumber}, ${last.dateKey.slice(0, 4)}`;
+  }, [activeRange, isClientMounted]);
+
+  const gutterOverlap = useMemo(
+    () =>
+      timezoneGutterOpen
+        ? computeWorkingHourOverlap(activeZonesForSlots, referenceDateYmd)
+        : undefined,
+    [activeZonesForSlots, referenceDateYmd, timezoneGutterOpen],
+  );
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0b0d12] text-gray-100">
+      {/* Top Toolbar: macOS traffic-light safe inset + Horizon Nav + Quick Actions */}
+      <header className="flex shrink-0 flex-col border-b border-white/10 bg-[#0e1118]">
+        <div className="app-drag-region flex items-center justify-between gap-3 px-4 pt-2.5 pb-2 pl-20">
+          <div className="flex items-center gap-2.5">
+            <span className="text-sm font-semibold tracking-tight text-white">
+              davecal
+            </span>
+            <div className="app-no-drag flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setAnchorDate((d) =>
+                    stepAnchorDate(d, viewMode, -1, { nDays, timeZone: primaryTimeZone }),
+                  )
+                }
+                title="Previous period (h)"
+                className="rounded px-2 py-1 text-xs text-gray-300 hover:bg-white/10 hover:text-white"
+              >
+                ←
+              </button>
+              <button
+                type="button"
+                onClick={() => setAnchorDate(new Date())}
+                title="Jump to Today (t)"
+                className="rounded px-2.5 py-1 text-xs font-medium text-gray-200 hover:bg-white/10 hover:text-white"
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setAnchorDate((d) =>
+                    stepAnchorDate(d, viewMode, 1, { nDays, timeZone: primaryTimeZone }),
+                  )
+                }
+                title="Next period (l)"
+                className="rounded px-2 py-1 text-xs text-gray-300 hover:bg-white/10 hover:text-white"
+              >
+                →
+              </button>
+            </div>
+            <h1 className="text-sm font-semibold text-gray-100">
+              {activeRangeLabel}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* View Switcher */}
+            <div className="app-no-drag flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5 text-xs">
+              {(
+                [
+                  { label: "Day", mode: "day", keyHint: "D" },
+                  { label: `${nDays}D`, mode: "nday", keyHint: String(nDays) },
+                  { label: "Week", mode: "week", keyHint: "W" },
+                  { label: "Month", mode: "month", keyHint: "M" },
+                ] as const
+              ).map((item) => {
+                const active = viewMode === item.mode;
+                return (
+                  <button
+                    key={item.mode}
+                    type="button"
+                    onClick={() => setViewMode(item.mode)}
+                    title={`${item.label} view (${item.keyHint})`}
+                    className={`rounded-md px-2.5 py-1 font-medium transition ${
+                      active
+                        ? "bg-blue-600 text-white shadow-sm"
+                        : "text-gray-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => openQuickCreate(null)}
+              title="Quick create event (c)"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-blue-500"
+            >
+              <span>+ Event</span>
+              <kbd className="rounded bg-black/25 px-1 font-mono text-[10px] text-blue-100">
+                C
+              </kbd>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                closeTransientDialogs();
+                if (viewMode === "month") setViewModeState("week");
+                setSlotsActive((s) => !s);
+              }}
+              title="Drag-to-copy availability Slots (a)"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                slotsActive
+                  ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                  : "border-white/10 bg-white/[0.04] text-gray-300 hover:bg-white/10"
+              }`}
+            >
+              <span>Slots</span>
+              <kbd className="font-mono text-[10px] opacity-75">A</kbd>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleTimezoneGutter}
+              title="Toggle multi-timezone gutter (z)"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                timezoneGutterOpen
+                  ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                  : "border-white/10 bg-white/[0.04] text-gray-300 hover:bg-white/10"
+              }`}
+            >
+              <span>TZ</span>
+              <kbd className="font-mono text-[10px] opacity-75">Z</kbd>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                closeTransientDialogs();
+                setSearchOpen(true);
+              }}
+              title="Instant search (s or /)"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-gray-300 hover:bg-white/10"
+            >
+              <span>Search</span>
+              <kbd className="font-mono text-[10px] opacity-75">S</kbd>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                closeTransientDialogs();
+                setCommandCenterOpen(true);
+              }}
+              title="Command Center (⌘K)"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-gray-300 hover:bg-white/10"
+            >
+              <span>⌘K</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                closeTransientDialogs();
+                setShortcutHudOpen(true);
+              }}
+              title="Keyboard shortcuts cheat sheet (F)"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-xs font-medium text-gray-300 hover:bg-white/10"
+            >
+              <kbd className="font-mono text-[11px]">F</kbd>
+            </button>
+          </div>
+        </div>
+
+        {/* Account Identity, Color Coding & Toggle/Solo Bar */}
+        <AccountBar
+          accounts={controls.orderedAccounts}
+          calendars={cache.calendars}
+          soloAccountId={controls.effectiveSoloAccountId}
+          isSyncing={cache.isSyncing}
+          lastSyncedAt={cache.lastSyncedAt}
+          syncError={cache.syncError ?? controls.actionError}
+          onToggleAccount={controls.toggleAccount}
+          onSoloAccount={controls.soloAccount}
+          onShowAllAccounts={() => void controls.showAllAccounts()}
+          onPatchAccount={controls.patchAccount}
+          onSync={handleSyncNow}
+          onAddAccount={handleAddAccount}
+          enableGlobalShortcuts={false}
+          className="border-t border-white/5 px-4 py-1.5"
+        />
+      </header>
+
+      {/* Main Unified Calendar Grid (with TimezoneGutter & SlotsOverlay) */}
+      <main className="relative flex min-h-0 flex-1 overflow-hidden">
+        {cache.isHydrated && cache.accounts.length === 0 ? (
+          <div className="pointer-events-none absolute inset-x-0 top-6 z-20 flex justify-center">
+            <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-blue-400/30 bg-[#131826]/95 px-4 py-2.5 shadow-xl backdrop-blur-md">
+              <span className="text-xs text-gray-200">
+                No Google Calendar accounts connected yet. Connect your personal Gmail and Workspace accounts to see them unified here.
+              </span>
+              <button
+                type="button"
+                onClick={handleAddAccount}
+                className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-500"
+              >
+                + Connect Google Account
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <CalendarGrid
+          viewMode={viewMode}
+          nDays={nDays}
+          anchorDate={anchorDate}
+          range={activeRange}
+          events={gridEvents}
+          accounts={controls.orderedAccounts}
+          timeZone={primaryTimeZone}
+          hourHeightPx={DEFAULT_HOUR_HEIGHT_PX}
+          selectedEventKey={selectedMergeKey}
+          focusedEventKey={focusedMergeKey}
+          allDayExpanded={allDayExpanded}
+          onToggleAllDayExpanded={setAllDayExpanded}
+          interactionMode={quickCreateOpen ? "disabled" : slotsActive ? "slots" : "default"}
+          timezoneGutterHeaderSlot={
+            timezoneGutterOpen && viewMode !== "month" ? (
+              <TimezoneGutterHeader
+                timeZones={activeZonesForSlots}
+                referenceDateYmd={referenceDateYmd}
+                overlap={gutterOverlap}
+                onChangeTimeZones={setDisplayTimeZones}
+                pickerOpen={tzPickerOpen}
+                onTogglePicker={(next) => {
+                  if (next) closeQuickCreate();
+                  setTzPickerOpen(next);
+                }}
+              />
+            ) : undefined
+          }
+          timezoneGutterSlot={
+            timezoneGutterOpen && viewMode !== "month" ? (
+              <TimezoneGutterBody
+                timeZones={activeZonesForSlots}
+                referenceDateYmd={referenceDateYmd}
+                hourHeightPx={DEFAULT_HOUR_HEIGHT_PX}
+                overlap={gutterOverlap}
+              />
+            ) : undefined
+          }
+          renderDayOverlay={
+            slotsActive
+              ? (day, hh) => (
+                  <SlotsDayColumnOverlay
+                    session={slotsSession}
+                    dateKey={day.dateKey}
+                    hourHeightPx={hh}
+                  />
+                )
+              : undefined
+          }
+          onSelectEvent={(ev, anchorEl) => {
+            if (ev.mergeKey === GHOST_MERGE_KEY) return;
+            selectEventForInspection(ev, anchorEl);
+          }}
+          onEventDoubleClick={(ev) => {
+            if (ev.mergeKey === GHOST_MERGE_KEY) return;
+            handleOpenEdit(ev);
+          }}
+          onSlotClick={(slot) => {
+            if (!slotsActive) {
+              openQuickCreate(slot);
+            }
+          }}
+          onSlotRangeSelect={(slot) => {
+            if (!slotsActive) {
+              openQuickCreate(slot);
+            }
+          }}
+        />
+
+        {slotsActive ? (
+          <SlotsOverlay
+            session={slotsSession}
+            mode="hud-only"
+            onToggleTimeZone={(tz) =>
+              setDisplayTimeZones((zones) =>
+                normalizeTimeZones(toggleTimeZone(zones, tz), primaryTimeZone),
+              )
+            }
+          />
+        ) : null}
+      </main>
+
+      {/* Event Detail Popover */}
+      <EventPopover
+        event={selectedEvent}
+        accounts={controls.orderedAccounts}
+        subCalendars={cache.calendars}
+        timeZone={primaryTimeZone}
+        isOpen={popoverOpen && Boolean(selectedEvent)}
+        anchorRect={popoverAnchorRect}
+        triggerElement={popoverTriggerEl}
+        onClose={() => setPopoverOpen(false)}
+        onSelectedParticipationChange={(p) => {
+          setActiveParticipation(p);
+          if (p) {
+            setPinnedParticipationKey(getParticipationKey(p));
+          }
+        }}
+        onJoinMeeting={(url) => void handleOpenMeetingUrl(url)}
+        onRsvp={(_ev, participation, status) => {
+          void handleRsvp(participation.eventId, participation.accountId, status);
+        }}
+        onEdit={(ev, participation) => handleOpenEdit(ev, participation)}
+        onDelete={(ev, participation) => void handleDeleteEvent(ev, participation)}
+      />
+
+      {/* NLP Quick-Create Bar (`c`) with Explicit Target-Account Pill */}
+      <QuickCreateBar
+        open={quickCreateOpen}
+        isActiveOverlay={activeOverlay === "quick-create"}
+        accounts={controls.orderedAccounts}
+        subCalendars={cache.calendars}
+        selectedAccountId={defaultTargetAccountId}
+        selectedSubCalendarId={quickCreateSubCalId}
+        onTargetAccountChange={(accId, subCalId) => {
+          setQuickCreateAccountId(accId);
+          setQuickCreateSubCalId(subCalId ?? null);
+        }}
+        initialSlotRange={quickCreateSlot}
+        timeZone={primaryTimeZone}
+        knownAttendees={knownAttendees}
+        onDraftChange={setGhostDraft}
+        onSubmit={handleCreateSubmit}
+        onClose={closeQuickCreate}
+        isSubmitting={quickCreateSubmitting}
+        errorMessage={quickCreateError}
+      />
+
+      {/* Command Center (`Cmd+K`) */}
+      <CommandCenter
+        open={commandCenterOpen}
+        onClose={() => setCommandCenterOpen(false)}
+        accounts={controls.orderedAccounts}
+        viewMode={viewMode}
+        nDays={nDays}
+        referenceDate={anchorDate}
+        timeZone={primaryTimeZone}
+        onJumpToDate={(date) => setAnchorDate(date)}
+        onToggleAccount={controls.toggleAccount}
+        onSoloAccount={controls.soloAccount}
+        onShowAllAccounts={() => void controls.showAllAccounts()}
+        onSetView={(mode, nextNDays) => setViewMode(mode, nextNDays)}
+        onToday={() => setAnchorDate(new Date())}
+        onSync={() => void handleSyncNow()}
+        onOpenQuickCreate={() => openQuickCreate(null)}
+        onOpenSearch={() => {
+          closeTransientDialogs();
+          setSearchOpen(true);
+        }}
+        onToggleSlots={() => {
+          closeTransientDialogs();
+          if (viewMode === "month") setViewModeState("week");
+          setSlotsActive((s) => !s);
+        }}
+        onToggleTimezoneGutter={handleToggleTimezoneGutter}
+        onToggleShortcutHud={() => {
+          closeTransientDialogs();
+          setShortcutHudOpen(true);
+        }}
+        onJoinMeeting={() => {
+          const focusTarget =
+            horizonVisibleEvents.find(
+              (ev) => ev.mergeKey === (selectedMergeKey ?? focusedMergeKey),
+            ) ?? null;
+          const target =
+            resolveJoinableMeeting(horizonVisibleEvents, focusTarget) ??
+            resolveJoinableMeeting(mergedEvents, focusTarget);
+          if (target) {
+            void handleOpenMeetingUrl(target.url);
+          } else {
+            showToast("No upcoming video call link found");
+          }
+        }}
+      />
+
+      {/* Instant Local Search Modal (`s` or `/`) */}
+      <SearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        events={allMergedEvents}
+        timeZone={primaryTimeZone}
+        onSelectEvent={(ev) => {
+          setSearchOpen(false);
+          const jumpDate = resolveEventAnchorDate(ev, primaryTimeZone);
+          if (jumpDate) {
+            setAnchorDate(jumpDate);
+          }
+          // If the chosen search result belongs to an account hidden by Solo or disabled toggle, reveal it
+          const currentlyVisible = mergedEvents.some((m) => m.mergeKey === ev.mergeKey);
+          if (!currentlyVisible) {
+            if (controls.effectiveSoloAccountId) {
+              controls.setSoloAccountId(null);
+            }
+            const primaryAcc = cache.accounts.find((a) => a.id === ev.primaryAccountId);
+            if (primaryAcc && !primaryAcc.enabled) {
+              void controls.patchAccount(primaryAcc.id, { enabled: true }).catch(() => {});
+            }
+          }
+          selectEventForInspection(ev, null);
+        }}
+      />
+
+      {/* Visual Keyboard Shortcut Cheat Sheet (`F`) */}
+      <ShortcutHud
+        open={shortcutHudOpen}
+        onClose={() => setShortcutHudOpen(false)}
+      />
+
+      {/* Inline Event Edit Modal (`e` or Double-Click) */}
+      {editModal ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit event"
+          data-keyboard-modal="true"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setEditModal(null);
+            }
+          }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setEditModal(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        >
+          <form
+            onSubmit={(e) => void handleSaveEdit(e)}
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-white/15 bg-[#121621] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-3">
+              <div className="flex items-center gap-2">
+                <span
+                  className="inline-block h-3 w-3 rounded-full"
+                  style={{ backgroundColor: editModal.participation.colorHex }}
+                />
+                <h2 className="text-sm font-semibold text-white">
+                  Edit Event ({editModal.participation.shortLabel})
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditModal(null)}
+                className="rounded px-2 py-0.5 text-xs text-gray-400 hover:bg-white/10 hover:text-white"
+              >
+                Esc
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-gray-400">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={editModal.title}
+                  onChange={(e) =>
+                    setEditModal((m) =>
+                      m
+                        ? {
+                            ...m,
+                            idempotencyKey: createClientIdempotencyKey(),
+                            title: e.target.value,
+                          }
+                        : m,
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-3 py-1.5 text-sm text-white focus:border-blue-400 focus:outline-none"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-gray-300">
+                <input
+                  type="checkbox"
+                  checked={editModal.isAllDay}
+                  onChange={(e) => {
+                    const nextAllDay = e.target.checked;
+                    setEditModal((m) =>
+                      m ? toggleEditFormAllDay(m, nextAllDay, primaryTimeZone) : m,
+                    );
+                  }}
+                />
+                All-day event
+              </label>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-gray-400">
+                    Start
+                  </label>
+                  <input
+                    type={editModal.isAllDay ? "date" : "datetime-local"}
+                    required
+                    value={editModal.startLocal}
+                    onChange={(e) => {
+                      const nextStart = e.target.value;
+                      setEditModal((m) =>
+                        m ? updateEditFormStartLocal(m, nextStart, primaryTimeZone) : m,
+                      );
+                    }}
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-gray-400">
+                    End
+                  </label>
+                  <input
+                    type={editModal.isAllDay ? "date" : "datetime-local"}
+                    required
+                    min={editModal.isAllDay ? editModal.startLocal : undefined}
+                    value={editModal.endLocal}
+                    onChange={(e) => {
+                      const nextEnd = e.target.value;
+                      setEditModal((m) =>
+                        m ? updateEditFormEndLocal(m, nextEnd, primaryTimeZone) : m,
+                      );
+                    }}
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-gray-400">
+                    Attendees
+                  </label>
+                  {editModal.guestEmails.length > 0 ? (
+                    <span className="text-[11px] text-gray-500">
+                      {editModal.guestEmails.length}{" "}
+                      {editModal.guestEmails.length === 1 ? "guest" : "guests"}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-1 rounded-lg border border-white/15 bg-black/40 p-2 focus-within:border-blue-400">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {editModal.organizerEmail &&
+                    (editModal.guestEmails.length > 0 ||
+                      editModal.initialGuestEmails.length > 0) ? (
+                      <span
+                        title={`Organizer (${editModal.organizerEmail})`}
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[11px] text-gray-300"
+                      >
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                        <span className="truncate">
+                          {editModal.organizerDisplayName || editModal.organizerEmail}
+                        </span>
+                        <span className="rounded bg-white/10 px-1 py-0.2 text-[10px] text-gray-400">
+                          org
+                        </span>
+                      </span>
+                    ) : null}
+
+                    {editModal.guestEmails.map((email) => {
+                      const meta = editModal.attendeeMetaByEmail[email];
+                      const status = meta?.responseStatus ?? "needsAction";
+                      const dotClass =
+                        status === "accepted"
+                          ? "bg-emerald-400"
+                          : status === "tentative"
+                            ? "bg-amber-400"
+                            : status === "declined"
+                              ? "bg-rose-400"
+                              : "bg-gray-400";
+                      const chipText = meta?.displayName
+                        ? `${meta.displayName} <${email}>`
+                        : email;
+                      return (
+                        <span
+                          key={email}
+                          title={`${email} (${status})`}
+                          className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-100"
+                        >
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                          <span className="truncate">{chipText}</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${email}`}
+                            onClick={() =>
+                              setEditModal((m) =>
+                                m ? removeEditFormAttendee(m, email) : m,
+                              )
+                            }
+                            className="ml-0.5 text-violet-300 hover:text-white"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+
+                    <div className="flex min-w-[160px] flex-1 items-center gap-1">
+                      <input
+                        type="text"
+                        value={editModal.attendeeInput}
+                        aria-label="Add attendee email"
+                        placeholder={
+                          editModal.guestEmails.length === 0
+                            ? "Add guest name or email…"
+                            : "+ Add guest…"
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEditDismissedAttendeeQuery(null);
+                          if (/[,;\n]/.test(val)) {
+                            const parts = val.split(/[,;\n]+/);
+                            const trailing = parts.pop() ?? "";
+                            const completedChunk = parts.join(",");
+                            const parsed = parseAttendeeEmailTokens(completedChunk);
+                            if (parsed.invalid.length > 0) {
+                              showToast(`Invalid attendee email: ${parsed.invalid.join(", ")}`);
+                              setEditModal((m) =>
+                                m ? { ...m, attendeeInput: val } : m,
+                              );
+                              return;
+                            }
+                            setEditModal((m) => {
+                              if (!m) return m;
+                              const withAdded =
+                                parsed.emails.length > 0
+                                  ? addEditFormAttendees(m, parsed.emails)
+                                  : m;
+                              return { ...withAdded, attendeeInput: trailing };
+                            });
+                            return;
+                          }
+                          setEditModal((m) =>
+                            m ? { ...m, attendeeInput: val } : m,
+                          );
+                        }}
+                        onKeyDown={(e) => {
+                          if (editAttendeeSuggestions.length > 0) {
+                            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                              e.preventDefault();
+                              const delta = e.key === "ArrowDown" ? 1 : -1;
+                              setEditAttendeeHighlight(
+                                (prev) =>
+                                  (prev + delta + editAttendeeSuggestions.length) %
+                                  editAttendeeSuggestions.length,
+                              );
+                              return;
+                            }
+                            if (e.key === "Enter" || e.key === "Tab") {
+                              e.preventDefault();
+                              const chosen =
+                                editAttendeeSuggestions[editAttendeeHighlight] ??
+                                editAttendeeSuggestions[0];
+                              if (chosen) {
+                                setEditModal((m) =>
+                                  m ? addEditFormAttendees(m, [chosen]) : m,
+                                );
+                              }
+                              return;
+                            }
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setEditDismissedAttendeeQuery(editAttendeeQuery);
+                              return;
+                            }
+                          }
+
+                          if (e.key === "Enter" && editModal.attendeeInput.trim()) {
+                            e.preventDefault();
+                            const parsed = parseAttendeeEmailTokens(editModal.attendeeInput);
+                            if (parsed.invalid.length > 0) {
+                              showToast(`Invalid attendee email: ${parsed.invalid.join(", ")}`);
+                              return;
+                            }
+                            if (parsed.emails.length > 0) {
+                              setEditModal((m) =>
+                                m ? addEditFormAttendees(m, parsed.emails) : m,
+                              );
+                            }
+                            return;
+                          }
+
+                          if (
+                            e.key === "Backspace" &&
+                            editModal.attendeeInput === "" &&
+                            editModal.guestEmails.length > 0
+                          ) {
+                            e.preventDefault();
+                            const lastEmail =
+                              editModal.guestEmails[editModal.guestEmails.length - 1];
+                            setEditModal((m) =>
+                              m ? removeEditFormAttendee(m, lastEmail) : m,
+                            );
+                          }
+                        }}
+                        className="w-full bg-transparent px-1 py-0.5 text-xs text-white placeholder-gray-500 focus:outline-none"
+                      />
+                      {editModal.attendeeInput.trim() ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const parsed = parseAttendeeEmailTokens(editModal.attendeeInput);
+                            if (parsed.invalid.length > 0) {
+                              showToast(`Invalid attendee email: ${parsed.invalid.join(", ")}`);
+                              return;
+                            }
+                            if (parsed.emails.length > 0) {
+                              setEditModal((m) =>
+                                m ? addEditFormAttendees(m, parsed.emails) : m,
+                              );
+                            }
+                          }}
+                          className="shrink-0 rounded bg-blue-600/30 px-2 py-0.5 text-[11px] font-medium text-blue-200 hover:bg-blue-600/50"
+                        >
+                          Add
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+
+                {editAttendeeSuggestions.length > 0 ? (
+                  <div
+                    role="listbox"
+                    aria-label="Edit attendee suggestions"
+                    className="mt-1.5 max-h-36 overflow-y-auto rounded-lg border border-white/10 bg-[#0d1018] p-1 shadow-xl"
+                  >
+                    {editAttendeeSuggestions.map((suggestion, idx) => (
+                      <button
+                        key={suggestion.email}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === editAttendeeHighlight}
+                        onClick={() =>
+                          setEditModal((m) =>
+                            m ? addEditFormAttendees(m, [suggestion]) : m,
+                          )
+                        }
+                        className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
+                          idx === editAttendeeHighlight
+                            ? "bg-white/10 text-white"
+                            : "text-gray-300 hover:bg-white/5"
+                        }`}
+                      >
+                        <span className="truncate">
+                          {suggestion.displayName ? (
+                            <>
+                              <span className="font-medium">{suggestion.displayName}</span>{" "}
+                              <span className="text-gray-400">&lt;{suggestion.email}&gt;</span>
+                            </>
+                          ) : (
+                            suggestion.email
+                          )}
+                        </span>
+                        <span className="ml-2 shrink-0 text-[10px] text-gray-500">
+                          Enter / Tab
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-gray-400">
+                  Location
+                </label>
+                <input
+                  type="text"
+                  value={editModal.location}
+                  onChange={(e) =>
+                    setEditModal((m) =>
+                      m
+                        ? {
+                            ...m,
+                            idempotencyKey: createClientIdempotencyKey(),
+                            location: e.target.value,
+                          }
+                        : m,
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-3 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-gray-400">
+                  Description
+                </label>
+                <textarea
+                  rows={3}
+                  value={editModal.description}
+                  onChange={(e) =>
+                    setEditModal((m) =>
+                      m
+                        ? {
+                            ...m,
+                            idempotencyKey: createClientIdempotencyKey(),
+                            description: e.target.value,
+                          }
+                        : m,
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-3 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                />
+              </div>
+
+              {editModal.event.recurringEventId ? (
+                <div className="flex items-center gap-4 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-gray-300">
+                  <span className="font-medium text-gray-400">Apply to:</span>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="radio"
+                      name="scope"
+                      checked={editModal.scope === "single"}
+                      onChange={() =>
+                        setEditModal((m) =>
+                          m
+                            ? {
+                                ...m,
+                                idempotencyKey: createClientIdempotencyKey(),
+                                scope: "single",
+                              }
+                            : m,
+                        )
+                      }
+                    />
+                    This event
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="radio"
+                      name="scope"
+                      checked={editModal.scope === "following"}
+                      onChange={() =>
+                        setEditModal((m) =>
+                          m
+                            ? {
+                                ...m,
+                                idempotencyKey: createClientIdempotencyKey(),
+                                scope: "following",
+                              }
+                            : m,
+                        )
+                      }
+                    />
+                    This & following
+                  </label>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditModal(null)}
+                className="rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-gray-300 hover:bg-white/10"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSubmitting}
+                className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+              >
+                {editSubmitting ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {/* Non-blocking status toast */}
+      {toast ? (
+        <div
+          role={toast.priority === "error" ? "alert" : "status"}
+          className={`pointer-events-none fixed bottom-4 left-4 z-50 rounded-xl border px-3.5 py-2 text-xs font-medium shadow-xl backdrop-blur-md ${
+            toast.priority === "error"
+              ? "border-rose-500/40 bg-rose-950/90 text-rose-100"
+              : "border-white/15 bg-[#151a28]/95 text-gray-100"
+          }`}
+        >
+          {toast.message}
+        </div>
+      ) : null}
+    </div>
+  );
+}

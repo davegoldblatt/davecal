@@ -1,0 +1,29 @@
+name: Cloud Calendar Delta Sync
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Trigger davecal cloud delta sync
+        env:
+          DAVECAL_APP_URL: ${{ secrets.DAVECAL_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DAVECAL_APP_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "Secrets not yet configured; skipping."
+            exit 0
+          fi
+          TMP_BODY="$(mktemp)"
+          trap 'rm -f "$TMP_BODY"' EXIT
+          HTTP_STATUS="$(curl -sS -o "$TMP_BODY" -w "%{http_code}" --max-time 58 --retry 2 --retry-delay 2 -H "Authorization: Bearer ${CRON_SECRET}" "${DAVECAL_APP_URL%/}/api/sync/cron" || echo "000")"
+          node scripts/summarize-cron-sync.mjs "$HTTP_STATUS" "$TMP_BODY"

@@ -1,0 +1,2280 @@
+import { createHash, randomUUID } from "node:crypto";
+import type {
+  AttendeeRecord,
+  CalendarEventRecord,
+  CreateEventRequest,
+  ResponseStatus,
+  UpdateEventRequest,
+} from "../../types/calendar";
+import { acquireGlobalSeqLock, type DbClient, type DbExecutor } from "../db/client";
+import { getCommittedWatermark, mapEventRow } from "../db/queries";
+import { GoogleApiError, type GoogleEventAttendee, type GoogleEventItem } from "../google/calendar-api";
+import { extractConferenceUrl } from "../google/conference";
+import { zonedDateMidnightToUtcIso } from "../google/timezone";
+import {
+  SYNC_FORWARD_HORIZON_MS,
+  SYNC_PAST_HORIZON_MS,
+  tombstoneEvent,
+  upsertNormalizedGoogleEvent,
+  upsertNormalizedGoogleEventsBatch,
+  type NormalizedGoogleEventWriteInput,
+} from "../sync/engine";
+import {
+  deleteGoogleEvent,
+  fetchGoogleEventById,
+  insertGoogleEvent,
+  listGoogleEventInstances,
+  patchGoogleEvent,
+  withAccountGoogleToken,
+  type GoogleConferencePayload,
+  type GoogleEventWithRecurrence,
+  type GoogleEventWritePayload,
+} from "./googleCalendarWrite";
+import {
+  buildSplitRecurrenceRules,
+  getGoogleDateComparableMs,
+  parseOriginalStartMsFromGoogleInstanceId,
+  parseRruleCount,
+  type GoogleDateField,
+} from "./recurrence";
+
+const WRITABLE_ACCESS_ROLES = new Set(["owner", "writer"]);
+
+export class WritebackError extends Error {
+  readonly status: 400 | 403 | 404 | 409 | 502;
+  readonly code: string;
+  readonly currentEvent?: CalendarEventRecord;
+  readonly masterRestored?: boolean;
+
+  constructor(
+    status: 400 | 403 | 404 | 409 | 502,
+    code: string,
+    message: string,
+    extra?: { currentEvent?: CalendarEventRecord; masterRestored?: boolean },
+  ) {
+    super(message);
+    this.name = "WritebackError";
+    this.status = status;
+    this.code = code;
+    this.currentEvent = extra?.currentEvent;
+    this.masterRestored = extra?.masterRestored;
+  }
+}
+
+export interface WritebackOptions {
+  idempotencyKey?: string | null;
+  expectedEtag?: string | null;
+  fetchFn?: typeof fetch;
+  envelopeKey?: string;
+  clientId?: string;
+  clientSecret?: string;
+  now?: Date;
+}
+
+interface JoinedEventContextRow extends Record<string, unknown> {
+  id: string;
+  account_id: string;
+  sub_calendar_id: string;
+  google_event_id: string;
+  ical_uid: string | null;
+  status: string;
+  title: string;
+  description: string | null;
+  location: string | null;
+  html_link: string | null;
+  conference_url: string | null;
+  start_iso: string;
+  end_iso: string;
+  is_all_day: boolean;
+  time_zone: string | null;
+  organizer_email: string | null;
+  self_response_status: string | null;
+  attendees: unknown;
+  recurring_event_id: string | null;
+  etag: string | null;
+  deleted_at: string | Date | null;
+  change_seq: string | number | bigint;
+  updated_at: string | Date;
+  account_email: string;
+  account_enabled: boolean;
+  google_calendar_id: string;
+  calendar_access_role: string;
+  calendar_time_zone: string;
+}
+
+interface TargetCalendarRow extends Record<string, unknown> {
+  sub_calendar_id: string;
+  google_calendar_id: string;
+  access_role: string;
+  time_zone: string;
+  is_primary: boolean;
+  account_email: string;
+  account_enabled: boolean;
+}
+
+function addDaysToYmd(ymd: string, deltaDays: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return ymd;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  return d.toISOString().slice(0, 10);
+}
+
+function isoToCalendarYmd(iso: string, timeZone: string): string {
+  const trimmed = iso.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const midnightMatch = /^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.000)?Z$/.exec(trimmed);
+  if (midnightMatch) {
+    return midnightMatch[1];
+  }
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime())) {
+    throw new WritebackError(400, "INVALID_DATE", `Invalid event date: ${iso}`);
+  }
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timeZone || "UTC",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const y = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const mo = parts.find((p) => p.type === "month")?.value ?? "01";
+  const da = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${y}-${mo}-${da}`;
+}
+
+function buildGoogleTimingFields(params: {
+  startIso: string;
+  endIso: string;
+  isAllDay: boolean;
+  timeZone: string;
+  clearOpposite?: boolean;
+}): { start: GoogleDateField; end: GoogleDateField } {
+  if (params.isAllDay) {
+    const startDate = isoToCalendarYmd(params.startIso, params.timeZone);
+    let endDate = isoToCalendarYmd(params.endIso, params.timeZone);
+    if (endDate <= startDate) {
+      endDate = addDaysToYmd(startDate, 1);
+    }
+    return {
+      start: params.clearOpposite ? { date: startDate, dateTime: null } : { date: startDate },
+      end: params.clearOpposite ? { date: endDate, dateTime: null } : { date: endDate },
+    };
+  }
+
+  const startMs = Date.parse(params.startIso);
+  const endMs = Date.parse(params.endIso);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+    throw new WritebackError(
+      400,
+      "INVALID_TIME_RANGE",
+      "Timed event endIso must be strictly after startIso",
+    );
+  }
+  const startDt = new Date(startMs).toISOString();
+  const endDt = new Date(endMs).toISOString();
+  return {
+    start: params.clearOpposite
+      ? { dateTime: startDt, timeZone: params.timeZone, date: null }
+      : { dateTime: startDt, timeZone: params.timeZone },
+    end: params.clearOpposite
+      ? { dateTime: endDt, timeZone: params.timeZone, date: null }
+      : { dateTime: endDt, timeZone: params.timeZone },
+  };
+}
+
+function computeSyncWindow(now: Date): { timeMin: string; timeMax: string } {
+  const min = new Date(now.getTime() - SYNC_PAST_HORIZON_MS);
+  const max = new Date(now.getTime() + SYNC_FORWARD_HORIZON_MS);
+  min.setUTCMilliseconds(0);
+  max.setUTCMilliseconds(0);
+  return { timeMin: min.toISOString(), timeMax: max.toISOString() };
+}
+
+/**
+ * Generates a deterministic Google Calendar v3 event id using only lowercase hex (`[0-9a-f]`),
+ * which is a strict subset of Google's allowed base32hex (`[a-v0-9]{5,1024}`) character set.
+ */
+export function deriveDeterministicGoogleEventId(scopeKey: string, idempotencyKey: string): string {
+  return createHash("sha256")
+    .update(`${scopeKey}:${idempotencyKey.trim()}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function normalizeEmailList(emails: string[] | undefined): string[] | undefined {
+  if (!emails) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of emails) {
+    const norm = raw.trim().toLowerCase();
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function computeCreateFingerprint(req: CreateEventRequest, timeZone: string): string {
+  const isAllDay = Boolean(req.isAllDay);
+  const timing = buildGoogleTimingFields({
+    startIso: req.startIso,
+    endIso: req.endIso,
+    isAllDay,
+    timeZone,
+  });
+  const canonical = {
+    accountId: req.accountId,
+    subCalendarId: req.subCalendarId ?? null,
+    title: req.title.trim(),
+    isAllDay,
+    start: timing.start.date ?? timing.start.dateTime ?? "",
+    end: timing.end.date ?? timing.end.dateTime ?? "",
+    location: req.location?.trim() || null,
+    description: req.description ?? null,
+    attendeeEmails: (normalizeEmailList(req.attendeeEmails) ?? []).slice().sort(),
+    createMeetLink: Boolean(req.createMeetLink),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
+}
+
+function buildAttendeesFromEmails(
+  emails: string[],
+  existingAttendees: AttendeeRecord[] = [],
+  organizerEmail?: string | null,
+): GoogleEventAttendee[] {
+  const existingByEmail = new Map(
+    existingAttendees.map((a) => [a.email.toLowerCase(), a]),
+  );
+  const normOrg = organizerEmail?.trim().toLowerCase() || null;
+  return emails.map((email) => {
+    const prior = existingByEmail.get(email);
+    const isOrg = Boolean(prior?.organizer) || (normOrg !== null && email === normOrg);
+    return {
+      email,
+      ...(prior?.displayName ? { displayName: prior.displayName } : {}),
+      ...(isOrg ? { organizer: true } : {}),
+      ...(prior?.responseStatus
+        ? { responseStatus: prior.responseStatus }
+        : isOrg
+          ? { responseStatus: "accepted" }
+          : {}),
+    };
+  });
+}
+
+async function resolveTargetCalendarForCreate(
+  db: DbClient,
+  accountId: string,
+  subCalendarId?: string,
+): Promise<TargetCalendarRow> {
+  const res = subCalendarId
+    ? await db.query<TargetCalendarRow>(
+        `SELECT c.id AS sub_calendar_id,
+                c.google_calendar_id,
+                c.access_role,
+                c.time_zone,
+                c.is_primary,
+                a.email AS account_email,
+                a.enabled AS account_enabled
+         FROM calendars c
+         JOIN accounts a ON a.id = c.account_id
+         WHERE c.id = $1 AND c.account_id = $2
+         LIMIT 1`,
+        [subCalendarId, accountId],
+      )
+    : await db.query<TargetCalendarRow>(
+        `SELECT c.id AS sub_calendar_id,
+                c.google_calendar_id,
+                c.access_role,
+                c.time_zone,
+                c.is_primary,
+                a.email AS account_email,
+                a.enabled AS account_enabled
+         FROM calendars c
+         JOIN accounts a ON a.id = c.account_id
+         WHERE c.account_id = $1
+         ORDER BY c.is_primary DESC, c.id ASC
+         LIMIT 1`,
+        [accountId],
+      );
+
+  const row = res.rows[0];
+  if (!row) {
+    throw new WritebackError(
+      404,
+      "CALENDAR_NOT_FOUND",
+      "Target account or writable calendar was not found",
+    );
+  }
+  if (!row.account_enabled) {
+    throw new WritebackError(
+      403,
+      "ACCOUNT_DISABLED",
+      "Target Google account is disabled; select an enabled account",
+    );
+  }
+  if (!WRITABLE_ACCESS_ROLES.has(row.access_role)) {
+    throw new WritebackError(
+      403,
+      "CALENDAR_READ_ONLY",
+      `Target calendar has read-only access (${row.access_role})`,
+    );
+  }
+  return row;
+}
+
+const EVENT_CONTEXT_SELECT = `
+  SELECT e.id, e.account_id, e.sub_calendar_id, e.google_event_id, e.ical_uid,
+         e.status, e.title, e.description, e.location, e.html_link, e.conference_url,
+         e.start_iso, e.end_iso, e.is_all_day, e.time_zone, e.organizer_email,
+         e.self_response_status, e.attendees, e.recurring_event_id, e.etag,
+         e.deleted_at, e.change_seq::text AS change_seq, e.updated_at,
+         a.email AS account_email, a.enabled AS account_enabled,
+         c.google_calendar_id, c.access_role AS calendar_access_role,
+         c.time_zone AS calendar_time_zone
+  FROM events e
+  JOIN accounts a ON a.id = e.account_id
+  JOIN calendars c ON c.id = e.sub_calendar_id
+`;
+
+async function loadEventContext(
+  db: DbClient,
+  eventId: string,
+  options: { allowDeleted?: boolean } = {},
+): Promise<JoinedEventContextRow> {
+  const whereClause = options.allowDeleted
+    ? `WHERE e.id = $1`
+    : `WHERE e.id = $1 AND e.deleted_at IS NULL AND e.status <> 'cancelled'`;
+  const res = await db.query<JoinedEventContextRow>(
+    `${EVENT_CONTEXT_SELECT} ${whereClause} LIMIT 1`,
+    [eventId],
+  );
+  const row = res.rows[0];
+  if (!row) {
+    throw new WritebackError(404, "EVENT_NOT_FOUND", `Event ${eventId} not found`);
+  }
+  return row;
+}
+
+function assertWritableContext(row: JoinedEventContextRow): void {
+  if (!row.account_enabled) {
+    throw new WritebackError(403, "ACCOUNT_DISABLED", "Owning Google account is disabled");
+  }
+  if (!WRITABLE_ACCESS_ROLES.has(row.calendar_access_role)) {
+    throw new WritebackError(
+      403,
+      "CALENDAR_READ_ONLY",
+      `Calendar access role '${row.calendar_access_role}' does not allow modifications`,
+    );
+  }
+}
+
+interface MirrorCalendarTarget extends Record<string, unknown> {
+  sub_calendar_id: string;
+  account_id: string;
+  google_calendar_id: string;
+  access_role: string;
+  time_zone: string;
+  account_email: string;
+}
+
+function isPrivateOrConfidentialVisibility(visibility: string | undefined): boolean {
+  const norm = visibility?.trim().toLowerCase();
+  return norm === "private" || norm === "confidential";
+}
+
+function projectGoogleItemForCalendarRole(
+  item: GoogleEventWithRecurrence,
+  accessRole: string,
+): GoogleEventItem | null {
+  if (accessRole === "none") {
+    return null;
+  }
+  if (
+    accessRole === "freeBusyReader" ||
+    (accessRole === "reader" && isPrivateOrConfidentialVisibility(item.visibility))
+  ) {
+    return {
+      id: item.id,
+      iCalUID: item.iCalUID,
+      status: item.status,
+      summary: "(No title)",
+      start: item.start,
+      end: item.end,
+      recurringEventId: item.recurringEventId,
+      etag: item.etag,
+      updated: item.updated,
+    };
+  }
+  return {
+    ...item,
+    ...(item.attendees
+      ? {
+          attendees: item.attendees.map(({ self: _self, ...rest }) => rest),
+        }
+      : {}),
+  };
+}
+
+async function findSameGoogleCalendarMirrors(
+  exec: DbExecutor,
+  googleCalendarId: string,
+  excludeSubCalendarId: string,
+): Promise<MirrorCalendarTarget[]> {
+  if (!googleCalendarId || googleCalendarId.trim().toLowerCase() === "primary") {
+    return [];
+  }
+  const res = await exec.query<MirrorCalendarTarget>(
+    `SELECT c.id AS sub_calendar_id,
+            c.account_id,
+            c.google_calendar_id,
+            c.access_role,
+            c.time_zone,
+            a.email AS account_email
+     FROM calendars c
+     JOIN accounts a ON a.id = c.account_id
+     WHERE LOWER(c.google_calendar_id) = LOWER($1)
+       AND LOWER(c.google_calendar_id) <> 'primary'
+       AND c.access_role <> 'none'
+       AND c.id <> $2`,
+    [googleCalendarId, excludeSubCalendarId],
+  );
+  return res.rows;
+}
+
+async function mirrorUpsertsAcrossSameGoogleCalendar(
+  db: DbClient,
+  googleCalendarId: string,
+  excludeSubCalendarId: string,
+  items: readonly GoogleEventWithRecurrence[],
+): Promise<CalendarEventRecord[]> {
+  if (items.length === 0) return [];
+  const preCheck = await findSameGoogleCalendarMirrors(db, googleCalendarId, excludeSubCalendarId);
+  if (preCheck.length === 0) return [];
+
+  return db.withTransaction(async (tx) => {
+    await acquireGlobalSeqLock(tx);
+    // Re-resolve destination permissions inside the global lock so a concurrent access downgrade
+    // cannot be overwritten with stale pre-lock details.
+    const mirrors = await findSameGoogleCalendarMirrors(tx, googleCalendarId, excludeSubCalendarId);
+    if (mirrors.length === 0) return [];
+
+    const batchInputs: NormalizedGoogleEventWriteInput[] = [];
+    for (const mirror of mirrors) {
+      for (const item of items) {
+        const projected = projectGoogleItemForCalendarRole(item, mirror.access_role);
+        if (!projected) continue;
+        batchInputs.push({
+          accountId: mirror.account_id,
+          accountEmail: mirror.account_email,
+          subCalendarId: mirror.sub_calendar_id,
+          calendarTimeZone: mirror.time_zone,
+          item: projected,
+        });
+      }
+    }
+    return upsertNormalizedGoogleEventsBatch(tx, batchInputs, { returnRecords: true });
+  });
+}
+
+async function mirrorTombstonesAcrossSameGoogleCalendarInTx(
+  tx: DbExecutor,
+  googleCalendarId: string,
+  excludeSubCalendarId: string,
+  googleEventIds: readonly string[],
+): Promise<string[]> {
+  if (googleEventIds.length === 0) return [];
+  const mirrors = await findSameGoogleCalendarMirrors(tx, googleCalendarId, excludeSubCalendarId);
+  if (mirrors.length === 0) return [];
+
+  const mirrorSubCalIds = mirrors.map((m) => m.sub_calendar_id);
+  const res = await tx.query<{ id: string }>(
+    `UPDATE events
+     SET status = 'cancelled',
+         deleted_at = COALESCE(deleted_at, NOW()),
+         change_seq = nextval('global_change_seq'),
+         updated_at = NOW()
+     WHERE sub_calendar_id = ANY($1::text[])
+       AND google_event_id = ANY($2::text[])
+       AND deleted_at IS NULL
+     RETURNING id`,
+    [mirrorSubCalIds, Array.from(new Set(googleEventIds))],
+  );
+  return res.rows.map((r) => r.id);
+}
+
+function isRowSelfOrganized(row: JoinedEventContextRow): boolean {
+  const org = row.organizer_email?.trim().toLowerCase() || "";
+  if (!org) return false;
+  return org === row.account_email.trim().toLowerCase();
+}
+
+async function propagateOrganizerICalUidUpdate(
+  db: DbClient,
+  row: JoinedEventContextRow,
+  updatedItem: GoogleEventWithRecurrence,
+): Promise<CalendarEventRecord[]> {
+  const cleanUid = row.ical_uid?.trim() || "";
+  if (!cleanUid || !isRowSelfOrganized(row)) {
+    return [];
+  }
+
+  const selectSiblingsSql = `
+    SELECT e.google_event_id,
+           e.etag,
+           e.sub_calendar_id,
+           e.account_id,
+           a.email AS account_email,
+           c.access_role,
+           c.time_zone
+    FROM events e
+    JOIN calendars c ON c.id = e.sub_calendar_id
+    JOIN accounts a ON a.id = e.account_id
+    WHERE e.ical_uid = $1
+      AND e.start_iso = $2
+      AND LOWER(c.google_calendar_id) <> LOWER($3)
+      AND c.access_role <> 'none'
+      AND e.deleted_at IS NULL
+      AND e.status <> 'cancelled'
+  `;
+
+  const preCheck = await db.query<{ google_event_id: string }>(selectSiblingsSql, [
+    cleanUid,
+    row.start_iso,
+    row.google_calendar_id,
+  ]);
+  if (preCheck.rows.length === 0) {
+    return [];
+  }
+
+  return db.withTransaction(async (tx) => {
+    await acquireGlobalSeqLock(tx);
+    const siblingRows = await tx.query<{
+      google_event_id: string;
+      etag: string | null;
+      sub_calendar_id: string;
+      account_id: string;
+      account_email: string;
+      access_role: string;
+      time_zone: string;
+    }>(selectSiblingsSql, [cleanUid, row.start_iso, row.google_calendar_id]);
+
+    const batchInputs: NormalizedGoogleEventWriteInput[] = [];
+    for (const sib of siblingRows.rows) {
+      const projected = projectGoogleItemForCalendarRole(
+        {
+          ...updatedItem,
+          id: sib.google_event_id,
+          etag: sib.etag ?? undefined,
+        },
+        sib.access_role,
+      );
+      if (!projected) continue;
+      batchInputs.push({
+        accountId: sib.account_id,
+        accountEmail: sib.account_email,
+        subCalendarId: sib.sub_calendar_id,
+        calendarTimeZone: sib.time_zone,
+        item: projected,
+      });
+    }
+    return upsertNormalizedGoogleEventsBatch(tx, batchInputs, { returnRecords: true });
+  });
+}
+
+async function propagateOrganizerICalUidTombstoneInTx(
+  tx: DbExecutor,
+  row: JoinedEventContextRow,
+): Promise<string[]> {
+  const cleanUid = row.ical_uid?.trim() || "";
+  if (!cleanUid || !isRowSelfOrganized(row)) {
+    return [];
+  }
+  const res = await tx.query<{ id: string }>(
+    `UPDATE events e
+     SET status = 'cancelled',
+         deleted_at = COALESCE(e.deleted_at, NOW()),
+         change_seq = nextval('global_change_seq'),
+         updated_at = NOW()
+     FROM calendars c
+     WHERE c.id = e.sub_calendar_id
+       AND e.ical_uid = $1
+       AND e.start_iso = $2
+       AND LOWER(c.google_calendar_id) <> LOWER($3)
+       AND e.deleted_at IS NULL
+     RETURNING e.id`,
+    [cleanUid, row.start_iso, row.google_calendar_id],
+  );
+  return res.rows.map((r) => r.id);
+}
+
+async function findWritableDuplicateAppointments(
+  db: DbClient,
+  row: JoinedEventContextRow,
+): Promise<JoinedEventContextRow[]> {
+  const normTitle = row.title.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!normTitle || normTitle === "(no title)" || normTitle === "(untitled)") {
+    return [];
+  }
+  if (row.google_calendar_id.trim().toLowerCase() === "primary") {
+    return [];
+  }
+
+  const ownedEmailsRes = await db.query<{ email: string }>(`SELECT email FROM accounts`);
+  const ownedEmails = new Set(ownedEmailsRes.rows.map((r) => r.email.trim().toLowerCase()));
+  const rowOrg = row.organizer_email?.trim().toLowerCase() || "";
+  if (rowOrg && !ownedEmails.has(rowOrg)) {
+    return [];
+  }
+
+  const candidates = await db.query<JoinedEventContextRow & { is_primary: boolean }>(
+    `SELECT e.id, e.account_id, e.sub_calendar_id, e.google_event_id, e.ical_uid,
+            e.status, e.title, e.description, e.location, e.html_link, e.conference_url,
+            e.start_iso, e.end_iso, e.is_all_day, e.time_zone, e.organizer_email,
+            e.self_response_status, e.attendees, e.recurring_event_id, e.etag,
+            e.deleted_at, e.change_seq::text AS change_seq, e.updated_at,
+            a.email AS account_email, a.enabled AS account_enabled,
+            c.google_calendar_id, c.access_role AS calendar_access_role,
+            c.time_zone AS calendar_time_zone, c.is_primary
+     FROM events e
+     JOIN accounts a ON a.id = e.account_id
+     JOIN calendars c ON c.id = e.sub_calendar_id
+     WHERE e.deleted_at IS NULL
+       AND e.status <> 'cancelled'
+       AND a.enabled = TRUE
+       AND c.access_role IN ('owner', 'writer')
+       AND LOWER(c.google_calendar_id) <> LOWER($1)
+       AND LOWER(c.google_calendar_id) <> 'primary'
+       AND e.is_all_day = $2
+       AND e.start_iso = $3
+       AND e.end_iso = $4
+       AND COALESCE(e.ical_uid, '') <> COALESCE($5, '')
+     ORDER BY c.is_primary DESC, c.id ASC`,
+    [
+      row.google_calendar_id,
+      Boolean(row.is_all_day),
+      row.start_iso,
+      row.end_iso,
+      row.ical_uid ?? "",
+    ],
+  );
+
+  const byCalendarId = new Map<string, JoinedEventContextRow>();
+  for (const cand of candidates.rows) {
+    const candTitle = cand.title.replace(/\s+/g, " ").trim().toLowerCase();
+    if (candTitle !== normTitle) continue;
+    const candOrg = cand.organizer_email?.trim().toLowerCase() || "";
+    if (candOrg && !ownedEmails.has(candOrg)) continue;
+    if (
+      row.conference_url &&
+      cand.conference_url &&
+      row.conference_url !== cand.conference_url
+    ) {
+      continue;
+    }
+    const calKey = cand.google_calendar_id.trim().toLowerCase();
+    if (!byCalendarId.has(calKey)) {
+      byCalendarId.set(calKey, cand);
+    }
+  }
+
+  return Array.from(byCalendarId.values());
+}
+
+async function selectExistingEventInTx(
+  tx: DbExecutor,
+  subCalendarId: string,
+  googleEventId: string,
+): Promise<{
+  record: CalendarEventRecord;
+  changeSeqBig: bigint;
+  etag: string | null;
+  deletedAt: string | null;
+} | null> {
+  const res = await tx.query<{
+    id: string;
+    account_id: string;
+    sub_calendar_id: string;
+    google_event_id: string;
+    ical_uid: string | null;
+    status: string;
+    title: string;
+    description: string | null;
+    location: string | null;
+    html_link: string | null;
+    conference_url: string | null;
+    start_iso: string;
+    end_iso: string;
+    is_all_day: boolean;
+    time_zone: string | null;
+    organizer_email: string | null;
+    self_response_status: string | null;
+    attendees: unknown;
+    recurring_event_id: string | null;
+    etag: string | null;
+    deleted_at: string | Date | null;
+    change_seq: string;
+    updated_at: string | Date;
+  }>(
+    `SELECT id, account_id, sub_calendar_id, google_event_id, ical_uid, status, title,
+            description, location, html_link, conference_url, start_iso, end_iso, is_all_day,
+            time_zone, organizer_email, self_response_status, attendees, recurring_event_id,
+            etag, deleted_at, change_seq::text AS change_seq, updated_at
+     FROM events
+     WHERE sub_calendar_id = $1 AND google_event_id = $2
+     LIMIT 1`,
+    [subCalendarId, googleEventId],
+  );
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  const record = mapEventRow(r);
+  return {
+    record,
+    changeSeqBig: BigInt(r.change_seq),
+    etag: r.etag,
+    deletedAt: record.deletedAt,
+  };
+}
+
+async function assertSubCalendarAccessInTx(
+  tx: DbExecutor,
+  subCalendarId: string,
+  options: { requireWritable?: boolean } = {},
+): Promise<string> {
+  const res = await tx.query<{ access_role: string }>(
+    `SELECT access_role FROM calendars WHERE id = $1`,
+    [subCalendarId],
+  );
+  const accessRole = res.rows[0]?.access_role;
+  if (!accessRole || accessRole === "none") {
+    throw new WritebackError(
+      403,
+      "CALENDAR_ACCESS_REVOKED",
+      "Calendar access was revoked while the mutation was in flight",
+    );
+  }
+  if (options.requireWritable && !WRITABLE_ACCESS_ROLES.has(accessRole)) {
+    throw new WritebackError(
+      403,
+      "READ_ONLY_CALENDAR",
+      "Calendar write permission was downgraded while the mutation was in flight",
+    );
+  }
+  return accessRole;
+}
+
+/**
+ * Upserts a Google event into Postgres while verifying that no newer concurrent write
+ * or sync committed a more recent provider version since `startWatermarkCursor`.
+ */
+async function upsertEventWithConcurrencyGuard(
+  db: DbClient,
+  target: {
+    accountId: string;
+    accountEmail: string;
+    subCalendarId: string;
+    googleCalendarId: string;
+    calendarTimeZone: string;
+  },
+  item: GoogleEventItem,
+  startWatermarkCursor: string,
+  options: WritebackOptions,
+  overrideSelfResponseStatus?: ResponseStatus,
+): Promise<CalendarEventRecord> {
+  const startSeqBig = BigInt(startWatermarkCursor);
+
+  const upsertWithSelfOverride = async (
+    tx: DbExecutor,
+    googleItem: GoogleEventItem,
+  ): Promise<CalendarEventRecord> => {
+    const saved = await upsertNormalizedGoogleEvent(tx, {
+      accountId: target.accountId,
+      accountEmail: target.accountEmail,
+      subCalendarId: target.subCalendarId,
+      calendarTimeZone: target.calendarTimeZone,
+      item: googleItem,
+    });
+    if (overrideSelfResponseStatus && saved.selfResponseStatus !== overrideSelfResponseStatus) {
+      await tx.query(
+        `UPDATE events SET self_response_status = $2 WHERE id = $1`,
+        [saved.id, overrideSelfResponseStatus],
+      );
+      return { ...saved, selfResponseStatus: overrideSelfResponseStatus };
+    }
+    return saved;
+  };
+
+  const firstAttempt = await db.withTransaction(async (tx) => {
+    await acquireGlobalSeqLock(tx);
+    await assertSubCalendarAccessInTx(tx, target.subCalendarId, { requireWritable: true });
+    const existing = await selectExistingEventInTx(tx, target.subCalendarId, item.id);
+    if (existing && existing.changeSeqBig > startSeqBig) {
+      if (existing.etag === (item.etag ?? null) && existing.deletedAt === null) {
+        return { kind: "done" as const, record: existing.record };
+      }
+      return { kind: "stale_race" as const, existing };
+    }
+    const saved = await upsertWithSelfOverride(tx, item);
+    return { kind: "done" as const, record: saved };
+  });
+
+  if (firstAttempt.kind === "done") {
+    return firstAttempt.record;
+  }
+
+  // A concurrent write or sync committed to this row while our write was in flight:
+  // ask Google for the authoritative current state before publishing to Postgres.
+  let authoritative: GoogleEventWithRecurrence | null = null;
+  let cancelledOnGoogle = false;
+  try {
+    authoritative = await withAccountGoogleToken(
+      {
+        db,
+        accountId: target.accountId,
+        fetchFn: options.fetchFn,
+        envelopeKey: options.envelopeKey,
+        clientId: options.clientId,
+        clientSecret: options.clientSecret,
+      },
+      (accessToken, fetchFn) =>
+        fetchGoogleEventById(accessToken, target.googleCalendarId, item.id, fetchFn),
+    );
+    if (authoritative.status === "cancelled") {
+      cancelledOnGoogle = true;
+    }
+  } catch (err) {
+    if (err instanceof GoogleApiError && (err.status === 404 || err.status === 410)) {
+      cancelledOnGoogle = true;
+    } else {
+      throw mapGoogleWriteError(err);
+    }
+  }
+
+  return db.withTransaction(async (tx) => {
+    await acquireGlobalSeqLock(tx);
+    await assertSubCalendarAccessInTx(tx, target.subCalendarId, { requireWritable: true });
+    const current = await selectExistingEventInTx(tx, target.subCalendarId, item.id);
+    if (cancelledOnGoogle) {
+      await tombstoneEvent(tx, target.subCalendarId, item.id);
+      if (current) {
+        return { ...current.record, status: "cancelled", deletedAt: new Date().toISOString() };
+      }
+      throw new WritebackError(404, "EVENT_NOT_FOUND", "Event was deleted concurrently");
+    }
+    if (current && current.etag === (authoritative!.etag ?? null) && current.deletedAt === null) {
+      return current.record;
+    }
+    const authAttendees = authoritative!.attendees ?? [];
+    const authSelfIdx = resolveSingleParticipantIndex(
+      authAttendees,
+      target.accountEmail,
+      target.googleCalendarId,
+    );
+    const authSelfStatus =
+      authSelfIdx !== -1
+        ? (authAttendees[authSelfIdx].responseStatus as ResponseStatus | undefined)
+        : undefined;
+    const saved = await upsertNormalizedGoogleEvent(tx, {
+      accountId: target.accountId,
+      accountEmail: target.accountEmail,
+      subCalendarId: target.subCalendarId,
+      calendarTimeZone: target.calendarTimeZone,
+      item: authoritative!,
+    });
+    if (
+      authSelfStatus &&
+      (authSelfStatus === "accepted" ||
+        authSelfStatus === "declined" ||
+        authSelfStatus === "tentative" ||
+        authSelfStatus === "needsAction") &&
+      saved.selfResponseStatus !== authSelfStatus
+    ) {
+      await tx.query(`UPDATE events SET self_response_status = $2 WHERE id = $1`, [
+        saved.id,
+        authSelfStatus,
+      ]);
+      return { ...saved, selfResponseStatus: authSelfStatus };
+    }
+    return saved;
+  });
+}
+
+async function handleGooglePreconditionConflict(
+  db: DbClient,
+  row: JoinedEventContextRow,
+  options: WritebackOptions,
+): Promise<never> {
+  try {
+    const latest = await withAccountGoogleToken(
+      {
+        db,
+        accountId: row.account_id,
+        fetchFn: options.fetchFn,
+        envelopeKey: options.envelopeKey,
+        clientId: options.clientId,
+        clientSecret: options.clientSecret,
+      },
+      (accessToken, fetchFn) =>
+        fetchGoogleEventById(accessToken, row.google_calendar_id, row.google_event_id, fetchFn),
+    );
+    if (latest.status === "cancelled") {
+      await db.withTransaction(async (tx) => {
+        await acquireGlobalSeqLock(tx);
+        await tombstoneEvent(tx, row.sub_calendar_id, row.google_event_id);
+      });
+      throw new WritebackError(
+        409,
+        "ETAG_CONFLICT",
+        "Event was deleted on Google Calendar since it was loaded",
+      );
+    }
+    const refreshed = await db.withTransaction(async (tx) => {
+      await acquireGlobalSeqLock(tx);
+      const currentRole = await assertSubCalendarAccessInTx(tx, row.sub_calendar_id, {
+        requireWritable: false,
+      });
+      const projectedLatest = projectGoogleItemForCalendarRole(latest, currentRole);
+      if (!projectedLatest) {
+        throw new WritebackError(
+          403,
+          "CALENDAR_ACCESS_REVOKED",
+          "Calendar access was revoked while resolving conflict",
+        );
+      }
+      return upsertNormalizedGoogleEvent(tx, {
+        accountId: row.account_id,
+        accountEmail: row.account_email,
+        subCalendarId: row.sub_calendar_id,
+        calendarTimeZone: row.calendar_time_zone,
+        item: projectedLatest,
+      });
+    });
+    throw new WritebackError(
+      409,
+      "ETAG_CONFLICT",
+      "Event was modified on Google Calendar; refresh and retry",
+      { currentEvent: refreshed },
+    );
+  } catch (err) {
+    if (err instanceof WritebackError) {
+      throw err;
+    }
+    if (err instanceof GoogleApiError && (err.status === 404 || err.status === 410)) {
+      await db.withTransaction(async (tx) => {
+        await acquireGlobalSeqLock(tx);
+        await tombstoneEvent(tx, row.sub_calendar_id, row.google_event_id);
+      });
+    }
+    throw new WritebackError(
+      409,
+      "ETAG_CONFLICT",
+      "Event conflicted with a newer version on Google Calendar",
+      { currentEvent: mapEventRow(row) },
+    );
+  }
+}
+
+function mapGoogleWriteError(err: unknown): WritebackError {
+  if (err instanceof WritebackError) return err;
+  if (err instanceof GoogleApiError) {
+    if (err.status === 403) {
+      return new WritebackError(403, "GOOGLE_FORBIDDEN", err.message);
+    }
+    if (err.status === 404 || err.status === 410) {
+      return new WritebackError(404, "GOOGLE_NOT_FOUND", err.message);
+    }
+    if (err.status === 409 || err.status === 412) {
+      return new WritebackError(409, "GOOGLE_CONFLICT", err.message);
+    }
+    return new WritebackError(502, "GOOGLE_API_ERROR", err.message);
+  }
+  return new WritebackError(
+    502,
+    "GOOGLE_WRITE_FAILED",
+    err instanceof Error ? err.message : "Google Calendar write failed",
+  );
+}
+
+export async function createCalendarEvent(
+  db: DbClient,
+  request: CreateEventRequest,
+  options: WritebackOptions = {},
+): Promise<{ event: CalendarEventRecord; replayed: boolean }> {
+  const target = await resolveTargetCalendarForCreate(
+    db,
+    request.accountId,
+    request.subCalendarId,
+  );
+  const startWatermark = await getCommittedWatermark(db);
+  const timeZone = request.timeZone || target.time_zone || "UTC";
+  const isAllDay = Boolean(request.isAllDay);
+  const timing = buildGoogleTimingFields({
+    startIso: request.startIso,
+    endIso: request.endIso,
+    isAllDay,
+    timeZone,
+  });
+  const attendeeEmails = normalizeEmailList(request.attendeeEmails);
+  const idempotencyKey = options.idempotencyKey?.trim() || null;
+  const reqFingerprint = computeCreateFingerprint(request, timeZone);
+  const deterministicId = idempotencyKey
+    ? deriveDeterministicGoogleEventId(
+        `${request.accountId}:${target.google_calendar_id}`,
+        idempotencyKey,
+      )
+    : undefined;
+
+  const insertPayload: GoogleEventWritePayload = {
+    ...(deterministicId ? { id: deterministicId } : {}),
+    summary: request.title.trim(),
+    ...timing,
+    ...(request.location?.trim() ? { location: request.location.trim() } : {}),
+    ...(request.description !== undefined ? { description: request.description } : {}),
+    ...(attendeeEmails !== undefined
+      ? { attendees: buildAttendeesFromEmails(attendeeEmails) }
+      : {}),
+    extendedProperties: {
+      private: {
+        davecalReqHash: reqFingerprint,
+      },
+    },
+    ...(request.createMeetLink
+      ? {
+          conferenceData: {
+            createRequest: {
+              requestId: idempotencyKey || randomUUID(),
+              conferenceSolutionKey: { type: "hangoutsMeet" },
+            },
+          },
+        }
+      : {}),
+  };
+
+  let replayed = false;
+  let savedGoogleItem: GoogleEventWithRecurrence;
+
+  try {
+    savedGoogleItem = await withAccountGoogleToken(
+      {
+        db,
+        accountId: request.accountId,
+        fetchFn: options.fetchFn,
+        envelopeKey: options.envelopeKey,
+        clientId: options.clientId,
+        clientSecret: options.clientSecret,
+      },
+      async (accessToken, fetchFn) => {
+        try {
+          return await insertGoogleEvent(accessToken, target.google_calendar_id, insertPayload, {
+            conferenceDataVersion: request.createMeetLink ? 1 : 0,
+            fetchFn,
+          });
+        } catch (err) {
+          if (deterministicId && err instanceof GoogleApiError && err.status === 409) {
+            replayed = true;
+            const existing = await fetchGoogleEventById(
+              accessToken,
+              target.google_calendar_id,
+              deterministicId,
+              fetchFn,
+            );
+            const priorFingerprint = existing.extendedProperties?.private?.davecalReqHash;
+            // Exact unchanged replay: preserve any external Google edits without overwriting them.
+            if (priorFingerprint === reqFingerprint) {
+              return existing;
+            }
+
+            // User deliberately edited draft fields before retrying: apply full updated payload,
+            // including explicit attendee removals (attendees: []) and Meet removal (conferenceData: null).
+            const existingHasMeet = Boolean(
+              existing.conferenceData || existing.hangoutLink || extractConferenceUrl(existing),
+            );
+            const wantMeet = Boolean(request.createMeetLink);
+            const patchConference =
+              wantMeet && !existingHasMeet
+                ? {
+                    createRequest: {
+                      requestId: `${idempotencyKey ?? deterministicId}-meet`,
+                      conferenceSolutionKey: { type: "hangoutsMeet" as const },
+                    },
+                  }
+                : !wantMeet && existingHasMeet
+                  ? null
+                  : undefined;
+
+            const patchPayload: GoogleEventWritePayload = {
+              summary: request.title.trim(),
+              ...buildGoogleTimingFields({
+                startIso: request.startIso,
+                endIso: request.endIso,
+                isAllDay,
+                timeZone,
+                clearOpposite: true,
+              }),
+              location: request.location?.trim() || null,
+              description: request.description ?? null,
+              attendees: buildAttendeesFromEmails(attendeeEmails ?? []),
+              extendedProperties: {
+                private: {
+                  ...(existing.extendedProperties?.private ?? {}),
+                  davecalReqHash: reqFingerprint,
+                },
+              },
+              ...(patchConference !== undefined ? { conferenceData: patchConference } : {}),
+            };
+            return await patchGoogleEvent(
+              accessToken,
+              target.google_calendar_id,
+              deterministicId,
+              patchPayload,
+              {
+                ifMatch: existing.etag,
+                conferenceDataVersion: patchConference !== undefined ? 1 : 0,
+                fetchFn,
+              },
+            );
+          }
+          throw err;
+        }
+      },
+    );
+  } catch (err) {
+    throw mapGoogleWriteError(err);
+  }
+
+  const event = await upsertEventWithConcurrencyGuard(
+    db,
+    {
+      accountId: request.accountId,
+      accountEmail: target.account_email,
+      subCalendarId: target.sub_calendar_id,
+      googleCalendarId: target.google_calendar_id,
+      calendarTimeZone: target.time_zone,
+    },
+    savedGoogleItem,
+    startWatermark.cursor,
+    options,
+  );
+
+  await mirrorUpsertsAcrossSameGoogleCalendar(
+    db,
+    target.google_calendar_id,
+    target.sub_calendar_id,
+    [savedGoogleItem],
+  );
+
+  return { event, replayed };
+}
+
+function buildUpdatePayloadFromRequest(
+  request: UpdateEventRequest,
+  row: JoinedEventContextRow,
+): GoogleEventWritePayload {
+  const effectiveIsAllDay =
+    request.isAllDay !== undefined ? request.isAllDay : Boolean(row.is_all_day);
+  const timeZone = row.time_zone || row.calendar_time_zone || "UTC";
+  const payload: GoogleEventWritePayload = {};
+
+  if (request.title !== undefined) {
+    payload.summary = request.title.trim();
+  }
+  if (request.location !== undefined) {
+    payload.location = request.location.trim() || null;
+  }
+  if (request.description !== undefined) {
+    payload.description = request.description;
+  }
+  if (request.attendeeEmails !== undefined) {
+    const normalized = normalizeEmailList(request.attendeeEmails) ?? [];
+    const existing = mapEventRow(row).attendees;
+    payload.attendees = buildAttendeesFromEmails(normalized, existing, row.organizer_email);
+  }
+  if (request.startIso !== undefined || request.endIso !== undefined || request.isAllDay !== undefined) {
+    const startIso = request.startIso ?? row.start_iso;
+    const endIso = request.endIso ?? row.end_iso;
+    const timing = buildGoogleTimingFields({
+      startIso,
+      endIso,
+      isAllDay: effectiveIsAllDay,
+      timeZone,
+      clearOpposite: request.isAllDay !== undefined && request.isAllDay !== Boolean(row.is_all_day),
+    });
+    payload.start = timing.start;
+    payload.end = timing.end;
+  }
+
+  return payload;
+}
+
+function cloneConferenceForSplit(
+  source: GoogleEventWithRecurrence,
+  splitSeriesId: string,
+): GoogleConferencePayload | undefined {
+  const conf = source.conferenceData;
+  if (conf) {
+    if (conf.createRequest) {
+      return conf;
+    }
+    if (conf.conferenceSolution?.key?.type === "hangoutsMeet" || conf.entryPoints?.length) {
+      // Preserve entry points / conference metadata or create a fresh Meet link if needed.
+      return {
+        ...(conf.conferenceId ? { conferenceId: conf.conferenceId } : {}),
+        ...(conf.conferenceSolution ? { conferenceSolution: conf.conferenceSolution } : {}),
+        ...(conf.entryPoints ? { entryPoints: conf.entryPoints } : {}),
+      };
+    }
+  }
+  if (source.hangoutLink) {
+    return {
+      createRequest: {
+        requestId: `${splitSeriesId}-meet`,
+        conferenceSolutionKey: { type: "hangoutsMeet" },
+      },
+    };
+  }
+  return undefined;
+}
+
+function toSafeCreateFromMasterAndPatch(
+  master: GoogleEventWithRecurrence,
+  instance: GoogleEventWithRecurrence | null,
+  request: UpdateEventRequest,
+  row: JoinedEventContextRow,
+  splitRecurrence: string[],
+  splitSeriesId: string,
+): GoogleEventWritePayload {
+  const effectiveIsAllDay =
+    request.isAllDay !== undefined ? request.isAllDay : Boolean(row.is_all_day);
+  const timeZone =
+    row.time_zone ||
+    instance?.start?.timeZone ||
+    master.start?.timeZone ||
+    row.calendar_time_zone ||
+    "UTC";
+  const startIso = request.startIso ?? row.start_iso;
+  const endIso = request.endIso ?? row.end_iso;
+  const timing = buildGoogleTimingFields({
+    startIso,
+    endIso,
+    isAllDay: effectiveIsAllDay,
+    timeZone,
+  });
+
+  const existingAttendees = mapEventRow(row).attendees;
+  const attendees =
+    request.attendeeEmails !== undefined
+      ? buildAttendeesFromEmails(
+          normalizeEmailList(request.attendeeEmails) ?? [],
+          existingAttendees,
+          row.organizer_email,
+        )
+      : (instance?.attendees ?? master.attendees);
+
+  const visibility = instance?.visibility ?? master.visibility;
+  const transparency = instance?.transparency ?? master.transparency;
+  const guestsCanInviteOthers =
+    instance?.guestsCanInviteOthers ?? master.guestsCanInviteOthers;
+  const guestsCanModify = instance?.guestsCanModify ?? master.guestsCanModify;
+  const guestsCanSeeOtherGuests =
+    instance?.guestsCanSeeOtherGuests ?? master.guestsCanSeeOtherGuests;
+  const reminders = instance?.reminders ?? master.reminders;
+  const conferenceData =
+    (instance ? cloneConferenceForSplit(instance, splitSeriesId) : undefined) ??
+    cloneConferenceForSplit(master, splitSeriesId);
+
+  return {
+    id: splitSeriesId,
+    summary: (request.title ?? instance?.summary ?? master.summary ?? row.title).trim(),
+    ...(request.location !== undefined
+      ? { location: request.location.trim() || null }
+      : instance?.location !== undefined
+        ? { location: instance.location }
+        : master.location !== undefined
+          ? { location: master.location }
+          : {}),
+    ...(request.description !== undefined
+      ? { description: request.description }
+      : instance?.description !== undefined
+        ? { description: instance.description }
+        : master.description !== undefined
+          ? { description: master.description }
+          : {}),
+    ...(visibility !== undefined ? { visibility } : {}),
+    ...(transparency !== undefined ? { transparency } : {}),
+    ...(guestsCanInviteOthers !== undefined ? { guestsCanInviteOthers } : {}),
+    ...(guestsCanModify !== undefined ? { guestsCanModify } : {}),
+    ...(guestsCanSeeOtherGuests !== undefined ? { guestsCanSeeOtherGuests } : {}),
+    ...(reminders !== undefined ? { reminders } : {}),
+    ...(conferenceData !== undefined ? { conferenceData } : {}),
+    ...timing,
+    ...(attendees ? { attendees } : {}),
+    recurrence: splitRecurrence,
+  };
+}
+
+function classifyAffectedLocalRowsByOriginalStart(params: {
+  localRows: Array<{
+    id: string;
+    google_event_id: string;
+    window_start_at: string | Date | null;
+  }>;
+  targetRowId: string;
+  originalStartBoundaryMs: number;
+  instancesBeforeSplit: GoogleEventWithRecurrence[];
+  calendarTimeZone: string;
+}): string[] {
+  const originalStartByGoogleId = new Map<string, number>();
+  for (const inst of params.instancesBeforeSplit) {
+    if (!inst.id) continue;
+    const ms = getGoogleDateComparableMs(
+      inst.originalStartTime ?? inst.start,
+      params.calendarTimeZone,
+    );
+    originalStartByGoogleId.set(inst.id, ms);
+  }
+
+  const toTombstone: string[] = [];
+  for (const local of params.localRows) {
+    if (local.id === params.targetRowId) {
+      toTombstone.push(local.id);
+      continue;
+    }
+    const instMs =
+      originalStartByGoogleId.get(local.google_event_id) ??
+      parseOriginalStartMsFromGoogleInstanceId(local.google_event_id, params.calendarTimeZone) ??
+      (local.window_start_at ? new Date(local.window_start_at).getTime() : 0);
+    if (instMs >= params.originalStartBoundaryMs) {
+      toTombstone.push(local.id);
+    }
+  }
+  return toTombstone;
+}
+
+async function fetchVerifiedWindowOccurrences(
+  accessToken: string,
+  googleCalendarId: string,
+  seriesId: string,
+  now: Date,
+  fetchFn: typeof fetch,
+): Promise<GoogleEventWithRecurrence[]> {
+  const { timeMin, timeMax } = computeSyncWindow(now);
+  let expanded: GoogleEventWithRecurrence[];
+  try {
+    expanded = await listGoogleEventInstances(
+      accessToken,
+      googleCalendarId,
+      seriesId,
+      { timeMin, timeMax, showDeleted: false },
+      fetchFn,
+    );
+  } catch (err) {
+    throw new WritebackError(
+      502,
+      "SPLIT_EXPAND_FAILED",
+      err instanceof Error ? err.message : "Failed to expand split recurring occurrences",
+    );
+  }
+  const occurrences = expanded.filter(
+    (inst) => inst.id && inst.id !== seriesId && inst.status !== "cancelled",
+  );
+  if (occurrences.length === 0) {
+    throw new WritebackError(
+      502,
+      "SPLIT_EXPAND_FAILED",
+      "Recurring series expansion returned no concrete occurrence records",
+    );
+  }
+  return occurrences;
+}
+
+export async function updateCalendarEvent(
+  db: DbClient,
+  eventId: string,
+  request: UpdateEventRequest,
+  options: WritebackOptions = {},
+): Promise<{
+  event: CalendarEventRecord;
+  updatedEvents: CalendarEventRecord[];
+  deletedEventIds?: string[];
+  deletedChangeSeq?: string;
+}> {
+  const startWatermark = await getCommittedWatermark(db);
+  const now = options.now ?? new Date();
+  const hasIdempotencyKey = Boolean(options.idempotencyKey?.trim());
+  const row = await loadEventContext(db, eventId, {
+    allowDeleted: request.scope === "following" && hasIdempotencyKey,
+  });
+  assertWritableContext(row);
+
+  if (row.deleted_at === null && options.expectedEtag && row.etag && options.expectedEtag !== row.etag) {
+    throw new WritebackError(
+      409,
+      "ETAG_CONFLICT",
+      "Event was modified since you loaded it; refresh and retry",
+      { currentEvent: mapEventRow(row) },
+    );
+  }
+  const ifMatch = options.expectedEtag ?? row.etag ?? undefined;
+
+  if (request.scope !== "following" || !row.recurring_event_id) {
+    if (row.deleted_at !== null) {
+      throw new WritebackError(404, "EVENT_NOT_FOUND", `Event ${eventId} not found`);
+    }
+    const duplicateSiblings = await findWritableDuplicateAppointments(db, row);
+    const patchPayload = buildUpdatePayloadFromRequest(request, row);
+    let updatedItem: GoogleEventWithRecurrence;
+    try {
+      updatedItem = await withAccountGoogleToken(
+        {
+          db,
+          accountId: row.account_id,
+          fetchFn: options.fetchFn,
+          envelopeKey: options.envelopeKey,
+          clientId: options.clientId,
+          clientSecret: options.clientSecret,
+        },
+        (accessToken, fetchFn) =>
+          patchGoogleEvent(accessToken, row.google_calendar_id, row.google_event_id, patchPayload, {
+            ifMatch,
+            fetchFn,
+          }),
+      );
+    } catch (err) {
+      if (err instanceof GoogleApiError && (err.status === 412 || err.status === 409)) {
+        return handleGooglePreconditionConflict(db, row, options);
+      }
+      throw mapGoogleWriteError(err);
+    }
+
+    const saved = await upsertEventWithConcurrencyGuard(
+      db,
+      {
+        accountId: row.account_id,
+        accountEmail: row.account_email,
+        subCalendarId: row.sub_calendar_id,
+        googleCalendarId: row.google_calendar_id,
+        calendarTimeZone: row.calendar_time_zone,
+      },
+      updatedItem,
+      startWatermark.cursor,
+      options,
+    );
+
+    const sameCalendarMirrors = await mirrorUpsertsAcrossSameGoogleCalendar(
+      db,
+      row.google_calendar_id,
+      row.sub_calendar_id,
+      [updatedItem],
+    );
+    const organizerICalMirrors = await propagateOrganizerICalUidUpdate(db, row, updatedItem);
+
+    const duplicateUpdated: CalendarEventRecord[] = [];
+    for (const dup of duplicateSiblings) {
+      try {
+        const dupPayload = buildUpdatePayloadFromRequest({ ...request, scope: "single" }, dup);
+        const dupGoogleItem = await withAccountGoogleToken(
+          {
+            db,
+            accountId: dup.account_id,
+            fetchFn: options.fetchFn,
+            envelopeKey: options.envelopeKey,
+            clientId: options.clientId,
+            clientSecret: options.clientSecret,
+          },
+          (accessToken, fetchFn) =>
+            patchGoogleEvent(accessToken, dup.google_calendar_id, dup.google_event_id, dupPayload, {
+              ifMatch: dup.etag ?? undefined,
+              fetchFn,
+            }),
+        );
+        const dupSaved = await upsertEventWithConcurrencyGuard(
+          db,
+          {
+            accountId: dup.account_id,
+            accountEmail: dup.account_email,
+            subCalendarId: dup.sub_calendar_id,
+            googleCalendarId: dup.google_calendar_id,
+            calendarTimeZone: dup.calendar_time_zone,
+          },
+          dupGoogleItem,
+          startWatermark.cursor,
+          options,
+        );
+        duplicateUpdated.push(dupSaved);
+        const dupMirrors = await mirrorUpsertsAcrossSameGoogleCalendar(
+          db,
+          dup.google_calendar_id,
+          dup.sub_calendar_id,
+          [dupGoogleItem],
+        );
+        duplicateUpdated.push(...dupMirrors);
+      } catch {
+        // Best-effort secondary calendar duplicate propagation: never fail the primary edit.
+      }
+    }
+
+    return {
+      event: saved,
+      updatedEvents: [saved, ...sameCalendarMirrors, ...organizerICalMirrors, ...duplicateUpdated],
+    };
+  }
+
+  // Recurring "This and following" series split
+  const splitKey = options.idempotencyKey?.trim() || `${row.google_event_id}:following`;
+  const splitSeriesId = deriveDeterministicGoogleEventId(
+    `${row.account_id}:${row.google_calendar_id}:${row.recurring_event_id}:split`,
+    splitKey,
+  );
+
+  const tz = row.time_zone || row.calendar_time_zone || "UTC";
+  let originalStartBoundaryMs =
+    parseOriginalStartMsFromGoogleInstanceId(row.google_event_id, tz) ??
+    (row.is_all_day
+      ? Date.parse(zonedDateMidnightToUtcIso(row.start_iso.slice(0, 10), tz))
+      : Date.parse(row.start_iso));
+  let instancesBeforeSplit: GoogleEventWithRecurrence[] = [];
+  let createdOrRecoveredSeries: GoogleEventWithRecurrence | null = null;
+  let splitOccurrences: GoogleEventWithRecurrence[] = [];
+
+  try {
+    await withAccountGoogleToken(
+      {
+        db,
+        accountId: row.account_id,
+        fetchFn: options.fetchFn,
+        envelopeKey: options.envelopeKey,
+        clientId: options.clientId,
+        clientSecret: options.clientSecret,
+      },
+      async (accessToken, fetchFn) => {
+        // Check deterministic split series FIRST so recovery succeeds even if Google removed the old occurrence.
+        let preExistingSplit: GoogleEventWithRecurrence | null = null;
+        try {
+          preExistingSplit = await fetchGoogleEventById(
+            accessToken,
+            row.google_calendar_id,
+            splitSeriesId,
+            fetchFn,
+          );
+        } catch (err) {
+          if (!(err instanceof GoogleApiError && (err.status === 404 || err.status === 410))) {
+            throw err;
+          }
+        }
+
+        const masterId = row.recurring_event_id!;
+        const { timeMin, timeMax } = computeSyncWindow(now);
+        try {
+          instancesBeforeSplit = await listGoogleEventInstances(
+            accessToken,
+            row.google_calendar_id,
+            masterId,
+            { timeMin, timeMax, showDeleted: true },
+            fetchFn,
+          );
+        } catch {
+          instancesBeforeSplit = [];
+        }
+
+        if (preExistingSplit && preExistingSplit.status !== "cancelled") {
+          createdOrRecoveredSeries = await patchGoogleEvent(
+            accessToken,
+            row.google_calendar_id,
+            splitSeriesId,
+            buildUpdatePayloadFromRequest(request, row),
+            { ifMatch: preExistingSplit.etag, fetchFn },
+          );
+          splitOccurrences = await fetchVerifiedWindowOccurrences(
+            accessToken,
+            row.google_calendar_id,
+            splitSeriesId,
+            now,
+            fetchFn,
+          );
+          return;
+        }
+
+        if (row.deleted_at !== null) {
+          throw new WritebackError(404, "EVENT_NOT_FOUND", `Event ${eventId} not found`);
+        }
+
+        const instance = await fetchGoogleEventById(
+          accessToken,
+          row.google_calendar_id,
+          row.google_event_id,
+          fetchFn,
+        );
+        // Verify selected occurrence has not moved forward since the version the user saw.
+        if (ifMatch && instance.etag && instance.etag !== ifMatch) {
+          throw new GoogleApiError(412, "Precondition Failed");
+        }
+
+        const resolvedMasterId = instance.recurringEventId ?? masterId;
+        const master = await fetchGoogleEventById(
+          accessToken,
+          row.google_calendar_id,
+          resolvedMasterId,
+          fetchFn,
+        );
+
+        const originalStart: GoogleDateField =
+          instance.originalStartTime ?? instance.start ?? { dateTime: row.start_iso };
+        originalStartBoundaryMs = getGoogleDateComparableMs(originalStart, tz);
+        const masterStartMs = getGoogleDateComparableMs(master.start, tz);
+
+        if (originalStartBoundaryMs <= masterStartMs || !master.recurrence?.length) {
+          const directPatch = buildUpdatePayloadFromRequest(request, row);
+          createdOrRecoveredSeries = await patchGoogleEvent(
+            accessToken,
+            row.google_calendar_id,
+            resolvedMasterId,
+            directPatch,
+            { ifMatch: master.etag, fetchFn },
+          );
+          splitOccurrences = await fetchVerifiedWindowOccurrences(
+            accessToken,
+            row.google_calendar_id,
+            resolvedMasterId,
+            now,
+            fetchFn,
+          );
+          return;
+        }
+
+        let priorCount: number | undefined;
+        if (parseRruleCount(master.recurrence) !== null) {
+          if (instancesBeforeSplit.length === 0) {
+            const instTimeMax = originalStart.dateTime
+              ? new Date(new Date(originalStart.dateTime).getTime() - 1000).toISOString()
+              : `${originalStart.date!.slice(0, 10)}T00:00:00.000Z`;
+            instancesBeforeSplit = await listGoogleEventInstances(
+              accessToken,
+              row.google_calendar_id,
+              resolvedMasterId,
+              { timeMax: instTimeMax, showDeleted: true },
+              fetchFn,
+            );
+          }
+          priorCount = instancesBeforeSplit.filter(
+            (inst) =>
+              getGoogleDateComparableMs(inst.originalStartTime ?? inst.start, tz) <
+              originalStartBoundaryMs,
+          ).length;
+        }
+
+        const { masterRecurrence, splitRecurrence } = buildSplitRecurrenceRules({
+          masterRecurrence: master.recurrence,
+          originalStart,
+          priorOccurrenceCount: priorCount,
+          calendarTimeZone: tz,
+        });
+
+        const newSeriesPayload = toSafeCreateFromMasterAndPatch(
+          master,
+          instance,
+          request,
+          row,
+          splitRecurrence,
+          splitSeriesId,
+        );
+
+        // 1) Truncate master recurrence rule up to originalStart - 1
+        const truncatedMaster = await patchGoogleEvent(
+          accessToken,
+          row.google_calendar_id,
+          resolvedMasterId,
+          { recurrence: masterRecurrence },
+          { ifMatch: master.etag, fetchFn },
+        );
+
+        // 2) Insert new series for this & following occurrences
+        try {
+          createdOrRecoveredSeries = await insertGoogleEvent(
+            accessToken,
+            row.google_calendar_id,
+            newSeriesPayload,
+            {
+              conferenceDataVersion: newSeriesPayload.conferenceData ? 1 : 0,
+              fetchFn,
+            },
+          );
+        } catch (insertErr) {
+          if (insertErr instanceof GoogleApiError && insertErr.status === 409) {
+            const existingSplit = await fetchGoogleEventById(
+              accessToken,
+              row.google_calendar_id,
+              splitSeriesId,
+              fetchFn,
+            );
+            createdOrRecoveredSeries = await patchGoogleEvent(
+              accessToken,
+              row.google_calendar_id,
+              splitSeriesId,
+              buildUpdatePayloadFromRequest(request, row),
+              { ifMatch: existingSplit.etag, fetchFn },
+            );
+          } else {
+            // Probe Google before deciding whether to restore the truncated master.
+            let confirmedMissing = false;
+            let recoveredAfterLostReply: GoogleEventWithRecurrence | null = null;
+            try {
+              recoveredAfterLostReply = await fetchGoogleEventById(
+                accessToken,
+                row.google_calendar_id,
+                splitSeriesId,
+                fetchFn,
+              );
+            } catch (probeErr) {
+              if (
+                probeErr instanceof GoogleApiError &&
+                (probeErr.status === 404 || probeErr.status === 410)
+              ) {
+                confirmedMissing = true;
+              }
+            }
+
+            if (recoveredAfterLostReply && recoveredAfterLostReply.status !== "cancelled") {
+              createdOrRecoveredSeries = await patchGoogleEvent(
+                accessToken,
+                row.google_calendar_id,
+                splitSeriesId,
+                buildUpdatePayloadFromRequest(request, row),
+                { ifMatch: recoveredAfterLostReply.etag, fetchFn },
+              );
+            } else if (confirmedMissing) {
+              let masterRestored = false;
+              try {
+                await patchGoogleEvent(
+                  accessToken,
+                  row.google_calendar_id,
+                  resolvedMasterId,
+                  { recurrence: master.recurrence },
+                  { ifMatch: truncatedMaster.etag, fetchFn },
+                );
+                masterRestored = true;
+              } catch {
+                masterRestored = false;
+              }
+              throw new WritebackError(
+                502,
+                "SPLIT_INSERT_FAILED",
+                insertErr instanceof Error
+                  ? insertErr.message
+                  : "Failed to create split recurring series",
+                { masterRestored },
+              );
+            } else {
+              throw new WritebackError(
+                502,
+                "SPLIT_RECOVERY_UNCERTAIN",
+                insertErr instanceof Error
+                  ? insertErr.message
+                  : "Split insert failed and confirmation lookup did not complete",
+                { masterRestored: false },
+              );
+            }
+          }
+        }
+
+        splitOccurrences = await fetchVerifiedWindowOccurrences(
+          accessToken,
+          row.google_calendar_id,
+          createdOrRecoveredSeries.id,
+          now,
+          fetchFn,
+        );
+      },
+    );
+  } catch (err) {
+    if (err instanceof GoogleApiError && (err.status === 412 || err.status === 409)) {
+      return handleGooglePreconditionConflict(db, row, options);
+    }
+    throw mapGoogleWriteError(err);
+  }
+
+  const savedEvents = await db.withTransaction(async (tx) => {
+    await acquireGlobalSeqLock(tx);
+    await assertSubCalendarAccessInTx(tx, row.sub_calendar_id, { requireWritable: true });
+
+    const activeLocalSeries = await tx.query<{
+      id: string;
+      google_event_id: string;
+      window_start_at: string | Date | null;
+    }>(
+      `SELECT id, google_event_id, window_start_at
+       FROM events
+       WHERE sub_calendar_id = $1
+         AND (recurring_event_id = $2 OR id = $3)
+         AND deleted_at IS NULL`,
+      [row.sub_calendar_id, row.recurring_event_id, row.id],
+    );
+
+    const tombstoneIds = classifyAffectedLocalRowsByOriginalStart({
+      localRows: activeLocalSeries.rows,
+      targetRowId: row.id,
+      originalStartBoundaryMs,
+      instancesBeforeSplit,
+      calendarTimeZone: tz,
+    });
+
+    const tombstonedRowIds: string[] = [];
+    if (tombstoneIds.length > 0) {
+      const tombstoneIdSet = new Set(tombstoneIds);
+      const tombstonedGoogleIds = activeLocalSeries.rows
+        .filter((r) => tombstoneIdSet.has(r.id))
+        .map((r) => r.google_event_id);
+      const tombRes = await tx.query<{ id: string }>(
+        `UPDATE events
+         SET status = 'cancelled',
+             deleted_at = COALESCE(deleted_at, NOW()),
+             change_seq = nextval('global_change_seq'),
+             updated_at = NOW()
+         WHERE id = ANY($1::text[])
+           AND deleted_at IS NULL
+         RETURNING id`,
+        [tombstoneIds],
+      );
+      for (const r of tombRes.rows) {
+        tombstonedRowIds.push(r.id);
+      }
+      const mirroredTombstoned = await mirrorTombstonesAcrossSameGoogleCalendarInTx(
+        tx,
+        row.google_calendar_id,
+        row.sub_calendar_id,
+        tombstonedGoogleIds,
+      );
+      tombstonedRowIds.push(...mirroredTombstoned);
+    }
+
+    const normalizedSplitItems: GoogleEventWithRecurrence[] = [];
+    const batchInputs: NormalizedGoogleEventWriteInput[] = [];
+    for (const occ of splitOccurrences) {
+      const itemWithSeries: GoogleEventWithRecurrence = {
+        ...occ,
+        recurringEventId: occ.recurringEventId ?? createdOrRecoveredSeries!.id,
+      };
+      normalizedSplitItems.push(itemWithSeries);
+      batchInputs.push({
+        accountId: row.account_id,
+        accountEmail: row.account_email,
+        subCalendarId: row.sub_calendar_id,
+        calendarTimeZone: row.calendar_time_zone,
+        item: itemWithSeries,
+      });
+    }
+    const upserted = await upsertNormalizedGoogleEventsBatch(tx, batchInputs, {
+      returnRecords: true,
+    });
+    const watermark = await getCommittedWatermark(tx);
+    return {
+      upserted,
+      normalizedSplitItems,
+      tombstonedRowIds,
+      deletedChangeSeq: watermark.cursor,
+    };
+  });
+
+  const mirroredSplitEvents = await mirrorUpsertsAcrossSameGoogleCalendar(
+    db,
+    row.google_calendar_id,
+    row.sub_calendar_id,
+    savedEvents.normalizedSplitItems,
+  );
+  const allUpdatedEvents = [...savedEvents.upserted, ...mirroredSplitEvents];
+  const liveUpdatedIds = new Set(allUpdatedEvents.map((ev) => ev.id));
+  const deletedEventIds = Array.from(
+    new Set(savedEvents.tombstonedRowIds.filter((id) => !liveUpdatedIds.has(id))),
+  );
+
+  return {
+    event: savedEvents.upserted[0],
+    updatedEvents: allUpdatedEvents,
+    deletedEventIds,
+    deletedChangeSeq: savedEvents.deletedChangeSeq,
+  };
+}
+
+export async function deleteCalendarEvent(
+  db: DbClient,
+  eventId: string,
+  options: WritebackOptions & { scope?: "single" | "following" } = {},
+): Promise<{ deletedEventIds: string[]; changeSeq: string }> {
+  const row = await loadEventContext(db, eventId);
+  assertWritableContext(row);
+
+  if (options.expectedEtag && row.etag && options.expectedEtag !== row.etag) {
+    throw new WritebackError(
+      409,
+      "ETAG_CONFLICT",
+      "Event was modified since you loaded it; refresh and retry",
+      { currentEvent: mapEventRow(row) },
+    );
+  }
+  const ifMatch = options.expectedEtag ?? row.etag ?? undefined;
+  const scope = options.scope ?? "single";
+
+  if (scope === "following" && row.recurring_event_id) {
+    const tz = row.time_zone || row.calendar_time_zone || "UTC";
+    const now = options.now ?? new Date();
+    let originalStartBoundaryMs =
+      parseOriginalStartMsFromGoogleInstanceId(row.google_event_id, tz) ??
+      Date.parse(row.start_iso);
+    let instancesBeforeDelete: GoogleEventWithRecurrence[] = [];
+
+    try {
+      await withAccountGoogleToken(
+        {
+          db,
+          accountId: row.account_id,
+          fetchFn: options.fetchFn,
+          envelopeKey: options.envelopeKey,
+          clientId: options.clientId,
+          clientSecret: options.clientSecret,
+        },
+        async (accessToken, fetchFn) => {
+          const instance = await fetchGoogleEventById(
+            accessToken,
+            row.google_calendar_id,
+            row.google_event_id,
+            fetchFn,
+          );
+          if (ifMatch && instance.etag && instance.etag !== ifMatch) {
+            throw new GoogleApiError(412, "Precondition Failed");
+          }
+
+          const masterId = instance.recurringEventId ?? row.recurring_event_id!;
+          const master = await fetchGoogleEventById(
+            accessToken,
+            row.google_calendar_id,
+            masterId,
+            fetchFn,
+          );
+
+          const { timeMin, timeMax } = computeSyncWindow(now);
+          try {
+            instancesBeforeDelete = await listGoogleEventInstances(
+              accessToken,
+              row.google_calendar_id,
+              masterId,
+              { timeMin, timeMax, showDeleted: true },
+              fetchFn,
+            );
+          } catch {
+            instancesBeforeDelete = [];
+          }
+
+          const originalStart: GoogleDateField =
+            instance.originalStartTime ?? instance.start ?? { dateTime: row.start_iso };
+          originalStartBoundaryMs = getGoogleDateComparableMs(originalStart, tz);
+          const masterStartMs = getGoogleDateComparableMs(master.start, tz);
+
+          if (originalStartBoundaryMs <= masterStartMs || !master.recurrence?.length) {
+            await deleteGoogleEvent(accessToken, row.google_calendar_id, masterId, {
+              ifMatch: master.etag,
+              fetchFn,
+            });
+          } else {
+            const { masterRecurrence } = buildSplitRecurrenceRules({
+              masterRecurrence: master.recurrence,
+              originalStart,
+              calendarTimeZone: tz,
+            });
+            await patchGoogleEvent(
+              accessToken,
+              row.google_calendar_id,
+              masterId,
+              { recurrence: masterRecurrence },
+              { ifMatch: master.etag, fetchFn },
+            );
+          }
+        },
+      );
+    } catch (err) {
+      if (err instanceof GoogleApiError && (err.status === 412 || err.status === 409)) {
+        return handleGooglePreconditionConflict(db, row, options);
+      }
+      throw mapGoogleWriteError(err);
+    }
+
+    return db.withTransaction(async (tx) => {
+      await acquireGlobalSeqLock(tx);
+      const activeLocalSeries = await tx.query<{
+        id: string;
+        google_event_id: string;
+        window_start_at: string | Date | null;
+      }>(
+        `SELECT id, google_event_id, window_start_at
+         FROM events
+         WHERE sub_calendar_id = $1
+           AND (recurring_event_id = $2 OR id = $3)
+           AND deleted_at IS NULL`,
+        [row.sub_calendar_id, row.recurring_event_id, row.id],
+      );
+
+      const tombstoneIds = classifyAffectedLocalRowsByOriginalStart({
+        localRows: activeLocalSeries.rows,
+        targetRowId: row.id,
+        originalStartBoundaryMs,
+        instancesBeforeSplit: instancesBeforeDelete,
+        calendarTimeZone: tz,
+      });
+
+      let deletedIds: string[] = [];
+      if (tombstoneIds.length > 0) {
+        const tombstonedGoogleIds = activeLocalSeries.rows
+          .filter((r) => tombstoneIds.includes(r.id))
+          .map((r) => r.google_event_id);
+        const res = await tx.query<{ id: string }>(
+          `UPDATE events
+           SET status = 'cancelled',
+               deleted_at = COALESCE(deleted_at, NOW()),
+               change_seq = nextval('global_change_seq'),
+               updated_at = NOW()
+           WHERE id = ANY($1::text[])
+             AND deleted_at IS NULL
+           RETURNING id`,
+          [tombstoneIds],
+        );
+        deletedIds = res.rows.map((r) => r.id);
+        const mirroredDeleted = await mirrorTombstonesAcrossSameGoogleCalendarInTx(
+          tx,
+          row.google_calendar_id,
+          row.sub_calendar_id,
+          tombstonedGoogleIds,
+        );
+        deletedIds.push(...mirroredDeleted);
+      }
+      const watermark = await getCommittedWatermark(tx);
+      return {
+        deletedEventIds: deletedIds,
+        changeSeq: watermark.cursor,
+      };
+    });
+  }
+
+  // Guard: single-event delete must never target a recurring master ID directly
+  if (row.recurring_event_id && row.google_event_id === row.recurring_event_id) {
+    throw new WritebackError(
+      400,
+      "INVALID_OCCURRENCE_TARGET",
+      "Cannot single-delete a recurring master series identifier",
+    );
+  }
+
+  const duplicateSiblings = await findWritableDuplicateAppointments(db, row);
+
+  // Single occurrence or standalone event deletion
+  try {
+    await withAccountGoogleToken(
+      {
+        db,
+        accountId: row.account_id,
+        fetchFn: options.fetchFn,
+        envelopeKey: options.envelopeKey,
+        clientId: options.clientId,
+        clientSecret: options.clientSecret,
+      },
+      (accessToken, fetchFn) =>
+        deleteGoogleEvent(accessToken, row.google_calendar_id, row.google_event_id, {
+          ifMatch,
+          fetchFn,
+        }),
+    );
+  } catch (err) {
+    if (err instanceof GoogleApiError && (err.status === 412 || err.status === 409)) {
+      return handleGooglePreconditionConflict(db, row, options);
+    }
+    throw mapGoogleWriteError(err);
+  }
+
+  const deletedDuplicateRows: JoinedEventContextRow[] = [];
+  for (const dup of duplicateSiblings) {
+    try {
+      await withAccountGoogleToken(
+        {
+          db,
+          accountId: dup.account_id,
+          fetchFn: options.fetchFn,
+          envelopeKey: options.envelopeKey,
+          clientId: options.clientId,
+          clientSecret: options.clientSecret,
+        },
+        (accessToken, fetchFn) =>
+          deleteGoogleEvent(accessToken, dup.google_calendar_id, dup.google_event_id, {
+            ifMatch: dup.etag ?? undefined,
+            fetchFn,
+          }),
+      );
+      deletedDuplicateRows.push(dup);
+    } catch {
+      // Best-effort secondary calendar duplicate delete: never fail primary delete.
+    }
+  }
+
+  return db.withTransaction(async (tx) => {
+    await acquireGlobalSeqLock(tx);
+    await tombstoneEvent(tx, row.sub_calendar_id, row.google_event_id);
+    const allDeletedIds: string[] = [row.id];
+    const mirroredIds = await mirrorTombstonesAcrossSameGoogleCalendarInTx(
+      tx,
+      row.google_calendar_id,
+      row.sub_calendar_id,
+      [row.google_event_id],
+    );
+    allDeletedIds.push(...mirroredIds);
+
+    const organizerICalIds = await propagateOrganizerICalUidTombstoneInTx(tx, row);
+    allDeletedIds.push(...organizerICalIds);
+
+    for (const dup of deletedDuplicateRows) {
+      await tombstoneEvent(tx, dup.sub_calendar_id, dup.google_event_id);
+      allDeletedIds.push(dup.id);
+      const dupMirrors = await mirrorTombstonesAcrossSameGoogleCalendarInTx(
+        tx,
+        dup.google_calendar_id,
+        dup.sub_calendar_id,
+        [dup.google_event_id],
+      );
+      allDeletedIds.push(...dupMirrors);
+    }
+
+    const watermark = await getCommittedWatermark(tx);
+    return {
+      deletedEventIds: Array.from(new Set(allDeletedIds)),
+      changeSeq: watermark.cursor,
+    };
+  });
+}
+
+function resolveSingleParticipantIndex(
+  attendees: GoogleEventAttendee[],
+  accountEmail: string,
+  googleCalendarId: string,
+): number {
+  const selfIdx = attendees.findIndex((att) => Boolean(att.self));
+  if (selfIdx !== -1) {
+    return selfIdx;
+  }
+  const lowerAccountEmail = accountEmail.toLowerCase();
+  const emailIdx = attendees.findIndex(
+    (att) => att.email && att.email.toLowerCase() === lowerAccountEmail,
+  );
+  if (emailIdx !== -1) {
+    return emailIdx;
+  }
+  const lowerCalendarId = googleCalendarId.toLowerCase();
+  return attendees.findIndex(
+    (att) => att.email && att.email.toLowerCase() === lowerCalendarId,
+  );
+}
+
+export async function rsvpCalendarEvent(
+  db: DbClient,
+  eventId: string,
+  request: {
+    accountId: string;
+    responseStatus: Extract<ResponseStatus, "accepted" | "declined" | "tentative">;
+  },
+  options: WritebackOptions = {},
+): Promise<{ event: CalendarEventRecord }> {
+  const startWatermark = await getCommittedWatermark(db);
+  const row = await loadEventContext(db, eventId);
+
+  // Strict account binding: prevent merged-card RSVPs from hitting the wrong account copy
+  if (row.account_id !== request.accountId) {
+    throw new WritebackError(
+      400,
+      "ACCOUNT_MISMATCH",
+      `Event ${eventId} belongs to account ${row.account_id}, not ${request.accountId}`,
+    );
+  }
+  assertWritableContext(row);
+
+  if (options.expectedEtag && row.etag && options.expectedEtag !== row.etag) {
+    throw new WritebackError(
+      409,
+      "ETAG_CONFLICT",
+      "Event was modified since you loaded it; refresh and retry",
+      { currentEvent: mapEventRow(row) },
+    );
+  }
+
+  let resolvedSelfStatus: ResponseStatus = request.responseStatus;
+  let updatedItem: GoogleEventWithRecurrence;
+  try {
+    updatedItem = await withAccountGoogleToken(
+      {
+        db,
+        accountId: row.account_id,
+        fetchFn: options.fetchFn,
+        envelopeKey: options.envelopeKey,
+        clientId: options.clientId,
+        clientSecret: options.clientSecret,
+      },
+      async (accessToken, fetchFn) => {
+        const live = await fetchGoogleEventById(
+          accessToken,
+          row.google_calendar_id,
+          row.google_event_id,
+          fetchFn,
+        );
+        const existingAttendees = live.attendees ?? [];
+        const targetIdx = resolveSingleParticipantIndex(
+          existingAttendees,
+          row.account_email,
+          row.google_calendar_id,
+        );
+        if (targetIdx === -1) {
+          throw new WritebackError(
+            400,
+            "NOT_AN_ATTENDEE",
+            "Cannot RSVP because this calendar account is not a participant on the event",
+          );
+        }
+
+        resolvedSelfStatus = request.responseStatus;
+        const nextAttendees = existingAttendees.map((att, idx) =>
+          idx === targetIdx ? { ...att, responseStatus: request.responseStatus } : att,
+        );
+
+        return await patchGoogleEvent(
+          accessToken,
+          row.google_calendar_id,
+          row.google_event_id,
+          { attendees: nextAttendees },
+          { ifMatch: options.expectedEtag ?? live.etag ?? row.etag ?? undefined, fetchFn },
+        );
+      },
+    );
+  } catch (err) {
+    if (err instanceof GoogleApiError && (err.status === 412 || err.status === 409)) {
+      return handleGooglePreconditionConflict(db, row, options);
+    }
+    throw mapGoogleWriteError(err);
+  }
+
+  const event = await upsertEventWithConcurrencyGuard(
+    db,
+    {
+      accountId: row.account_id,
+      accountEmail: row.account_email,
+      subCalendarId: row.sub_calendar_id,
+      googleCalendarId: row.google_calendar_id,
+      calendarTimeZone: row.calendar_time_zone,
+    },
+    updatedItem,
+    startWatermark.cursor,
+    options,
+    resolvedSelfStatus,
+  );
+  await mirrorUpsertsAcrossSameGoogleCalendar(
+    db,
+    row.google_calendar_id,
+    row.sub_calendar_id,
+    [updatedItem],
+  );
+  return { event };
+}

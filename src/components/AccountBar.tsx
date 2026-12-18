@@ -1,0 +1,637 @@
+"use client";
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ACCOUNT_COLOR_PALETTE,
+  type AccountRecord,
+  type PatchAccountRequest,
+  type SubCalendarRecord,
+} from "../types/calendar";
+import { useAccountControls } from "../client/accounts/useAccountControls";
+import { useAccountShortcuts } from "../client/accounts/shortcuts";
+import {
+  isAccountVisible,
+  resolveSoloAccountId,
+  sortAccountsDeterministically,
+} from "../client/accounts/visibility";
+import { useCalendarCache } from "../client/cache/useCalendarCache";
+
+export interface AccountBarProps {
+  accounts?: AccountRecord[];
+  calendars?: SubCalendarRecord[];
+  soloAccountId?: string | null;
+  isSyncing?: boolean;
+  lastSyncedAt?: string | null;
+  syncError?: string | null;
+  onToggleAccount?: (accountId: string) => void;
+  onSoloAccount?: (accountId: string) => void;
+  onShowAllAccounts?: () => void;
+  onPatchAccount?: (
+    accountId: string,
+    patch: PatchAccountRequest,
+  ) => Promise<unknown> | void;
+  onSync?: () => Promise<void> | void;
+  onAddAccount?: () => void;
+  addAccountHref?: string;
+  enableGlobalShortcuts?: boolean;
+  className?: string;
+}
+
+function sanitizeColorHex(colorHex: string): string {
+  return /^#[0-9a-fA-F]{6}$/.test(colorHex)
+    ? colorHex
+    : ACCOUNT_COLOR_PALETTE[0];
+}
+
+function compareText(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function sortSubCalendars(
+  calendars: readonly SubCalendarRecord[],
+): SubCalendarRecord[] {
+  return calendars.slice().sort((a, b) => {
+    if (a.primary !== b.primary) return a.primary ? -1 : 1;
+    const summaryCmp = compareText(a.summary, b.summary);
+    if (summaryCmp !== 0) return summaryCmp;
+    return compareText(a.id, b.id);
+  });
+}
+
+export function AccountBar({
+  accounts: accountsProp,
+  calendars: calendarsProp,
+  soloAccountId: soloAccountIdProp,
+  isSyncing: isSyncingProp,
+  lastSyncedAt: lastSyncedAtProp,
+  syncError: syncErrorProp,
+  onToggleAccount,
+  onSoloAccount,
+  onShowAllAccounts,
+  onPatchAccount,
+  onSync,
+  onAddAccount,
+  addAccountHref = "/api/accounts/oauth/start",
+  enableGlobalShortcuts = false,
+  className = "",
+}: AccountBarProps) {
+  const isControlledData = accountsProp !== undefined;
+  const cache = useCalendarCache({
+    autoInit: !isControlledData,
+    pollIntervalMs: isControlledData ? null : undefined,
+  });
+  const controls = useAccountControls({
+    autoInit: false,
+    accounts: accountsProp,
+    calendars: calendarsProp,
+  });
+
+  const rawAccounts = accountsProp ?? cache.accounts;
+  const rawCalendars = calendarsProp ?? cache.calendars;
+  const isSyncing = isSyncingProp ?? cache.isSyncing;
+  const lastSyncedAt = lastSyncedAtProp ?? cache.lastSyncedAt;
+  const syncError = syncErrorProp ?? cache.syncError;
+
+  const orderedAccounts = useMemo(
+    () => sortAccountsDeterministically(rawAccounts),
+    [rawAccounts],
+  );
+
+  const rawSoloId =
+    soloAccountIdProp !== undefined ? soloAccountIdProp : controls.soloAccountId;
+  const effectiveSoloId = useMemo(
+    () => resolveSoloAccountId(orderedAccounts, rawSoloId),
+    [orderedAccounts, rawSoloId],
+  );
+
+  const handleToggle = onToggleAccount ?? controls.toggleAccount;
+  const handleSolo = onSoloAccount ?? controls.soloAccount;
+  const handleShowAll = onShowAllAccounts ?? controls.showAllAccounts;
+
+  const shortcutHandlers = useMemo(
+    () => ({
+      toggleAccount: handleToggle,
+      soloAccount: handleSolo,
+      showAllAccounts: handleShowAll,
+    }),
+    [handleToggle, handleSolo, handleShowAll],
+  );
+
+  useAccountShortcuts(orderedAccounts, shortcutHandlers, enableGlobalShortcuts);
+
+  const [openAccountId, setOpenAccountId] = useState<string | null>(null);
+  const [draftLabel, setDraftLabel] = useState<string>("");
+  const [calendarsExpanded, setCalendarsExpanded] = useState<boolean>(true);
+  const [popoverError, setPopoverError] = useState<string | null>(null);
+  const [popoverLeftPx, setPopoverLeftPx] = useState<number>(12);
+
+  const headerRef = useRef<HTMLElement | null>(null);
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const pillRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const openAccount = useMemo(
+    () => orderedAccounts.find((a) => a.id === openAccountId) ?? null,
+    [orderedAccounts, openAccountId],
+  );
+
+  useEffect(() => {
+    if (!openAccountId) {
+      return;
+    }
+    if (!openAccount) {
+      setOpenAccountId(null);
+      return;
+    }
+
+    const updatePopoverPosition = () => {
+      const headerEl = headerRef.current;
+      const pillEl = pillRefs.current.get(openAccountId);
+      if (!headerEl || !pillEl) {
+        return;
+      }
+      const headerRect = headerEl.getBoundingClientRect();
+      const pillRect = pillEl.getBoundingClientRect();
+      const popoverWidth = 288; // w-72
+      const rawLeft = pillRect.left - headerRect.left;
+      const maxLeft = Math.max(12, headerRect.width - popoverWidth - 12);
+      setPopoverLeftPx(Math.max(12, Math.min(rawLeft, maxLeft)));
+    };
+
+    updatePopoverPosition();
+
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      const pillEl = pillRefs.current.get(openAccountId);
+      if (
+        target &&
+        popoverRef.current &&
+        !popoverRef.current.contains(target) &&
+        !(pillEl && pillEl.contains(target))
+      ) {
+        setOpenAccountId(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.stopPropagation();
+        setOpenAccountId(null);
+      }
+    };
+
+    const rowEl = rowRef.current;
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", updatePopoverPosition);
+    rowEl?.addEventListener("scroll", updatePopoverPosition, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", updatePopoverPosition);
+      rowEl?.removeEventListener("scroll", updatePopoverPosition);
+    };
+  }, [openAccountId, openAccount]);
+
+  const calendarsByAccount = useMemo(() => {
+    const grouped = new Map<string, SubCalendarRecord[]>();
+    for (const cal of rawCalendars) {
+      const list = grouped.get(cal.accountId) ?? [];
+      list.push(cal);
+      grouped.set(cal.accountId, list);
+    }
+    for (const [accId, list] of grouped.entries()) {
+      grouped.set(accId, sortSubCalendars(list));
+    }
+    return grouped;
+  }, [rawCalendars]);
+
+  async function applyPatch(accountId: string, patch: PatchAccountRequest) {
+    setPopoverError(null);
+    try {
+      if (onPatchAccount) {
+        await onPatchAccount(accountId, patch);
+      } else {
+        await controls.patchAccount(accountId, patch);
+      }
+    } catch (error) {
+      setPopoverError(
+        error instanceof Error ? error.message : "Failed to save account setting",
+      );
+    }
+  }
+
+  function openPopoverFor(account: AccountRecord) {
+    if (openAccountId === account.id) {
+      setOpenAccountId(null);
+      return;
+    }
+    setOpenAccountId(account.id);
+    setDraftLabel(account.shortLabel);
+    setCalendarsExpanded(true);
+    setPopoverError(null);
+  }
+
+  function commitLabel(account: AccountRecord) {
+    const trimmed = draftLabel.trim();
+    if (!trimmed) {
+      setDraftLabel(account.shortLabel);
+      return;
+    }
+    if (trimmed === account.shortLabel) {
+      return;
+    }
+    void applyPatch(account.id, { shortLabel: trimmed });
+  }
+
+  function handleSyncClick() {
+    if (onSync) {
+      void onSync();
+    } else {
+      void cache.syncNow(true);
+    }
+  }
+
+  const effectiveError = popoverError ?? controls.actionError ?? syncError;
+
+  const openAccountColorHex = openAccount
+    ? sanitizeColorHex(openAccount.colorHex)
+    : ACCOUNT_COLOR_PALETTE[0];
+  const openAccountLabel = openAccount
+    ? openAccount.shortLabel || openAccount.displayName || openAccount.email
+    : "";
+  const openAccountCalendars = openAccount
+    ? (calendarsByAccount.get(openAccount.id) ?? [])
+    : [];
+
+  return (
+    <header
+      ref={headerRef}
+      aria-label="Connected Google Accounts"
+      className={`relative z-30 flex items-center justify-between gap-3 border-b border-white/10 bg-[#10131a]/95 px-3 py-2 text-xs text-gray-200 backdrop-blur ${className}`}
+    >
+      <div
+        ref={rowRef}
+        className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+      >
+        {orderedAccounts.length === 0 ? (
+          <span className="px-2 py-1 text-gray-400">
+            No Google accounts connected yet
+          </span>
+        ) : (
+          orderedAccounts.map((account, index) => {
+            const visible = isAccountVisible(account, effectiveSoloId);
+            const isSoloed = effectiveSoloId === account.id;
+            const colorHex = sanitizeColorHex(account.colorHex);
+            const label =
+              account.shortLabel || account.displayName || account.email;
+            const shortcutIndex = index < 9 ? index + 1 : null;
+            const isOpen = openAccountId === account.id;
+
+            return (
+              <div
+                key={account.id}
+                ref={(el) => {
+                  if (el) {
+                    pillRefs.current.set(account.id, el);
+                  } else {
+                    pillRefs.current.delete(account.id);
+                  }
+                }}
+                className="relative shrink-0"
+              >
+                <div
+                  className={`inline-flex items-center rounded-md border transition-colors ${
+                    visible
+                      ? "border-white/15 bg-white/[0.06] text-gray-100"
+                      : "border-white/5 bg-white/[0.02] text-gray-500 opacity-65"
+                  }`}
+                  style={
+                    isSoloed
+                      ? { boxShadow: `0 0 0 1px ${colorHex}` }
+                      : undefined
+                  }
+                >
+                  <button
+                    type="button"
+                    data-account-id={account.id}
+                    data-account-index={shortcutIndex ?? undefined}
+                    aria-pressed={visible}
+                    onClick={(event) => {
+                      if (event.altKey) {
+                        handleSolo(account.id);
+                      } else {
+                        handleToggle(account.id);
+                      }
+                    }}
+                    title={
+                      shortcutIndex !== null
+                        ? `${account.email} — Click or Cmd+${shortcutIndex} to toggle · Option-click or Opt+${shortcutIndex} to solo`
+                        : `${account.email} — Click to toggle · Option-click to solo`
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-l-md px-2 py-1 text-left font-medium hover:bg-white/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/20"
+                      style={{
+                        backgroundColor: visible ? colorHex : "transparent",
+                        borderColor: colorHex,
+                      }}
+                    />
+                    {shortcutIndex !== null && (
+                      <span className="font-mono text-[10px] text-gray-400">
+                        {shortcutIndex}
+                      </span>
+                    )}
+                    <span className="max-w-[140px] truncate">{label}</span>
+                    {isSoloed && (
+                      <span
+                        className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white"
+                        style={{ backgroundColor: colorHex }}
+                      >
+                        Solo
+                      </span>
+                    )}
+                    {account.syncError && (
+                      <span
+                        title={`Sync error: ${account.syncError}`}
+                        aria-label={`Sync error for ${label}`}
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"
+                      />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-label={`Configure ${label}`}
+                    aria-expanded={isOpen}
+                    aria-haspopup="dialog"
+                    onClick={() => openPopoverFor(account)}
+                    className="inline-flex items-center justify-center rounded-r-md border-l border-white/10 px-1.5 py-1 text-gray-400 hover:bg-white/[0.06] hover:text-gray-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                  >
+                    <svg
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      className="h-3 w-3"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M4 6l4 4 4-4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {openAccount && (
+        <div
+          ref={popoverRef}
+          role="dialog"
+          aria-modal="false"
+          aria-label={`${openAccountLabel} settings`}
+          data-davecal-modal="true"
+          style={{ left: `${popoverLeftPx}px` }}
+          className="absolute top-full z-50 mt-1.5 w-72 rounded-lg border border-white/15 bg-[#151924] p-3 text-xs text-gray-200 shadow-2xl"
+        >
+          <div className="mb-2.5 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
+            <div className="min-w-0">
+              <div className="truncate font-semibold text-gray-100">
+                {openAccount.displayName || openAccountLabel}
+              </div>
+              <div className="truncate text-[11px] text-gray-400">
+                {openAccount.email}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOpenAccountId(null)}
+              aria-label="Close account settings"
+              className="rounded px-1.5 py-0.5 text-gray-400 hover:bg-white/10 hover:text-gray-100"
+            >
+              ✕
+            </button>
+          </div>
+
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              commitLabel(openAccount);
+            }}
+            className="mb-3"
+          >
+            <label
+              htmlFor={`account-label-${openAccount.id}`}
+              className="mb-1 block text-[11px] font-medium text-gray-400"
+            >
+              Short Label
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                id={`account-label-${openAccount.id}`}
+                type="text"
+                value={draftLabel}
+                maxLength={24}
+                onChange={(event) => setDraftLabel(event.target.value)}
+                onBlur={() => commitLabel(openAccount)}
+                className="w-full rounded border border-white/15 bg-[#0b0d12] px-2 py-1 text-xs text-gray-100 focus:border-white/35 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="shrink-0 rounded border border-white/15 bg-white/10 px-2 py-1 text-[11px] font-medium text-gray-100 hover:bg-white/15"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+
+          <div className="mb-3">
+            <div className="mb-1.5 text-[11px] font-medium text-gray-400">
+              Account Color
+            </div>
+            <div className="grid grid-cols-8 gap-1.5">
+              {ACCOUNT_COLOR_PALETTE.map((hex) => {
+                const selected =
+                  openAccountColorHex.toUpperCase() === hex.toUpperCase();
+                return (
+                  <button
+                    key={hex}
+                    type="button"
+                    aria-label={`Select color ${hex}`}
+                    aria-pressed={selected}
+                    onClick={() =>
+                      void applyPatch(openAccount.id, { colorHex: hex })
+                    }
+                    className={`h-6 w-6 rounded-full border transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-white ${
+                      selected
+                        ? "border-white ring-2 ring-white/40"
+                        : "border-white/20"
+                    }`}
+                    style={{ backgroundColor: hex }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="border-t border-white/10 pt-2">
+            <button
+              type="button"
+              aria-expanded={calendarsExpanded}
+              onClick={() => setCalendarsExpanded((prev) => !prev)}
+              className="flex w-full items-center justify-between py-1 text-left text-[11px] font-medium text-gray-300 hover:text-white"
+            >
+              <span>Calendars ({openAccountCalendars.length})</span>
+              <span>{calendarsExpanded ? "▾" : "▸"}</span>
+            </button>
+
+            {calendarsExpanded && (
+              <div className="mt-1.5 max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
+                {openAccountCalendars.length === 0 ? (
+                  <div className="text-[11px] text-gray-500">
+                    No sub-calendars synced yet
+                  </div>
+                ) : (
+                  openAccountCalendars.map((cal) => (
+                    <div
+                      key={cal.id}
+                      className="flex items-center justify-between gap-2 rounded bg-white/[0.03] px-2 py-1"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[11px] text-gray-200">
+                          {cal.summary}
+                        </div>
+                        {cal.primary && (
+                          <span className="text-[10px] text-gray-400">
+                            Primary
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2 text-[11px]">
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-gray-300">
+                          <input
+                            type="checkbox"
+                            checked={cal.visible}
+                            onChange={() =>
+                              void applyPatch(openAccount.id, {
+                                calendars: [
+                                  {
+                                    id: cal.id,
+                                    visible: !cal.visible,
+                                  },
+                                ],
+                              })
+                            }
+                            className="rounded border-white/20 bg-[#0b0d12]"
+                          />
+                          <span>Visible</span>
+                        </label>
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-gray-400">
+                          <input
+                            type="checkbox"
+                            checked={cal.muted}
+                            onChange={() =>
+                              void applyPatch(openAccount.id, {
+                                calendars: [
+                                  { id: cal.id, muted: !cal.muted },
+                                ],
+                              })
+                            }
+                            className="rounded border-white/20 bg-[#0b0d12]"
+                          />
+                          <span>Muted</span>
+                        </label>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          {popoverError && (
+            <div
+              role="alert"
+              className="mt-2 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
+            >
+              {popoverError}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex shrink-0 items-center gap-2">
+        {effectiveSoloId !== null && (
+          <button
+            type="button"
+            onClick={() => void handleShowAll()}
+            className="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[11px] font-medium text-gray-100 hover:bg-white/15"
+            title="Show all accounts (Cmd+0)"
+          >
+            Show All (⌘0)
+          </button>
+        )}
+
+        {effectiveError && !openAccountId && (
+          <span
+            role="status"
+            title={effectiveError}
+            className="max-w-[160px] truncate rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300"
+          >
+            {effectiveError}
+          </span>
+        )}
+
+        <button
+          type="button"
+          onClick={handleSyncClick}
+          disabled={isSyncing}
+          title={
+            lastSyncedAt
+              ? `Last synced ${lastSyncedAt}`
+              : "Sync all connected accounts"
+          }
+          className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/[0.05] px-2.5 py-1 font-medium text-gray-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          <span
+            aria-hidden="true"
+            className={`inline-block h-1.5 w-1.5 rounded-full ${
+              syncError
+                ? "bg-rose-400"
+                : isSyncing
+                  ? "animate-pulse bg-amber-400"
+                  : "bg-emerald-400"
+            }`}
+          />
+          <span>{isSyncing ? "Syncing..." : "Sync"}</span>
+        </button>
+
+        {onAddAccount ? (
+          <button
+            type="button"
+            onClick={onAddAccount}
+            className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
+          >
+            + Add Account
+          </button>
+        ) : (
+          <a
+            href={addAccountHref}
+            className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
+          >
+            + Add Account
+          </a>
+        )}
+      </div>
+    </header>
+  );
+}

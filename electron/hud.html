@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    />
+    <title>Upcoming Meeting</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #111520;
+        color: #f3f4f6;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+      .card {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        height: 100%;
+        padding: 12px 14px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 12px;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        flex: 0 0 auto;
+        background: #2563eb;
+      }
+      .meta {
+        font-size: 11px;
+        font-weight: 600;
+        color: #93c5fd;
+        letter-spacing: 0.01em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 600;
+        color: #f9fafb;
+        margin-top: 4px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .time {
+        font-size: 11px;
+        color: #9ca3af;
+        margin-top: 2px;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      button {
+        appearance: none;
+        border: none;
+        border-radius: 7px;
+        padding: 5px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-dismiss {
+        background: rgba(255, 255, 255, 0.09);
+        color: #d1d5db;
+      }
+      .btn-join {
+        background: #2563eb;
+        color: #ffffff;
+      }
+      .btn-join:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div>
+        <div class="top">
+          <span id="dot" class="dot"></span>
+          <span id="meta" class="meta">Starting soon</span>
+        </div>
+        <div id="title" class="title">Upcoming meeting</div>
+        <div id="time" class="time"></div>
+      </div>
+      <div class="actions">
+        <button id="dismiss-btn" class="btn-dismiss" type="button">Dismiss (Esc)</button>
+        <button id="join-btn" class="btn-join" type="button">Join (Enter)</button>
+      </div>
+    </div>
+    <script src="./hud-renderer.js"></script>
+  </body>
+</html>

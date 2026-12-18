@@ -1,0 +1,1106 @@
+import type {
+  AccountRecord,
+  AttendeeRecord,
+  CalendarEventRecord,
+  MergedAccountParticipation,
+  MergedCalendarEvent,
+  ResponseStatus,
+  SubCalendarRecord,
+  UpdateEventRequest,
+} from "../../types/calendar";
+import {
+  filterMergedEventsForRange,
+  type DateHorizonRange,
+} from "../layout";
+import { addDaysToDateKey } from "../slots/timezones";
+import { zonedNoonToDate } from "../keyboard/dates";
+import {
+  getParticipationKey,
+  isWritableParticipationRole,
+  resolveActiveParticipation,
+} from "../../components/EventPopover";
+
+export interface EditAttendeeMeta {
+  displayName: string | null;
+  responseStatus: ResponseStatus;
+}
+
+export interface EditEventFormState {
+  modalEpoch: number;
+  idempotencyKey: string;
+  event: MergedCalendarEvent;
+  participation: MergedAccountParticipation;
+  participationKey: string;
+  eventId: string;
+  accountId: string;
+  originalStartIso: string;
+  originalEndIso: string;
+  initialTitle: string;
+  initialIsAllDay: boolean;
+  initialStartLocal: string;
+  initialEndLocal: string;
+  initialLocation: string;
+  initialDescription: string;
+  organizerEmail: string | null;
+  organizerDisplayName: string | null;
+  initialGuestEmails: string[];
+  guestEmails: string[];
+  attendeeInput: string;
+  attendeeMetaByEmail: Record<string, EditAttendeeMeta>;
+  title: string;
+  isAllDay: boolean;
+  startLocal: string;
+  endLocal: string;
+  timedDurationMs: number;
+  allDaySpanDays: number;
+  location: string;
+  description: string;
+  scope: "single" | "following";
+}
+
+export function createClientIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `dc-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * Resolves the target participation copy for keyboard or toolbar mutations.
+ * When `explicitParticipationKey` was explicitly chosen by the user in EventPopover
+ * and a background sync deleted that copy, returns `null` (fail-closed) rather than
+ * falling back to another account's copy.
+ */
+export function resolveTargetParticipationFailClosed(
+  event: MergedCalendarEvent,
+  explicitParticipationKey: string | null | undefined,
+): MergedAccountParticipation | null {
+  return resolveActiveParticipation(event, explicitParticipationKey ?? null);
+}
+
+function getZonedWallParts(
+  epochMs: number,
+  timeZone: string,
+): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  ymd: string;
+} {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(epochMs));
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  const hourNum = Number(map.hour) === 24 ? 0 : Number(map.hour);
+  const ymd = `${map.year}-${map.month}-${map.day}`;
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    hour: hourNum,
+    minute: Number(map.minute),
+    second: Number(map.second ?? "0"),
+    ymd,
+  };
+}
+
+export function extractZonedYmd(isoOrYmd: string, timeZone: string): string {
+  const trimmed = isoOrYmd.trim();
+  const ymdMatch = /^(\d{4}-\d{2}-\d{2})$/.exec(trimmed);
+  if (ymdMatch) {
+    return ymdMatch[1];
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    return trimmed.slice(0, 10);
+  }
+  return getZonedWallParts(ms, timeZone).ymd;
+}
+
+export function isoToZonedDatetimeLocal(iso: string, timeZone: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) {
+    return "";
+  }
+  const parts = getZonedWallParts(ms, timeZone);
+  const hh = String(parts.hour).padStart(2, "0");
+  const mm = String(parts.minute).padStart(2, "0");
+  return `${parts.ymd}T${hh}:${mm}`;
+}
+
+/**
+ * Converts a `YYYY-MM-DDTHH:mm` wall-clock string in `timeZone` to an ISO-8601 UTC string.
+ * When `preferNearEpochMs` is provided, disambiguates repeated Fall-Back DST wall times
+ * toward the occurrence closest to `preferNearEpochMs`.
+ */
+export function zonedDatetimeLocalToIso(
+  localValue: string,
+  timeZone: string,
+  preferNearEpochMs?: number,
+): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(localValue.trim());
+  if (!m) {
+    return null;
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+
+  const desiredWallAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0);
+
+  const solveFromSeed = (seedMs: number): number => {
+    let guess = seedMs;
+    for (let i = 0; i < 4; i++) {
+      const actual = getZonedWallParts(guess, timeZone);
+      const actualAsUtc = Date.UTC(
+        actual.year,
+        actual.month - 1,
+        actual.day,
+        actual.hour,
+        actual.minute,
+        0,
+      );
+      const diff = desiredWallAsUtc - actualAsUtc;
+      if (diff === 0) break;
+      guess += diff;
+    }
+    return guess;
+  };
+
+  // Probe two seeds (-3h and +3h around a rough guess) to capture both Fall-Back occurrences if ambiguous.
+  const baseGuess = solveFromSeed(desiredWallAsUtc);
+  const earlierCandidate = solveFromSeed(baseGuess - 3 * 3600_000);
+  const laterCandidate = solveFromSeed(baseGuess + 3 * 3600_000);
+
+  const matchesDesired = (ms: number): boolean => {
+    const p = getZonedWallParts(ms, timeZone);
+    return (
+      p.year === year &&
+      p.month === month &&
+      p.day === day &&
+      p.hour === hour &&
+      p.minute === minute
+    );
+  };
+
+  const valid = Array.from(new Set([earlierCandidate, baseGuess, laterCandidate])).filter(
+    matchesDesired,
+  );
+
+  if (valid.length === 0) {
+    // Spring-Forward nonexistent gap: baseGuess lands cleanly across the jump.
+    return new Date(baseGuess).toISOString();
+  }
+
+  if (valid.length > 1 && preferNearEpochMs !== undefined && Number.isFinite(preferNearEpochMs)) {
+    valid.sort(
+      (a, b) => Math.abs(a - preferNearEpochMs) - Math.abs(b - preferNearEpochMs),
+    );
+    return new Date(valid[0]).toISOString();
+  }
+
+  valid.sort((a, b) => a - b);
+  return new Date(valid[0]).toISOString();
+}
+
+const DEFAULT_TIMED_DURATION_MS = 60 * 60_000;
+
+function diffDateKeysDays(startYmd: string, endYmd: string): number | null {
+  const sm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startYmd.trim());
+  const em = /^(\d{4})-(\d{2})-(\d{2})$/.exec(endYmd.trim());
+  if (!sm || !em) return null;
+  const sy = Number(sm[1]);
+  const ey = Number(em[1]);
+  if (sy < 1000 || ey < 1000) return null;
+  const startUtc = Date.UTC(sy, Number(sm[2]) - 1, Number(sm[3]));
+  const endUtc = Date.UTC(ey, Number(em[2]) - 1, Number(em[3]));
+  return Math.round((endUtc - startUtc) / 86_400_000);
+}
+
+function recordToFormTiming(
+  record: Pick<CalendarEventRecord, "startIso" | "endIso" | "isAllDay">,
+  timeZone: string,
+): { startLocal: string; endLocal: string } {
+  if (record.isAllDay) {
+    const startYmd = extractZonedYmd(record.startIso, timeZone);
+    const rawEndYmd = extractZonedYmd(record.endIso, timeZone);
+    // Google stores exclusive end dates for all-day events (e.g. 2026-12-11..2026-12-12 for a 1-day event).
+    // Display the inclusive end date in `<input type="date">`.
+    let inclusiveEnd = rawEndYmd;
+    if (rawEndYmd > startYmd) {
+      inclusiveEnd = addDaysToDateKey(rawEndYmd, -1);
+    }
+    if (inclusiveEnd < startYmd) {
+      inclusiveEnd = startYmd;
+    }
+    return { startLocal: startYmd, endLocal: inclusiveEnd };
+  }
+  return {
+    startLocal: isoToZonedDatetimeLocal(record.startIso, timeZone),
+    endLocal: isoToZonedDatetimeLocal(record.endIso, timeZone),
+  };
+}
+
+/**
+ * Initializes the Edit Event form strictly from the selected account's `CalendarEventRecord`
+ * (never from `MergedCalendarEvent`'s merged primary-account title or description).
+ */
+export function createEditFormState(params: {
+  modalEpoch: number;
+  event: MergedCalendarEvent;
+  participation: MergedAccountParticipation;
+  rawRecord: CalendarEventRecord;
+  timeZone: string;
+}): EditEventFormState | null {
+  const { modalEpoch, event, participation, rawRecord, timeZone } = params;
+  if (!isWritableParticipationRole(participation.accessRole)) {
+    return null;
+  }
+  const { startLocal, endLocal } = recordToFormTiming(rawRecord, timeZone);
+  const location = rawRecord.location ?? "";
+  const description = rawRecord.description ?? "";
+
+  const origStartMs = Date.parse(rawRecord.startIso);
+  const origEndMs = Date.parse(rawRecord.endIso);
+  const timedDurationMs =
+    !rawRecord.isAllDay &&
+    Number.isFinite(origStartMs) &&
+    Number.isFinite(origEndMs) &&
+    origEndMs > origStartMs
+      ? origEndMs - origStartMs
+      : DEFAULT_TIMED_DURATION_MS;
+
+  const startYmdPart = startLocal.slice(0, 10);
+  const endYmdPart = endLocal.slice(0, 10);
+  const initialSpan = diffDateKeysDays(startYmdPart, endYmdPart);
+  const allDaySpanDays = initialSpan !== null && initialSpan >= 0 ? initialSpan : 0;
+
+  const explicitOrg = rawRecord.organizerEmail?.trim().toLowerCase() || null;
+  const attendeeOrgRecord = rawRecord.attendees.find((a) => a.organizer && a.email?.trim());
+  const organizerEmail =
+    explicitOrg ??
+    attendeeOrgRecord?.email.trim().toLowerCase() ??
+    (participation.email.trim().toLowerCase() || null);
+
+  let organizerDisplayName: string | null = null;
+  const attendeeMetaByEmail: Record<string, EditAttendeeMeta> = {};
+  const initialGuestEmails: string[] = [];
+  const seenGuestEmails = new Set<string>();
+
+  for (const att of rawRecord.attendees) {
+    const normEmail = att.email?.trim().toLowerCase() ?? "";
+    if (!normEmail) continue;
+    attendeeMetaByEmail[normEmail] = {
+      displayName: att.displayName?.trim() || null,
+      responseStatus: att.responseStatus ?? "needsAction",
+    };
+    if (organizerEmail && normEmail === organizerEmail) {
+      organizerDisplayName = att.displayName?.trim() || organizerDisplayName;
+      continue;
+    }
+    if (!seenGuestEmails.has(normEmail)) {
+      seenGuestEmails.add(normEmail);
+      initialGuestEmails.push(normEmail);
+    }
+  }
+
+  return {
+    modalEpoch,
+    idempotencyKey: createClientIdempotencyKey(),
+    event,
+    participation,
+    participationKey: getParticipationKey(participation),
+    eventId: rawRecord.id,
+    accountId: rawRecord.accountId,
+    originalStartIso: rawRecord.startIso,
+    originalEndIso: rawRecord.endIso,
+    initialTitle: rawRecord.title,
+    initialIsAllDay: rawRecord.isAllDay,
+    initialStartLocal: startLocal,
+    initialEndLocal: endLocal,
+    initialLocation: location,
+    initialDescription: description,
+    organizerEmail,
+    organizerDisplayName,
+    initialGuestEmails,
+    guestEmails: [...initialGuestEmails],
+    attendeeInput: "",
+    attendeeMetaByEmail,
+    title: rawRecord.title,
+    isAllDay: rawRecord.isAllDay,
+    startLocal,
+    endLocal,
+    timedDurationMs,
+    allDaySpanDays,
+    location,
+    description,
+    scope: "single",
+  };
+}
+
+const VALID_EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+
+export function parseAttendeeEmailTokens(rawInput: string): {
+  emails: string[];
+  invalid: string[];
+} {
+  const emails: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+
+  for (const chunk of rawInput.split(/[,;\n\r]+/)) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+
+    // Support pasted `"Display Name <person@example.com>"` entries as well as plain emails.
+    const angleMatch = /<([^<>]+)>/.exec(trimmed);
+    if (angleMatch) {
+      const candidate = angleMatch[1].trim().toLowerCase();
+      if (VALID_EMAIL_RE.test(candidate)) {
+        if (!seen.has(candidate)) {
+          seen.add(candidate);
+          emails.push(candidate);
+        }
+      } else {
+        invalid.push(trimmed);
+      }
+      continue;
+    }
+
+    for (const spaceToken of trimmed.split(/\s+/)) {
+      const clean = spaceToken.trim();
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      if (VALID_EMAIL_RE.test(lower)) {
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          emails.push(lower);
+        }
+      } else {
+        invalid.push(clean);
+      }
+    }
+  }
+
+  return { emails, invalid };
+}
+
+export function addEditFormAttendees(
+  state: EditEventFormState,
+  entries: ReadonlyArray<string | { email: string; displayName?: string | null }>,
+): EditEventFormState {
+  const nextGuests = [...state.guestEmails];
+  const existingSet = new Set(nextGuests);
+  const nextMeta = { ...state.attendeeMetaByEmail };
+  let changed = false;
+
+  for (const entry of entries) {
+    const rawEmail = typeof entry === "string" ? entry : entry.email;
+    const email = rawEmail.trim().toLowerCase();
+    if (!email || !VALID_EMAIL_RE.test(email)) continue;
+    if (state.organizerEmail && email === state.organizerEmail) continue;
+    if (!existingSet.has(email)) {
+      existingSet.add(email);
+      nextGuests.push(email);
+      changed = true;
+    }
+    const displayName =
+      typeof entry === "string" ? null : (entry.displayName?.trim() || null);
+    if (!nextMeta[email]) {
+      nextMeta[email] = { displayName, responseStatus: "needsAction" };
+      changed = true;
+    } else if (!nextMeta[email].displayName && displayName) {
+      nextMeta[email] = { ...nextMeta[email], displayName };
+      changed = true;
+    }
+  }
+
+  if (!changed && state.attendeeInput === "") {
+    return state;
+  }
+
+  return {
+    ...state,
+    idempotencyKey: createClientIdempotencyKey(),
+    guestEmails: nextGuests,
+    attendeeInput: "",
+    attendeeMetaByEmail: nextMeta,
+  };
+}
+
+export function removeEditFormAttendee(
+  state: EditEventFormState,
+  emailToRemove: string,
+): EditEventFormState {
+  const norm = emailToRemove.trim().toLowerCase();
+  if (!norm || (state.organizerEmail && norm === state.organizerEmail)) {
+    return state;
+  }
+  const filtered = state.guestEmails.filter((e) => e !== norm);
+  if (filtered.length === state.guestEmails.length) {
+    return state;
+  }
+  return {
+    ...state,
+    idempotencyKey: createClientIdempotencyKey(),
+    guestEmails: filtered,
+  };
+}
+
+export function buildOptimisticEditedAttendees(
+  existingRecord: CalendarEventRecord,
+  attendeeEmails: readonly string[],
+  metaByEmail: Readonly<Record<string, EditAttendeeMeta>> = {},
+): AttendeeRecord[] {
+  const existingByEmail = new Map(
+    existingRecord.attendees.map((a) => [a.email.trim().toLowerCase(), a]),
+  );
+  const orgEmail = existingRecord.organizerEmail?.trim().toLowerCase() || null;
+
+  return attendeeEmails.map((raw) => {
+    const email = raw.trim().toLowerCase();
+    const prior = existingByEmail.get(email);
+    if (prior) {
+      return prior;
+    }
+    const isOrg = orgEmail !== null && email === orgEmail;
+    const meta = metaByEmail[email];
+    return {
+      email,
+      displayName: meta?.displayName ?? null,
+      ...(isOrg ? { organizer: true, self: true } : {}),
+      responseStatus: isOrg ? "accepted" : (meta?.responseStatus ?? "needsAction"),
+    };
+  });
+}
+
+/**
+ * Updates `startLocal` in the Edit Event modal and automatically shifts `endLocal`
+ * so the event's duration (`timedDurationMs` or `allDaySpanDays`) is preserved.
+ * Preserves the stored duration across intermediate partial/empty keystrokes.
+ */
+export function updateEditFormStartLocal(
+  state: EditEventFormState,
+  nextStartLocal: string,
+  timeZone: string,
+): EditEventFormState {
+  const nextKey = createClientIdempotencyKey();
+  const trimmed = nextStartLocal.trim();
+
+  if (state.isAllDay) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (!m || Number(m[1]) < 1000) {
+      return {
+        ...state,
+        idempotencyKey: nextKey,
+        startLocal: nextStartLocal,
+      };
+    }
+    const spanDays = Math.max(0, state.allDaySpanDays);
+    const nextEndLocal = addDaysToDateKey(trimmed, spanDays);
+    return {
+      ...state,
+      idempotencyKey: nextKey,
+      startLocal: nextStartLocal,
+      endLocal: nextEndLocal,
+    };
+  }
+
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(trimmed);
+  if (!m || Number(m[1]) < 1000) {
+    return {
+      ...state,
+      idempotencyKey: nextKey,
+      startLocal: nextStartLocal,
+    };
+  }
+
+  const origStartMs = Date.parse(state.originalStartIso);
+  const resolvedStartIso = zonedDatetimeLocalToIso(
+    trimmed,
+    timeZone,
+    Number.isFinite(origStartMs) ? origStartMs : undefined,
+  );
+  if (!resolvedStartIso) {
+    return {
+      ...state,
+      idempotencyKey: nextKey,
+      startLocal: nextStartLocal,
+    };
+  }
+
+  const nextStartMs = Date.parse(resolvedStartIso);
+  const durationMs = Math.max(60_000, state.timedDurationMs || DEFAULT_TIMED_DURATION_MS);
+  const nextEndIso = new Date(nextStartMs + durationMs).toISOString();
+  const nextEndLocal = isoToZonedDatetimeLocal(nextEndIso, timeZone);
+
+  return {
+    ...state,
+    idempotencyKey: nextKey,
+    startLocal: nextStartLocal,
+    endLocal: nextEndLocal || state.endLocal,
+  };
+}
+
+/**
+ * Updates `endLocal` in the Edit Event modal and refreshes the preserved duration
+ * whenever the new end timestamp forms a valid positive interval after `startLocal`.
+ */
+export function updateEditFormEndLocal(
+  state: EditEventFormState,
+  nextEndLocal: string,
+  timeZone: string,
+): EditEventFormState {
+  const nextKey = createClientIdempotencyKey();
+  const trimmedEnd = nextEndLocal.trim();
+
+  if (state.isAllDay) {
+    const span = diffDateKeysDays(state.startLocal, trimmedEnd);
+    return {
+      ...state,
+      idempotencyKey: nextKey,
+      endLocal: nextEndLocal,
+      allDaySpanDays: span !== null && span >= 0 ? span : state.allDaySpanDays,
+    };
+  }
+
+  const sm = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(state.startLocal.trim());
+  const em = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(trimmedEnd);
+  if (sm && em && Number(sm[1]) >= 1000 && Number(em[1]) >= 1000) {
+    const origStartMs = Date.parse(state.originalStartIso);
+    const origEndMs = Date.parse(state.originalEndIso);
+    const startIso = zonedDatetimeLocalToIso(
+      state.startLocal,
+      timeZone,
+      Number.isFinite(origStartMs) ? origStartMs : undefined,
+    );
+    const endIso = zonedDatetimeLocalToIso(
+      trimmedEnd,
+      timeZone,
+      Number.isFinite(origEndMs) ? origEndMs : undefined,
+    );
+    if (startIso && endIso) {
+      const diffMs = Date.parse(endIso) - Date.parse(startIso);
+      if (Number.isFinite(diffMs) && diffMs > 0) {
+        return {
+          ...state,
+          idempotencyKey: nextKey,
+          endLocal: nextEndLocal,
+          timedDurationMs: diffMs,
+        };
+      }
+    }
+  }
+
+  return {
+    ...state,
+    idempotencyKey: nextKey,
+    endLocal: nextEndLocal,
+  };
+}
+
+/**
+ * Toggles `isAllDay` inside the Edit Event modal while preserving the calendar date
+ * in `timeZone` (so a Dec 11 8pm LA timed event becomes Dec 11 all-day, and a Dec 11
+ * all-day event becomes Dec 11 09:00–10:00 in LA).
+ */
+export function toggleEditFormAllDay(
+  state: EditEventFormState,
+  nextIsAllDay: boolean,
+  timeZone: string,
+): EditEventFormState {
+  if (nextIsAllDay === state.isAllDay) {
+    return state;
+  }
+
+  if (nextIsAllDay) {
+    const startYmd = /^\d{4}-\d{2}-\d{2}/.exec(state.startLocal)?.[0] ??
+      extractZonedYmd(state.originalStartIso, timeZone);
+    const endCandidate = /^\d{4}-\d{2}-\d{2}/.exec(state.endLocal)?.[0] ?? startYmd;
+    const endYmd = endCandidate >= startYmd ? endCandidate : startYmd;
+    const span = diffDateKeysDays(startYmd, endYmd);
+    return {
+      ...state,
+      idempotencyKey: createClientIdempotencyKey(),
+      isAllDay: true,
+      startLocal: startYmd,
+      endLocal: endYmd,
+      allDaySpanDays: span !== null && span >= 0 ? span : state.allDaySpanDays,
+    };
+  }
+
+  const startYmd = /^\d{4}-\d{2}-\d{2}$/.test(state.startLocal)
+    ? state.startLocal
+    : extractZonedYmd(state.originalStartIso, timeZone);
+  const endYmd = /^\d{4}-\d{2}-\d{2}$/.test(state.endLocal) && state.endLocal >= startYmd
+    ? state.endLocal
+    : startYmd;
+
+  // If the event was originally timed and the user toggled All-Day on and right back off on the original dates,
+  // restore initial timed inputs directly; if they moved dates first, preserve the new date + initial time/duration.
+  if (!state.initialIsAllDay) {
+    const initStartYmd = state.initialStartLocal.slice(0, 10);
+    const initEndYmd = state.initialEndLocal.slice(0, 10);
+    if (startYmd === initStartYmd && endYmd === initEndYmd) {
+      return {
+        ...state,
+        idempotencyKey: createClientIdempotencyKey(),
+        isAllDay: false,
+        startLocal: state.initialStartLocal,
+        endLocal: state.initialEndLocal,
+      };
+    }
+    const timeSuffix = state.initialStartLocal.slice(10) || "T09:00";
+    const baseState: EditEventFormState = {
+      ...state,
+      isAllDay: false,
+    };
+    return updateEditFormStartLocal(baseState, `${startYmd}${timeSuffix}`, timeZone);
+  }
+
+  const nextStartLocal = `${startYmd}T09:00`;
+  const nextEndLocal = `${endYmd}T10:00`;
+  return updateEditFormEndLocal(
+    {
+      ...state,
+      idempotencyKey: createClientIdempotencyKey(),
+      isAllDay: false,
+      startLocal: nextStartLocal,
+      endLocal: nextEndLocal,
+    },
+    nextEndLocal,
+    timeZone,
+  );
+}
+
+/**
+ * Computes a minimal `UpdateEventRequest` containing ONLY fields modified by the user.
+ * Returns `{ changed: false }` when no fields changed, preventing cross-account overwrites
+ * and preserving untouched Fall-Back DST instants.
+ */
+export function buildChangedUpdatePayload(
+  state: EditEventFormState,
+  timeZone: string,
+):
+  | { changed: false }
+  | { changed: true; payload: UpdateEventRequest; nextStartIso: string; nextEndIso: string }
+  | { error: string } {
+  const payload: UpdateEventRequest = {};
+  let hasFieldChange = false;
+
+  const trimmedTitle = state.title.trim();
+  if (!trimmedTitle) {
+    return { error: "Event title cannot be empty" };
+  }
+  if (trimmedTitle !== state.initialTitle.trim()) {
+    payload.title = trimmedTitle;
+    hasFieldChange = true;
+  }
+
+  if (state.location !== state.initialLocation) {
+    payload.location = state.location;
+    hasFieldChange = true;
+  }
+
+  if (state.description !== state.initialDescription) {
+    payload.description = state.description;
+    hasFieldChange = true;
+  }
+
+  // Commit any typed-but-unsubmitted email(s) sitting in `attendeeInput` when Save Changes is pressed
+  let effectiveGuests = [...state.guestEmails];
+  if (state.attendeeInput.trim()) {
+    const parsedPending = parseAttendeeEmailTokens(state.attendeeInput);
+    if (parsedPending.invalid.length > 0) {
+      return {
+        error: `Invalid attendee email: ${parsedPending.invalid.join(", ")}`,
+      };
+    }
+    const guestSet = new Set(effectiveGuests);
+    for (const email of parsedPending.emails) {
+      if (state.organizerEmail && email === state.organizerEmail) continue;
+      if (!guestSet.has(email)) {
+        guestSet.add(email);
+        effectiveGuests.push(email);
+      }
+    }
+  }
+
+  const initialGuestSet = new Set(state.initialGuestEmails);
+  const effectiveGuestSet = new Set(effectiveGuests);
+  const attendeesChanged =
+    initialGuestSet.size !== effectiveGuestSet.size ||
+    effectiveGuests.some((email) => !initialGuestSet.has(email));
+
+  if (attendeesChanged) {
+    const selfAccountEmail = state.participation.email.trim().toLowerCase();
+    const isSelfOrganized =
+      !state.organizerEmail || state.organizerEmail === selfAccountEmail;
+
+    if (effectiveGuests.length === 0 && isSelfOrganized) {
+      payload.attendeeEmails = [];
+    } else if (state.organizerEmail) {
+      payload.attendeeEmails = [state.organizerEmail, ...effectiveGuests];
+    } else {
+      payload.attendeeEmails = effectiveGuests;
+    }
+    hasFieldChange = true;
+  }
+
+  const timingEdited =
+    state.isAllDay !== state.initialIsAllDay ||
+    state.startLocal !== state.initialStartLocal ||
+    state.endLocal !== state.initialEndLocal;
+
+  let nextStartIso = state.originalStartIso;
+  let nextEndIso = state.originalEndIso;
+
+  if (timingEdited) {
+    if (state.isAllDay) {
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(state.startLocal) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(state.endLocal)
+      ) {
+        return { error: "Please enter valid start and end dates" };
+      }
+      if (state.endLocal < state.startLocal) {
+        return { error: "End date cannot be before start date" };
+      }
+      nextStartIso = state.startLocal;
+      // Convert inclusive UI date back to Google's exclusive end date.
+      nextEndIso = addDaysToDateKey(state.endLocal, 1);
+      payload.isAllDay = true;
+      payload.startIso = nextStartIso;
+      payload.endIso = nextEndIso;
+      hasFieldChange = true;
+    } else {
+      const origStartMs = Date.parse(state.originalStartIso);
+      const origEndMs = Date.parse(state.originalEndIso);
+      const resolvedStart = zonedDatetimeLocalToIso(
+        state.startLocal,
+        timeZone,
+        Number.isFinite(origStartMs) ? origStartMs : undefined,
+      );
+      const resolvedEnd = zonedDatetimeLocalToIso(
+        state.endLocal,
+        timeZone,
+        Number.isFinite(origEndMs) ? origEndMs : undefined,
+      );
+      if (!resolvedStart || !resolvedEnd) {
+        return { error: "Please enter valid start and end times" };
+      }
+      if (Date.parse(resolvedEnd) <= Date.parse(resolvedStart)) {
+        return { error: "End time must be after start time" };
+      }
+      nextStartIso = resolvedStart;
+      nextEndIso = resolvedEnd;
+      if (state.isAllDay !== state.initialIsAllDay) {
+        payload.isAllDay = false;
+      }
+      payload.startIso = nextStartIso;
+      payload.endIso = nextEndIso;
+      hasFieldChange = true;
+    }
+  }
+
+  if (!hasFieldChange) {
+    return { changed: false };
+  }
+
+  if (state.event.recurringEventId) {
+    payload.scope = state.scope;
+  }
+
+  return {
+    changed: true,
+    payload,
+    nextStartIso,
+    nextEndIso,
+  };
+}
+
+/**
+ * Filters merged events strictly to those overlapping the active rendered grid horizon,
+ * preventing keyboard `j`/`k` and single-key actions (`y`/`n`/`m`, `e`, `Delete`) from
+ * acting on off-screen events weeks or months away.
+ */
+export function filterEventsForActiveHorizon(
+  events: readonly MergedCalendarEvent[],
+  range: DateHorizonRange | null,
+): MergedCalendarEvent[] {
+  return filterMergedEventsForRange(events, range);
+}
+
+const DESKTOP_IPC_HISTORY_BUFFER_MS = 48 * 60 * 60 * 1000;
+
+function isDesktopRecognizedMeetingUrl(parsed: URL): boolean {
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname;
+
+  if (host === "meet.google.com") {
+    return /^\/(?:lookup\/[^/?#]+|_meet\/[^/?#]+|[a-z0-9]{2,}-[a-z0-9]{2,}-[a-z0-9]{2,}|[a-z0-9-]{6,})\/?$/i.test(
+      pathname,
+    );
+  }
+  if (host === "zoom.us" || host.endsWith(".zoom.us") || host.endsWith(".zoomgov.com")) {
+    return /^\/(?:j|w|wc|my|s)\/[^/?#]+/i.test(pathname);
+  }
+  if (host === "teams.microsoft.com" || host === "teams.live.com") {
+    return /^\/(?:l\/meetup-join|meet)\/[^?#]+/i.test(pathname);
+  }
+  if (host.endsWith(".webex.com")) {
+    return /^\/(?:meet|join|m|wbxmjs)\/[^?#]+/i.test(pathname);
+  }
+  return false;
+}
+
+function validateDesktopConferenceUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.port !== "" ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return null;
+    }
+    return isDesktopRecognizedMeetingUrl(parsed) ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function scanDesktopMeetingUrlInText(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const matches = text.match(/https:\/\/[^\s<>"'`]+/gi);
+  if (!matches) return null;
+  for (const rawMatch of matches) {
+    const cleaned = rawMatch.replace(/[.,;:!?)\]>]+$/, "");
+    const validated = validateDesktopConferenceUrl(cleaned);
+    if (validated) return validated;
+  }
+  return null;
+}
+
+/**
+ * Projects `MergedCalendarEvent[]` into a compact wire payload for Electron `davecal:sync-state` IPC:
+ * - Drops historical events that already ended >48h ago while keeping 100% of active/today/future events
+ *   out to the full +400d sync horizon (preserving distant `joinTarget` fallback behavior).
+ * - Pre-extracts any recognized `https://` conference URL from `description` / `location` before setting
+ *   `description: null`, and trims large external guest attendee lists down to own-account entries
+ *   (or 1 sentinel guest when no own-account email appears in `attendees`, preserving non-empty attendee
+ *   semantics for `isInvitedAppointment` and `resolveOwnEventResponseRank`).
+ */
+export function projectMergedEventsForDesktopIpc(
+  mergedEvents: readonly MergedCalendarEvent[],
+  nowMs: number = Date.now(),
+  accounts?: readonly Pick<AccountRecord, "email">[],
+): MergedCalendarEvent[] {
+  const cutoffMs = nowMs - DESKTOP_IPC_HISTORY_BUFFER_MS;
+  const ownEmailSet =
+    accounts && accounts.length > 0
+      ? new Set(accounts.map((a) => a.email.trim().toLowerCase()).filter(Boolean))
+      : null;
+  const projected: MergedCalendarEvent[] = [];
+
+  for (const ev of mergedEvents) {
+    let endMs: number;
+    if (ev.isAllDay) {
+      const endKey = ev.endIso.trim().slice(0, 10);
+      endMs = Date.parse(`${endKey}T00:00:00.000Z`);
+    } else {
+      endMs = Date.parse(ev.endIso);
+    }
+    if (Number.isFinite(endMs) && endMs < cutoffMs) {
+      continue;
+    }
+
+    const resolvedConferenceUrl =
+      validateDesktopConferenceUrl(ev.conferenceUrl) ??
+      scanDesktopMeetingUrlInText(ev.location) ??
+      scanDesktopMeetingUrlInText(ev.description) ??
+      ev.conferenceUrl;
+
+    let projectedAttendees = ev.attendees;
+    if (ownEmailSet !== null && ev.attendees.length > 2) {
+      const ownMatches = ev.attendees.filter((att) =>
+        ownEmailSet.has(att.email.trim().toLowerCase()),
+      );
+      projectedAttendees = ownMatches.length > 0 ? ownMatches : [ev.attendees[0]];
+    }
+
+    if (
+      ev.description === null &&
+      resolvedConferenceUrl === ev.conferenceUrl &&
+      projectedAttendees === ev.attendees
+    ) {
+      projected.push(ev);
+    } else {
+      projected.push({
+        ...ev,
+        conferenceUrl: resolvedConferenceUrl,
+        description: null,
+        attendees: projectedAttendees,
+      });
+    }
+  }
+
+  return projected;
+}
+
+/**
+ * Resolves a timezone-safe anchor `Date` when jumping to an event (e.g. from the macOS tray),
+ * ensuring `YYYY-MM-DD` all-day events land on that exact calendar date in `timeZone`
+ * rather than shifting backward by one day west of UTC.
+ */
+export function resolveEventAnchorDate(
+  event: Pick<MergedCalendarEvent, "startIso" | "isAllDay">,
+  timeZone: string,
+): Date | null {
+  if (event.isAllDay || /^\d{4}-\d{2}-\d{2}$/.test(event.startIso.trim())) {
+    const ymd = event.startIso.trim().slice(0, 10);
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+    if (m) {
+      return zonedNoonToDate(
+        { year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) },
+        timeZone,
+      );
+    }
+  }
+  const startMs = Date.parse(event.startIso);
+  return Number.isFinite(startMs) ? new Date(startMs) : null;
+}
+
+/**
+ * Resolves the default target account for Quick Create, always honoring an active Solo account
+ * ahead of any stale manual selection from a previous cancelled draft.
+ */
+export function resolveDefaultWriteAccountId(params: {
+  soloAccountId: string | null;
+  manualAccountId: string | null;
+  visibleAccounts: readonly AccountRecord[];
+  orderedAccounts: readonly AccountRecord[];
+}): string | null {
+  const { soloAccountId, manualAccountId, visibleAccounts, orderedAccounts } = params;
+  if (soloAccountId && orderedAccounts.some((a) => a.id === soloAccountId)) {
+    return soloAccountId;
+  }
+  if (manualAccountId && visibleAccounts.some((a) => a.id === manualAccountId)) {
+    return manualAccountId;
+  }
+  return visibleAccounts[0]?.id ?? orderedAccounts[0]?.id ?? null;
+}
+
+/**
+ * Finds sibling cached `CalendarEventRecord`s across connected accounts/sub-calendars
+ * that represent the exact same event copy for optimistic edit/delete updates:
+ * 1) Secondary subscribed mirrors sharing `(googleCalendarId, googleEventId)`
+ * 2) Cross-account `iCalUid` copies when the editing account is the event organizer
+ * 3) Manually duplicated own appointments with identical `(title, isAllDay, startIso, endIso)`
+ */
+export function findSiblingCachedEventRecords(params: {
+  targetRecord: CalendarEventRecord;
+  events: readonly CalendarEventRecord[];
+  calendars: readonly SubCalendarRecord[];
+  accounts: readonly AccountRecord[];
+}): Array<{ record: CalendarEventRecord; accessRole: string }> {
+  const { targetRecord, events, calendars, accounts } = params;
+  const calById = new Map(calendars.map((c) => [c.id, c]));
+  const accById = new Map(accounts.map((a) => [a.id, a]));
+  const ownedEmails = new Set(accounts.map((a) => a.email.trim().toLowerCase()));
+
+  const targetCal = calById.get(targetRecord.subCalendarId);
+  const targetAcc = accById.get(targetRecord.accountId);
+  if (!targetCal) return [];
+
+  const targetGoogleCalId = targetCal.googleCalendarId.trim().toLowerCase();
+  const targetOrg = targetRecord.organizerEmail?.trim().toLowerCase() || "";
+  const isSelfOrganized =
+    Boolean(targetOrg) &&
+    Boolean(targetAcc) &&
+    targetOrg === targetAcc!.email.trim().toLowerCase();
+  const cleanUid = targetRecord.iCalUid?.trim() || "";
+  const normTitle = targetRecord.title.replace(/\s+/g, " ").trim().toLowerCase();
+  const canMatchDuplicates =
+    Boolean(normTitle) &&
+    normTitle !== "(no title)" &&
+    normTitle !== "(untitled)" &&
+    targetGoogleCalId !== "primary" &&
+    (!targetOrg || ownedEmails.has(targetOrg));
+
+  const out: Array<{ record: CalendarEventRecord; accessRole: string }> = [];
+
+  for (const ev of events) {
+    if (ev.id === targetRecord.id || ev.deletedAt !== null || ev.status === "cancelled") {
+      continue;
+    }
+    const cal = calById.get(ev.subCalendarId);
+    if (!cal) continue;
+    const googleCalId = cal.googleCalendarId.trim().toLowerCase();
+
+    // 1. Exact same underlying Google Calendar + Google Event ID subscribed on another account
+    if (
+      targetGoogleCalId !== "primary" &&
+      googleCalId === targetGoogleCalId &&
+      ev.googleEventId === targetRecord.googleEventId
+    ) {
+      out.push({ record: ev, accessRole: cal.accessRole });
+      continue;
+    }
+
+    // 2. Organizer editing a cross-account invited occurrence sharing iCalUid + startIso
+    if (
+      isSelfOrganized &&
+      cleanUid &&
+      ev.iCalUid?.trim() === cleanUid &&
+      ev.startIso === targetRecord.startIso
+    ) {
+      out.push({ record: ev, accessRole: cal.accessRole });
+      continue;
+    }
+
+    // 3. Manually duplicated personal appointment across writable own accounts
+    if (
+      canMatchDuplicates &&
+      googleCalId !== "primary" &&
+      ev.isAllDay === targetRecord.isAllDay &&
+      ev.startIso === targetRecord.startIso &&
+      ev.endIso === targetRecord.endIso
+    ) {
+      const evTitle = ev.title.replace(/\s+/g, " ").trim().toLowerCase();
+      const evOrg = ev.organizerEmail?.trim().toLowerCase() || "";
+      const distinctUrls =
+        Boolean(targetRecord.conferenceUrl) &&
+        Boolean(ev.conferenceUrl) &&
+        targetRecord.conferenceUrl !== ev.conferenceUrl;
+      if (
+        evTitle === normTitle &&
+        (!evOrg || ownedEmails.has(evOrg)) &&
+        !distinctUrls
+      ) {
+        out.push({ record: ev, accessRole: cal.accessRole });
+      }
+    }
+  }
+
+  return out;
+}

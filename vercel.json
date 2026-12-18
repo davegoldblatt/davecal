@@ -1,0 +1,9 @@
+{
+  "regions": ["pdx1"],
+  "crons": [
+    {
+      "path": "/api/sync/cron",
+      "schedule": "0 13 * * *"
+    }
+  ]
+}
