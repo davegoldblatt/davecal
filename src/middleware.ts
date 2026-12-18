@@ -38,6 +38,10 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
     return NextResponse.next();
   }
 
+  if (pathname === "/api/auth/desktop-handoff" && request.method.toUpperCase() === "GET") {
+    return NextResponse.next();
+  }
+
   if (pathname === "/api/sync/cron") {
     const cronSecret = process.env.CRON_SECRET?.trim();
     if (!cronSecret) {

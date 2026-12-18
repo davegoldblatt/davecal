@@ -304,16 +304,33 @@ export function buildKeychainWriteCommand(
   return line;
 }
 
+export function resolveKeychainService(options?: {
+  service?: string;
+  env?: Record<string, string | undefined>;
+}): string {
+  const explicit = options?.service?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const env = options?.env ?? process.env;
+  const fromEnv = env.DAVECAL_KEYCHAIN_SERVICE?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  return KEYCHAIN_SERVICE;
+}
+
 export async function readKeychainPassword(
   account: string,
   options: {
     service?: string;
+    env?: Record<string, string | undefined>;
     securityBin?: string;
     timeoutMs?: number;
     runner?: CommandRunner;
   } = {},
 ): Promise<VaultLookupResult<string>> {
-  const service = options.service ?? KEYCHAIN_SERVICE;
+  const service = resolveKeychainService(options);
   const securityBin = options.securityBin ?? DEFAULT_SECURITY_BIN;
   const runner = options.runner ?? runCommandSubprocess;
   if (!isSafeKeychainToken(service) || !isSafeKeychainToken(account)) {
@@ -327,7 +344,7 @@ export async function readKeychainPassword(
   if (result.exitCode === 0 && !result.timedOut) {
     const trimmed = result.stdout.replace(/\r?\n$/, "");
     if (!trimmed) {
-      return { status: "missing", value: null, detail: `Keychain item ${account} is empty.` };
+      return { status: "error", value: null, detail: `Keychain item ${account} is empty.` };
     }
     return { status: "found", value: trimmed, detail: null };
   }
@@ -344,12 +361,13 @@ export async function writeKeychainPassword(
   secretValue: string,
   options: {
     service?: string;
+    env?: Record<string, string | undefined>;
     securityBin?: string;
     timeoutMs?: number;
     runner?: CommandRunner;
   } = {},
 ): Promise<{ ok: boolean; status: VaultReadStatus | "ok"; detail: string | null }> {
-  const service = options.service ?? KEYCHAIN_SERVICE;
+  const service = resolveKeychainService(options);
   const securityBin = options.securityBin ?? DEFAULT_SECURITY_BIN;
   const runner = options.runner ?? runCommandSubprocess;
   let commandLine: string;
@@ -662,6 +680,7 @@ export async function writeKeychainCredentialPair(
   pair: CredentialPair,
   options: {
     service?: string;
+    env?: Record<string, string | undefined>;
     securityBin?: string;
     timeoutMs?: number;
     runner?: CommandRunner;
@@ -832,13 +851,36 @@ export async function resolveDesktopCredentials(
     }
   }
 
-  if (envOriginRaw && envValidatedUrl && envOriginRaw !== envValidatedUrl.origin) {
+  let envValidatedOrigin: string | null = null;
+  if (envOriginRaw) {
+    try {
+      const parsedOrigin = validateAppUrl(envOriginRaw);
+      if (parsedOrigin.url !== parsedOrigin.origin) {
+        throw new Error(`DAVECAL_APP_ORIGIN must be an origin without path: ${envOriginRaw}`);
+      }
+      envValidatedOrigin = parsedOrigin.origin;
+    } catch (err) {
+      return {
+        ok: false,
+        source: "env",
+        vaultStatus: "error",
+        recoveryRequired: true,
+        reason: err instanceof Error ? err.message : "Invalid DAVECAL_APP_ORIGIN",
+        appUrl: envValidatedUrl?.url ?? DEFAULT_APP_URL,
+        origin: envValidatedUrl?.origin ?? new URL(DEFAULT_APP_URL).origin,
+        ownerSecret: null,
+        backfilledKeychain: false,
+      };
+    }
+  }
+
+  if (envValidatedOrigin && envValidatedUrl && envValidatedOrigin !== envValidatedUrl.origin) {
     return {
       ok: false,
       source: "env",
       vaultStatus: "error",
       recoveryRequired: true,
-      reason: `DAVECAL_APP_ORIGIN (${envOriginRaw}) does not match DAVECAL_APP_URL (${envValidatedUrl.origin}).`,
+      reason: `DAVECAL_APP_ORIGIN (${envValidatedOrigin}) does not match DAVECAL_APP_URL (${envValidatedUrl.origin}).`,
       appUrl: envValidatedUrl.url,
       origin: envValidatedUrl.origin,
       ownerSecret: null,
@@ -849,13 +891,13 @@ export async function resolveDesktopCredentials(
   // Complete env pair (or explicit env secret bound to DEFAULT_APP_URL when no URL override is set).
   if (envSecretRaw) {
     const targetUrl = envValidatedUrl ?? validateAppUrl(DEFAULT_APP_URL);
-    if (envOriginRaw && envOriginRaw !== targetUrl.origin) {
+    if (envValidatedOrigin && envValidatedOrigin !== targetUrl.origin) {
       return {
         ok: false,
         source: "env",
         vaultStatus: "error",
         recoveryRequired: true,
-        reason: `DAVECAL_APP_ORIGIN (${envOriginRaw}) does not match target origin (${targetUrl.origin}).`,
+        reason: `DAVECAL_APP_ORIGIN (${envValidatedOrigin}) does not match target origin (${targetUrl.origin}).`,
         appUrl: targetUrl.url,
         origin: targetUrl.origin,
         ownerSecret: null,
@@ -875,11 +917,12 @@ export async function resolveDesktopCredentials(
     };
   }
 
-  const fallbackTarget = envValidatedUrl ?? validateAppUrl(DEFAULT_APP_URL);
-  const expectedOrigin = envValidatedUrl ? envValidatedUrl.origin : null;
+  const fallbackTarget = envValidatedUrl ?? validateAppUrl(envValidatedOrigin ?? DEFAULT_APP_URL);
+  const expectedOrigin = envValidatedUrl ? envValidatedUrl.origin : envValidatedOrigin;
 
   const vaultOpts = {
-    service: options.service,
+    service: resolveKeychainService({ service: options.service, env }),
+    env,
     securityBin: options.securityBin,
     timeoutMs: options.timeoutMs,
     runner: options.runner,
@@ -980,11 +1023,25 @@ export async function resolveDesktopCredentials(
     };
   }
 
+  if (kcSecret.status === "missing" && (kcUrl.status === "found" || kcOrigin.status === "found")) {
+    return {
+      ok: false,
+      source: "keychain-legacy",
+      vaultStatus: "error",
+      recoveryRequired: true,
+      reason: "partial_or_unbound_credential",
+      appUrl: fallbackTarget.url,
+      origin: fallbackTarget.origin,
+      ownerSecret: null,
+      backfilledKeychain: false,
+    };
+  }
+
   if (kcSecret.status === "found" && kcSecret.value) {
     const hasExplicitUrlOrOrigin = kcUrl.status === "found" || kcOrigin.status === "found";
-    if (!hasExplicitUrlOrOrigin && !expectedOrigin) {
+    const defaultPair = validateAppUrl(DEFAULT_APP_URL);
+    if (!hasExplicitUrlOrOrigin && (!expectedOrigin || expectedOrigin === defaultPair.origin)) {
       // `vault.ts init` provisions DAVECAL_OWNER_SECRET alone for loopback default localhost:3141.
-      const defaultPair = validateAppUrl(DEFAULT_APP_URL);
       return {
         ok: true,
         source: "keychain-legacy",

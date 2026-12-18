@@ -3,56 +3,233 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { compileElectronTypeScript } from "../electron/compile.mjs";
-import { createAppIconPng, createSolidDotPng, createTrayCalendarTemplatePng } from "../electron/png.mjs";
+import { compileElectronTypeScript, discoverElectronTsEntries } from "../electron/compile.mjs";
+import {
+  createAppIconPng,
+  createSolidDotPng,
+  createTrayCalendarTemplatePng,
+} from "../electron/png.mjs";
 import {
   APP_ID,
   createMacBuilderConfig,
   installAppBundleSafely,
   parseBuildArgs,
+  RELEASE_ARTIFACT_NAME,
   resolveBuildTargets,
+  stageStandaloneBundle,
   verifyCompiledElectronEntries,
+  verifyStagedStandaloneDir,
 } from "../scripts/build-mac-app";
 
-test("parseBuildArgs, resolveBuildTargets, and createMacBuilderConfig enforce arm64 davecal.app packaging rules", () => {
-  const dirArgs = parseBuildArgs(["--dir", "--install", "--out-dir", "out-rel", "--applications-dir", "/tmp/Apps"]);
+test("parseBuildArgs, resolveBuildTargets, and createMacBuilderConfig enforce arm64 standalone DMG packaging rules", () => {
+  const dirArgs = parseBuildArgs([
+    "--dir",
+    "--install",
+    "--skip-next-build",
+    "--thin",
+    "--out-dir",
+    "out-rel",
+    "--applications-dir",
+    "/tmp/Apps",
+  ]);
   assert.equal(dirArgs.dirOnly, true);
   assert.equal(dirArgs.install, true);
+  assert.equal(dirArgs.skipNextBuild, true);
+  assert.equal(dirArgs.thin, true);
   assert.equal(dirArgs.outDir, "out-rel");
   assert.equal(dirArgs.applicationsDir, "/tmp/Apps");
   assert.deepEqual(resolveBuildTargets(dirArgs), ["dir"]);
 
   const defaultTargets = resolveBuildTargets(parseBuildArgs([]));
-  assert.deepEqual(defaultTargets, ["dir", "zip"]);
+  assert.deepEqual(defaultTargets, ["dir", "dmg", "zip"]);
+
+  const dmgTargets = resolveBuildTargets(parseBuildArgs(["--dmg"]));
+  assert.deepEqual(dmgTargets, ["dir", "dmg", "zip"]);
 
   const config = createMacBuilderConfig({
     projectRoot: "/tmp/davecal-test",
     outDir: "release",
     iconPath: "/tmp/davecal-test/dist-electron/assets/icon.icns",
-    targets: ["dir"],
+    targets: ["dir", "dmg", "zip"],
+    standaloneStageRoot: "/tmp/davecal-stage",
   });
 
   assert.equal(config.appId, APP_ID);
   assert.equal(config.productName, "davecal");
   assert.equal(config.extraMetadata.main, "electron/main.mjs");
   assert.ok(config.files.includes("!node_modules/**/*"));
-  assert.deepEqual(config.mac.target, [{ target: "dir", arch: ["arm64"] }]);
+  assert.equal(config.mac.artifactName, RELEASE_ARTIFACT_NAME);
+  assert.deepEqual(config.mac.target, [
+    { target: "dir", arch: ["arm64"] },
+    { target: "dmg", arch: ["arm64"] },
+    { target: "zip", arch: ["arm64"] },
+  ]);
   assert.equal(config.mac.identity, "-");
   assert.equal(config.mac.hardenedRuntime, false);
+  assert.deepEqual(config.extraResources, [
+    {
+      from: path.resolve("/tmp/davecal-stage"),
+      to: ".",
+      filter: ["standalone/**/*"],
+    },
+  ]);
+
+  const thinConfig = createMacBuilderConfig({
+    projectRoot: "/tmp/davecal-test",
+    outDir: "release",
+    iconPath: "/tmp/davecal-test/dist-electron/assets/icon.icns",
+    targets: ["dir"],
+  });
+  assert.equal("extraResources" in thinConfig, false);
 });
 
-test("compileElectronTypeScript emits standalone .mjs files loadable in plain Node without tsx", async () => {
+test("compileElectronTypeScript auto-discovers sorted electron/*.ts files and emits plain-Node .mjs modules", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "davecal-compile-"));
   try {
     const projectRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const discovered = discoverElectronTsEntries(path.join(projectRoot, "electron"));
+    assert.ok(discovered.includes("credentials.ts"));
+    assert.ok(discovered.includes("embedded-server.ts"));
+    assert.ok(discovered.includes("menubar.ts"));
+    assert.ok(discovered.includes("onboarding.ts"));
+    assert.ok(discovered.includes("standalone-config.ts"));
+    assert.equal(
+      discovered.some((f) => f.endsWith(".d.ts")),
+      false,
+    );
+    assert.deepEqual(
+      discovered,
+      [...discovered].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
+
     const result = await compileElectronTypeScript({ projectRoot, outDir: tempDir });
-    assert.equal(result.compiledFiles.length, 2);
-    assert.ok(fs.existsSync(path.join(tempDir, "credentials.mjs")));
-    assert.ok(fs.existsSync(path.join(tempDir, "menubar.mjs")));
+    assert.equal(result.compiledFiles.length, discovered.length);
+    for (const tsFile of discovered) {
+      assert.ok(fs.existsSync(path.join(tempDir, tsFile.replace(/\.ts$/, ".mjs"))));
+    }
 
     verifyCompiledElectronEntries(tempDir);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("stageStandaloneBundle resolves nested worktree layout, copies static/public/PGlite assets, strips .env*, and rejects symlinks", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "davecal-stage-test-"));
+  try {
+    const tracingRoot = tmpRoot;
+    const realRepoNodeModules = path.join(tmpRoot, "main-repo", "node_modules");
+    const fakeProjectRoot = path.join(tmpRoot, "worktrees", "feature");
+    const stageRoot = path.join(tmpRoot, "stage-out");
+
+    // Create synthetic installed @electric-sql/pglite package in realRepoNodeModules.
+    const pgliteDist = path.join(realRepoNodeModules, "@electric-sql", "pglite", "dist");
+    fs.mkdirSync(path.join(pgliteDist, "fs"), { recursive: true });
+    fs.writeFileSync(
+      path.join(realRepoNodeModules, "@electric-sql", "pglite", "package.json"),
+      JSON.stringify({ name: "@electric-sql/pglite", version: "0.2.17" }),
+    );
+    fs.writeFileSync(path.join(pgliteDist, "postgres.wasm"), Buffer.from("wasm-bytes"));
+    fs.writeFileSync(path.join(pgliteDist, "postgres.data"), Buffer.from("data-bytes"));
+    fs.writeFileSync(path.join(pgliteDist, "index.js"), "export class PGlite {}");
+    fs.writeFileSync(path.join(pgliteDist, "index.js.map"), "sourcemap-excluded");
+    fs.writeFileSync(path.join(pgliteDist, "fs", "nodefs.js"), "export {};");
+
+    // Worktree node_modules is a symlink pointing to realRepoNodeModules.
+    fs.mkdirSync(fakeProjectRoot, { recursive: true });
+    fs.symlinkSync(realRepoNodeModules, path.join(fakeProjectRoot, "node_modules"));
+
+    // Create Next.js required-server-files.json with relativeAppDir + outputFileTracingRoot.
+    const nextDir = path.join(fakeProjectRoot, ".next");
+    fs.mkdirSync(path.join(nextDir, "static", "chunks"), { recursive: true });
+    fs.writeFileSync(path.join(nextDir, "static", "chunks", "app.js"), "console.log('ok');");
+    fs.writeFileSync(
+      path.join(nextDir, "required-server-files.json"),
+      JSON.stringify({
+        relativeAppDir: "worktrees/feature",
+        config: { outputFileTracingRoot: tracingRoot },
+      }),
+    );
+
+    // Optional public/ directory.
+    fs.mkdirSync(path.join(fakeProjectRoot, "public"), { recursive: true });
+    fs.writeFileSync(path.join(fakeProjectRoot, "public", "robots.txt"), "User-agent: *");
+
+    // Nested standalone layout emitted by Next.js when outputFileTracingRoot is common ancestor.
+    const standaloneRoot = path.join(nextDir, "standalone");
+    const nestedAppDir = path.join(standaloneRoot, "worktrees", "feature");
+    fs.mkdirSync(path.join(nestedAppDir, ".next"), { recursive: true });
+    const syntheticHomePath = ["", "Users", "builder-example"].join("/");
+    fs.writeFileSync(
+      path.join(nestedAppDir, "server.js"),
+      `const nextConfig = ${JSON.stringify({
+        output: "standalone",
+        outputFileTracingRoot: syntheticHomePath,
+        turbopack: { root: syntheticHomePath },
+      })}\nconsole.log('server');`,
+    );
+    fs.writeFileSync(
+      path.join(nestedAppDir, ".next", "required-server-files.json"),
+      JSON.stringify({
+        appDir: `${syntheticHomePath}/repo`,
+        relativeAppDir: "worktrees/feature",
+        config: { outputFileTracingRoot: syntheticHomePath },
+      }),
+    );
+    fs.writeFileSync(path.join(nestedAppDir, "package.json"), JSON.stringify({ name: "davecal" }));
+    fs.writeFileSync(path.join(nestedAppDir, ".env.production"), "SECRET=should-be-stripped");
+    fs.writeFileSync(path.join(nestedAppDir, ".env"), "LOCAL=should-be-stripped");
+    // Symlinked node_modules inside nested app dir (should be skipped in favor of traced node_modules).
+    fs.symlinkSync(realRepoNodeModules, path.join(nestedAppDir, "node_modules"));
+
+    // Traced production node_modules under standaloneRoot/main-repo/node_modules (including react-dom/server.js).
+    const tracedNodeModules = path.join(standaloneRoot, "main-repo", "node_modules");
+    fs.mkdirSync(path.join(tracedNodeModules, "next"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tracedNodeModules, "next", "package.json"),
+      JSON.stringify({ name: "next", version: "15.5.29" }),
+    );
+    fs.mkdirSync(path.join(tracedNodeModules, "react-dom"), { recursive: true });
+    fs.writeFileSync(path.join(tracedNodeModules, "react-dom", "server.js"), "// decoy server.js");
+
+    const verified = stageStandaloneBundle(fakeProjectRoot, stageRoot);
+    assert.equal(verified.standaloneDir, path.join(stageRoot, "standalone"));
+    assert.ok(verified.pgliteWasmBytes > 0);
+    assert.ok(verified.pgliteDataBytes > 0);
+
+    // Confirm real static, public, next, and pglite files exist and .env* + .map files were stripped.
+    assert.ok(fs.existsSync(path.join(verified.standaloneDir, "server.js")));
+    assert.ok(fs.existsSync(path.join(verified.standaloneDir, ".next", "static", "chunks", "app.js")));
+    assert.ok(fs.existsSync(path.join(verified.standaloneDir, "public", "robots.txt")));
+    assert.ok(
+      fs.existsSync(
+        path.join(verified.standaloneDir, "node_modules", "@electric-sql", "pglite", "dist", "postgres.wasm"),
+      ),
+    );
+    assert.equal(
+      fs.existsSync(
+        path.join(verified.standaloneDir, "node_modules", "@electric-sql", "pglite", "dist", "index.js.map"),
+      ),
+      false,
+    );
+    assert.equal(fs.existsSync(path.join(verified.standaloneDir, ".env")), false);
+    assert.equal(fs.existsSync(path.join(verified.standaloneDir, ".env.production")), false);
+
+    // Verification rejects any .env* file or symlink injected later.
+    fs.writeFileSync(path.join(verified.standaloneDir, ".env.local"), "LEAK=1");
+    assert.throws(
+      () => verifyStagedStandaloneDir(verified.standaloneDir),
+      /Forbidden environment file/,
+    );
+    fs.unlinkSync(path.join(verified.standaloneDir, ".env.local"));
+
+    fs.symlinkSync("/tmp", path.join(verified.standaloneDir, "bad-link"));
+    assert.throws(
+      () => verifyStagedStandaloneDir(verified.standaloneDir),
+      /Unexpected symlink/,
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 

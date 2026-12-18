@@ -1,7 +1,25 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const ELECTRON_TS_ENTRIES = ["credentials.ts", "menubar.ts"];
+/**
+ * Discover all TypeScript source modules directly under `electron/`
+ * (excluding `*.d.ts` declaration files), sorted in deterministic ASCII order.
+ *
+ * @param {string} electronDir
+ * @returns {string[]}
+ */
+export function discoverElectronTsEntries(electronDir) {
+  const entries = fs.readdirSync(electronDir, { withFileTypes: true });
+  return entries
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        entry.name.endsWith(".ts") &&
+        !entry.name.endsWith(".d.ts"),
+    )
+    .map((entry) => entry.name)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
 
 /**
  * Compile TypeScript modules under `electron/` into standalone `.mjs` ESM files
@@ -24,8 +42,9 @@ export async function compileElectronTypeScript(options) {
 
   fs.mkdirSync(outDir, { recursive: true });
 
+  const tsEntries = discoverElectronTsEntries(electronDir);
   const compiledFiles = [];
-  for (const fileName of ELECTRON_TS_ENTRIES) {
+  for (const fileName of tsEntries) {
     const srcPath = path.join(electronDir, fileName);
     const sourceText = fs.readFileSync(srcPath, "utf8");
     const result = ts.transpileModule(sourceText, {

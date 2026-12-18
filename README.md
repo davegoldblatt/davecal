@@ -1,8 +1,29 @@
 # davecal
 
-**davecal** is an independent, single-owner, keyboard-first calendar unifying multiple Google Calendar accounts across a local-first web app and a native macOS menu-bar desktop `.app`, with navigation inspired by Vim and Vimcal.
+**davecal** is an independent, single-owner, keyboard-first calendar unifying multiple Google Calendar accounts across an all-in-one standalone macOS menu-bar `.app` (embedded Next.js + PostgreSQL via PGlite) and a self-hosted web app, with navigation inspired by Vim and Vimcal.
+
+<p>
+  <a href="https://github.com/davegoldblatt/davecal/releases/latest/download/davecal-arm64.dmg">
+    <img src="https://img.shields.io/badge/Download_davecal.dmg-macOS_Apple_Silicon-0d1017?style=for-the-badge&logo=apple&logoColor=white" alt="Download davecal.dmg for macOS (Apple Silicon)" />
+  </a>
+  &nbsp;
+  <a href="https://vercel.com/new/clone?repository-url=https://github.com/davegoldblatt/davecal&env=DATABASE_URL,DAVECAL_OWNER_SECRET,DAVECAL_ENVELOPE_KEY,CRON_SECRET,GOOGLE_CLIENT_ID,GOOGLE_CLIENT_SECRET,DAVECAL_APP_ORIGIN&envDescription=Required%20PostgreSQL%2C%20auth%2C%20and%20Google%20OAuth%20variables&envLink=https://github.com/davegoldblatt/davecal%23cloud-deployment--security-notes">
+    <img src="https://vercel.com/button" alt="Deploy with Vercel" />
+  </a>
+</p>
 
 > **Project Scope:** Built for personal daily use and shared under the MIT License for self-hosters who want a fast, hackable multi-account Google Calendar workspace. Because Google's `calendar.events` OAuth scope requires your own Google Cloud OAuth 2.0 client (or CASA verification for public multi-tenant apps), `davecal` is strictly **self-hosted + bring-your-own Google OAuth client**, with no hosted SaaS offering or support SLA. Not affiliated with Google or Vimcal.
+
+---
+
+## Download & Run on macOS (Zero Terminal, Apple Silicon)
+
+1. **Download & install:** Download [`davecal-arm64.dmg`](https://github.com/davegoldblatt/davecal/releases/latest/download/davecal-arm64.dmg) (or grab the `.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/davegoldblatt/davecal/releases/latest)), open the disk image, and drag **`davecal.app`** into **Applications**.
+2. **Open `davecal.app`:**
+   > **First-launch note (ad-hoc signed build):** `davecal.app` is ad-hoc signed and not Apple-notarized. Before allowing launch, confirm you downloaded it from this repository's official Releases page (you can verify the DMG checksum with `grep '  davecal-arm64.dmg$' SHA256SUMS.txt | shasum -a 256 -c -`). On first open, if macOS blocks the unnotarized app, open **System Settings → Privacy & Security → Open Anyway** (or right-click **`davecal.app` → Open** on earlier macOS versions; if browser quarantine still blocks your verified download, clear only the quarantine flag with `xattr -dr com.apple.quarantine /Applications/davecal.app`). Never bypass Gatekeeper for unexpected or unverified downloads.
+3. **Complete the 1-screen setup:**
+   - **Run Locally on This Mac (default — no Node.js, no Postgres, no terminal):** Paste your own Google Cloud OAuth `CLIENT_ID` and `CLIENT_SECRET` (with the displayed Redirect URI `http://localhost:3141/api/accounts/oauth/callback` registered under your Google Cloud Web OAuth client; see [Connecting Your Google Calendar Accounts](#connecting-your-google-calendar-accounts-byo-google-oauth-20)), or click **Skip OAuth for Now** to explore the empty local calendar immediately.
+   - **Connect to Cloud URL:** Switch tabs to connect `davecal.app` to your own hosted `davecal` deployment instead.
 
 ---
 
@@ -79,17 +100,17 @@ npm run electron:dev
 
 In unpackaged development mode, Electron automatically reads `DAVECAL_OWNER_SECRET` (and optional `DAVECAL_APP_URL` / `DAVECAL_APP_ORIGIN`) from `.env.local` whenever those environment variables are not explicitly set in your shell.
 
-### Building `davecal.app` (Apple Silicon `arm64`)
+### Building `davecal.app` & `.dmg` (Apple Silicon `arm64`)
 
 ```bash
-# Build release/mac-arm64/davecal.app (+ zip)
-npm run electron:build
+# Build all-in-one standalone release/mac-arm64/davecal.app + davecal-arm64.dmg + davecal-arm64.zip
+npm run electron:build -- --dmg
 
-# Or build and stage-install directly into /Applications/davecal.app
+# Or build unpacked directory and stage-install directly into /Applications/davecal.app
 npm run electron:build -- --dir --install
 ```
 
-> **Note:** `scripts/build-mac-app.ts` currently packages for **macOS Apple Silicon (`arm64`)** with ad-hoc signing (`identity: "-"`), and packaged `davecal.app` never bundles `.env.local` — it reads owner credentials from macOS Keychain (with optional 1Password CLI fallback).
+> **Note:** `scripts/build-mac-app.ts` packages for **macOS Apple Silicon (`arm64`)** with ad-hoc signing (`identity: "-"`), bundles the compiled Next.js standalone server + `@electric-sql/pglite` runtime inside `Contents/Resources/standalone`, and never bundles `.env.local` — local secrets and OAuth configuration are stored per-user in macOS Keychain first, with an owner-only (`0600`) local config file fallback under `~/Library/Application Support/davecal` (sealed with Electron `safeStorage` when available) if Keychain access is unavailable.
 
 ---
 

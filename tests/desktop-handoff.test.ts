@@ -1,0 +1,298 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { NextRequest } from "next/server";
+import { middleware } from "../src/middleware";
+import {
+  GET as handoffGet,
+  HEAD as handoffHead,
+  POST as handoffPost,
+} from "../src/app/api/auth/desktop-handoff/route";
+import { GET as oauthStartGet } from "../src/app/api/accounts/oauth/start/route";
+import {
+  DEFAULT_HANDOFF_NEXT_PATH,
+  getActiveDesktopHandoffCount,
+  MAX_ACTIVE_HANDOFF_TICKETS,
+  mintDesktopHandoffTicket,
+  redeemDesktopHandoffTicket,
+  resetDesktopHandoffStore,
+  validateHandoffNextPath,
+} from "../src/server/auth/handoff";
+import { signSessionToken } from "../src/server/auth/token";
+
+function extractCookiePair(setCookieHeader: string | null, name: string): string | null {
+  if (!setCookieHeader) return null;
+  const regex = new RegExp(`${name}=([^;]+)`);
+  const match = setCookieHeader.match(regex);
+  return match ? `${name}=${match[1]}` : null;
+}
+
+test("validateHandoffNextPath allows safe same-origin relative paths and rejects open redirects", () => {
+  assert.deepEqual(validateHandoffNextPath(undefined), {
+    ok: true,
+    next: DEFAULT_HANDOFF_NEXT_PATH,
+  });
+  assert.deepEqual(validateHandoffNextPath(""), {
+    ok: true,
+    next: DEFAULT_HANDOFF_NEXT_PATH,
+  });
+  assert.deepEqual(
+    validateHandoffNextPath("/api/accounts/oauth/start?login_hint=user@example.com"),
+    { ok: true, next: "/api/accounts/oauth/start?login_hint=user@example.com" },
+  );
+
+  for (const unsafe of [
+    "//evil.example/oauth",
+    "/\\evil.example",
+    "https://evil.example/api/accounts/oauth/start",
+    "javascript:alert(1)",
+    "relative/no-leading-slash",
+    "/api/accounts/oauth/start\r\nSet-Cookie: bad=1",
+    "/api/accounts/oauth/start\u0000",
+  ]) {
+    const res = validateHandoffNextPath(unsafe);
+    assert.equal(res.ok, false, `Expected "${unsafe}" to be rejected`);
+  }
+});
+
+test("handoff ticket enforces domain separation, expiry, signature length safety, bounded nonce cap, and single-use atomicity", async () => {
+  resetDesktopHandoffStore();
+  const ownerSecret = "owner-secret-super-strong-handoff-123";
+  const nowMs = 1_750_000_000_000;
+
+  // Session tokens (signed under davecal-session-v1) must never be accepted as handoff tickets.
+  const session = await signSessionToken(ownerSecret);
+  const crossDomain = redeemDesktopHandoffTicket(session.token, ownerSecret, { nowMs });
+  assert.equal(crossDomain.ok, false);
+
+  // Malformed / truncated signatures must return invalid_signature without throwing or consuming valid tickets.
+  const minted = mintDesktopHandoffTicket(ownerSecret, {
+    next: "/api/accounts/oauth/start?login_hint=alex.personal@gmail.com",
+    nowMs,
+  });
+  const [ver, payloadSeg] = minted.ticket.split(".");
+  const shortSig = redeemDesktopHandoffTicket(`${ver}.${payloadSeg}.abc`, ownerSecret, { nowMs });
+  assert.equal(shortSig.ok, false);
+  assert.equal(shortSig.reason, "invalid_signature");
+
+  // Wrong owner secret rejects without consuming the ticket.
+  const wrongSecret = redeemDesktopHandoffTicket(minted.ticket, "different-owner-secret-value-999", {
+    nowMs,
+  });
+  assert.equal(wrongSecret.ok, false);
+  assert.equal(wrongSecret.reason, "invalid_signature");
+
+  // Expired ticket (> 60s TTL) rejects cleanly.
+  const expired = redeemDesktopHandoffTicket(minted.ticket, ownerSecret, {
+    nowMs: nowMs + 61_000,
+  });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.reason, "expired");
+
+  // Valid single-use redemption succeeds once, then replay returns already_used.
+  const firstRedeem = redeemDesktopHandoffTicket(minted.ticket, ownerSecret, { nowMs: nowMs + 5_000 });
+  assert.equal(firstRedeem.ok, true);
+  assert.equal(
+    firstRedeem.payload.next,
+    "/api/accounts/oauth/start?login_hint=alex.personal@gmail.com",
+  );
+
+  const replay = redeemDesktopHandoffTicket(minted.ticket, ownerSecret, { nowMs: nowMs + 5_000 });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.reason, "already_used");
+
+  // Bounded nonce store caps active tickets at MAX_ACTIVE_HANDOFF_TICKETS (256), evicting oldest.
+  resetDesktopHandoffStore();
+  const oldest = mintDesktopHandoffTicket(ownerSecret, { nowMs });
+  let latest = oldest;
+  for (let i = 0; i < MAX_ACTIVE_HANDOFF_TICKETS; i += 1) {
+    latest = mintDesktopHandoffTicket(ownerSecret, { nowMs: nowMs + i + 1 });
+  }
+  assert.equal(getActiveDesktopHandoffCount(), MAX_ACTIVE_HANDOFF_TICKETS);
+
+  const evictedRes = redeemDesktopHandoffTicket(oldest.ticket, ownerSecret, { nowMs: nowMs + 500 });
+  assert.equal(evictedRes.ok, false);
+  assert.equal(evictedRes.reason, "already_used");
+
+  const newestRes = redeemDesktopHandoffTicket(latest.ticket, ownerSecret, { nowMs: nowMs + 500 });
+  assert.equal(newestRes.ok, true);
+  resetDesktopHandoffStore();
+});
+
+test("middleware and /api/auth/desktop-handoff enforce auth, HEAD 405, hostname consistency, atomic single-use, and OAuth start handoff", async () => {
+  const prevEnv = { ...process.env };
+  resetDesktopHandoffStore();
+
+  try {
+    process.env.DAVECAL_OWNER_SECRET = "owner-secret-super-strong-handoff-789";
+    process.env.DAVECAL_APP_ORIGIN = "http://localhost:3141";
+    process.env.GOOGLE_CLIENT_ID = "local-client-id.apps.googleusercontent.com";
+    process.env.GOOGLE_CLIENT_SECRET = "local-google-oauth-secret-fixture";
+    delete process.env.GOOGLE_REDIRECT_URI;
+
+    // 1. Middleware allows unauthenticated GET /api/auth/desktop-handoff, blocks unauthenticated POST & HEAD.
+    const mwGet = await middleware(
+      new NextRequest("http://localhost:3141/api/auth/desktop-handoff?ticket=abc", {
+        method: "GET",
+      }),
+    );
+    assert.equal(mwGet.status, 200);
+
+    const mwPostNoAuth = await middleware(
+      new NextRequest("http://localhost:3141/api/auth/desktop-handoff", {
+        method: "POST",
+      }),
+    );
+    assert.equal(mwPostNoAuth.status, 401);
+
+    const mwHeadNoAuth = await middleware(
+      new NextRequest("http://localhost:3141/api/auth/desktop-handoff?ticket=abc", {
+        method: "HEAD",
+      }),
+    );
+    assert.equal(mwHeadNoAuth.status, 401);
+
+    // 2. POST requires valid owner auth and rejects unsafe next paths.
+    const unauthPost = await handoffPost(
+      new Request("http://localhost:3141/api/auth/desktop-handoff", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(unauthPost.status, 401);
+    assert.equal(unauthPost.headers.get("cache-control"), "no-store");
+
+    const unsafeNextPost = await handoffPost(
+      new Request("http://localhost:3141/api/auth/desktop-handoff", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${process.env.DAVECAL_OWNER_SECRET}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ next: "//evil.example/steal" }),
+      }),
+    );
+    assert.equal(unsafeNextPost.status, 400);
+
+    // 3. Authorized Bearer POST mints a single-use ticket defaulting to /api/accounts/oauth/start.
+    const mintRes = await handoffPost(
+      new Request("http://localhost:3141/api/auth/desktop-handoff", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${process.env.DAVECAL_OWNER_SECRET}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(mintRes.status, 200);
+    assert.equal(mintRes.headers.get("cache-control"), "no-store");
+    const minted = (await mintRes.json()) as {
+      ticket: string;
+      handoffPath: string;
+      handoffUrl: string;
+      next: string;
+    };
+    assert.ok(minted.ticket.startsWith("v1."));
+    assert.equal(minted.next, "/api/accounts/oauth/start");
+    assert.equal(minted.handoffUrl, `http://localhost:3141${minted.handoffPath}`);
+
+    // 4. Explicit HEAD returns 405 without consuming the ticket.
+    const headRes = await handoffHead();
+    assert.equal(headRes.status, 405);
+    assert.equal(headRes.headers.get("allow"), "GET, POST");
+
+    // 5. Hostname mismatch (127.0.0.1 vs configured localhost) returns 400 without burning ticket.
+    const mismatchRes = await handoffGet(
+      new Request(`http://127.0.0.1:3141${minted.handoffPath}`, {
+        method: "GET",
+        headers: { host: "127.0.0.1:3141" },
+      }),
+    );
+    assert.equal(mismatchRes.status, 400);
+    assert.equal(mismatchRes.headers.get("set-cookie"), null);
+
+    // 6. Two simultaneous GET redemptions on the trusted hostname yield exactly one 302 and one 401.
+    const [resA, resB] = await Promise.all([
+      handoffGet(
+        new Request(minted.handoffUrl, {
+          method: "GET",
+          headers: { host: "localhost:3141" },
+        }),
+      ),
+      handoffGet(
+        new Request(minted.handoffUrl, {
+          method: "GET",
+          headers: { host: "localhost:3141" },
+        }),
+      ),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [302, 401]);
+
+    const winner = resA.status === 302 ? resA : resB;
+    const loser = resA.status === 401 ? resA : resB;
+
+    assert.equal(winner.headers.get("location"), "http://localhost:3141/api/accounts/oauth/start");
+    assert.equal(winner.headers.get("cache-control"), "no-store");
+    assert.equal(winner.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(loser.headers.get("cache-control"), "no-store");
+    assert.equal(loser.headers.get("set-cookie"), null);
+
+    const setCookieHeader = winner.headers.get("set-cookie");
+    const sessionCookie = extractCookiePair(setCookieHeader, "davecal_session");
+    assert.ok(sessionCookie, "Expected davecal_session cookie on 302 handoff response");
+    assert.match(setCookieHeader ?? "", /HttpOnly/i);
+    assert.match(setCookieHeader ?? "", /SameSite=lax/i);
+
+    // 7. Subsequent replay also returns 401.
+    const replayRes = await handoffGet(
+      new Request(minted.handoffUrl, {
+        method: "GET",
+        headers: { host: "localhost:3141" },
+      }),
+    );
+    assert.equal(replayRes.status, 401);
+
+    // 8. End-to-end: the issued session cookie authenticates the real OAuth start route handler.
+    const oauthStartRes = await oauthStartGet(
+      new Request("http://localhost:3141/api/accounts/oauth/start", {
+        method: "GET",
+        headers: { cookie: sessionCookie },
+      }),
+    );
+    assert.equal(oauthStartRes.status, 307);
+    const googleUrl = new URL(oauthStartRes.headers.get("location")!);
+    assert.equal(googleUrl.origin, "https://accounts.google.com");
+    assert.equal(
+      googleUrl.searchParams.get("redirect_uri"),
+      "http://localhost:3141/api/accounts/oauth/callback",
+    );
+
+    // 9. Multi-instance cloud deployment (VERCEL=1) returns 404 so desktop callers fall back cleanly to /login.
+    process.env.VERCEL = "1";
+    const cloudPostRes = await handoffPost(
+      new Request("http://localhost:3141/api/auth/desktop-handoff", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${process.env.DAVECAL_OWNER_SECRET}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(cloudPostRes.status, 404);
+
+    const cloudGetRes = await handoffGet(
+      new Request(minted.handoffUrl, {
+        method: "GET",
+        headers: { host: "localhost:3141" },
+      }),
+    );
+    assert.equal(cloudGetRes.status, 404);
+  } finally {
+    resetDesktopHandoffStore();
+    process.env = prevEnv;
+  }
+});

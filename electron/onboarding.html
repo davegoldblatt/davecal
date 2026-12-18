@@ -1,0 +1,664 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'"
+    />
+    <title>davecal — Setup</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1017;
+        --surface: #111520;
+        --surface-2: #161b29;
+        --border: rgba(255, 255, 255, 0.1);
+        --border-strong: rgba(255, 255, 255, 0.18);
+        --text: #f3f4f6;
+        --muted: #9ca3af;
+        --dim: #6b7280;
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --accent-soft: rgba(37, 99, 235, 0.16);
+        --ok: #34d399;
+        --ok-soft: rgba(52, 211, 153, 0.12);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.12);
+        --err: #f87171;
+        --err-soft: rgba(248, 113, 113, 0.12);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .drag-bar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 38px;
+        -webkit-app-region: drag;
+        z-index: 20;
+      }
+
+      .shell {
+        min-height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 46px 24px 28px;
+      }
+
+      .card {
+        width: 100%;
+        max-width: 600px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 24px 26px 22px;
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      }
+
+      .header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 18px;
+      }
+
+      .brand-row {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+      }
+
+      .brand-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        background: var(--accent);
+        flex: 0 0 auto;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+      }
+
+      .subtitle {
+        margin: 4px 0 0;
+        font-size: 12.5px;
+        color: var(--muted);
+        line-height: 1.45;
+      }
+
+      .tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+        padding: 4px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        margin-bottom: 18px;
+      }
+
+      .tab-btn {
+        appearance: none;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        padding: 8px 12px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+        -webkit-app-region: no-drag;
+      }
+
+      .tab-btn:hover {
+        color: var(--text);
+      }
+
+      .tab-btn[aria-selected="true"] {
+        background: var(--surface-2);
+        color: var(--text);
+        border-color: var(--border-strong);
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      }
+
+      .tab-btn:focus-visible,
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid #60a5fa;
+        outline-offset: 2px;
+      }
+
+      .panel[hidden] {
+        display: none;
+      }
+
+      .badges {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 14px;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 9px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 500;
+        border: 1px solid var(--border);
+        background: rgba(255, 255, 255, 0.03);
+        color: var(--muted);
+        max-width: 100%;
+      }
+
+      .badge-ok {
+        border-color: rgba(52, 211, 153, 0.28);
+        background: var(--ok-soft);
+        color: #a7f3d0;
+      }
+
+      .badge-warn {
+        border-color: rgba(251, 191, 36, 0.28);
+        background: var(--warn-soft);
+        color: #fde68a;
+      }
+
+      .badge-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10.5px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .dot-status {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--muted);
+        flex: 0 0 auto;
+      }
+
+      .dot-status.ready {
+        background: var(--ok);
+      }
+
+      .dot-status.starting {
+        background: var(--warn);
+      }
+
+      .dot-status.error {
+        background: var(--err);
+      }
+
+      .box {
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 11px;
+        padding: 12px 14px;
+        margin-bottom: 14px;
+      }
+
+      .box-label-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+      }
+
+      .field-label {
+        display: block;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #d1d5db;
+        margin-bottom: 5px;
+      }
+
+      .uri-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .uri-input {
+        flex: 1 1 auto;
+        min-width: 0;
+        background: #0a0d14;
+        color: #93c5fd;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 7px 10px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11.5px;
+        user-select: text;
+      }
+
+      .steps {
+        margin: 10px 0 0;
+        padding-left: 18px;
+        font-size: 11.5px;
+        color: var(--muted);
+        line-height: 1.5;
+      }
+
+      .steps li {
+        margin-bottom: 3px;
+      }
+
+      .steps strong {
+        color: #e5e7eb;
+        font-weight: 600;
+      }
+
+      .link-btn {
+        appearance: none;
+        border: none;
+        background: transparent;
+        color: #60a5fa;
+        font-size: 11.5px;
+        font-weight: 500;
+        padding: 0;
+        cursor: pointer;
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+
+      .link-btn:hover {
+        color: #93c5fd;
+      }
+
+      .field {
+        margin-bottom: 12px;
+      }
+
+      .input-wrap {
+        position: relative;
+        display: flex;
+        align-items: center;
+      }
+
+      .text-input {
+        width: 100%;
+        background: #0a0d14;
+        color: var(--text);
+        border: 1px solid var(--border-strong);
+        border-radius: 8px;
+        padding: 9px 11px;
+        font-size: 13px;
+        font-family: inherit;
+      }
+
+      .text-input.mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12px;
+      }
+
+      .text-input.with-toggle {
+        padding-right: 62px;
+      }
+
+      .text-input::placeholder {
+        color: var(--dim);
+      }
+
+      .toggle-btn {
+        position: absolute;
+        right: 6px;
+        appearance: none;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.05);
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 600;
+        padding: 4px 8px;
+        cursor: pointer;
+      }
+
+      .toggle-btn:hover {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.1);
+      }
+
+      .hint {
+        margin: 5px 0 0;
+        font-size: 11px;
+        color: var(--dim);
+        line-height: 1.4;
+      }
+
+      .alert {
+        border-radius: 9px;
+        padding: 9px 12px;
+        font-size: 12px;
+        line-height: 1.45;
+        margin-bottom: 14px;
+        border: 1px solid transparent;
+      }
+
+      .alert[hidden] {
+        display: none;
+      }
+
+      .alert-error {
+        background: var(--err-soft);
+        border-color: rgba(248, 113, 113, 0.35);
+        color: #fecaca;
+      }
+
+      .alert-info {
+        background: var(--accent-soft);
+        border-color: rgba(96, 165, 250, 0.35);
+        color: #bfdbfe;
+      }
+
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 14px;
+      }
+
+      .btn {
+        appearance: none;
+        border-radius: 9px;
+        padding: 10px 14px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        border: 1px solid transparent;
+        transition: background 120ms ease, opacity 120ms ease, border-color 120ms ease;
+      }
+
+      .btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        color: #ffffff;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      .btn-secondary {
+        background: rgba(255, 255, 255, 0.06);
+        border-color: var(--border);
+        color: #e5e7eb;
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.11);
+      }
+
+      .btn-small {
+        padding: 6px 10px;
+        font-size: 11.5px;
+        border-radius: 7px;
+        white-space: nowrap;
+      }
+
+      .btn-ghost {
+        background: transparent;
+        border-color: var(--border);
+        color: var(--muted);
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.05);
+      }
+
+      .footer-note {
+        margin-top: 12px;
+        font-size: 11px;
+        color: var(--dim);
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="drag-bar" aria-hidden="true"></div>
+    <main class="shell">
+      <section class="card" aria-labelledby="setup-heading">
+        <header class="header">
+          <div>
+            <div class="brand-row">
+              <span class="brand-dot" aria-hidden="true"></span>
+              <h1 id="setup-heading">davecal</h1>
+            </div>
+            <p id="setup-subtitle" class="subtitle">
+              Choose how davecal runs on this Mac. Run 100% locally with zero cloud or connect to your hosted server.
+            </p>
+          </div>
+          <button
+            id="cancel-settings-btn"
+            class="btn btn-ghost btn-small"
+            type="button"
+            hidden
+          >
+            Back to Calendar (Esc)
+          </button>
+        </header>
+
+        <div class="tabs" role="tablist" aria-label="Calendar deployment mode">
+          <button
+            id="tab-local"
+            class="tab-btn"
+            role="tab"
+            type="button"
+            aria-selected="true"
+            aria-controls="panel-local"
+          >
+            Run Locally on This Mac
+          </button>
+          <button
+            id="tab-cloud"
+            class="tab-btn"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="panel-cloud"
+            tabindex="-1"
+          >
+            Connect to Cloud URL
+          </button>
+        </div>
+
+        <div id="status-banner" class="alert" role="alert" aria-live="polite" hidden></div>
+        <div id="recovery-actions" class="actions" style="margin-top: 0; margin-bottom: 14px" hidden>
+          <button id="retry-credentials-btn" class="btn btn-secondary" type="button">
+            Retry Keychain / Credentials
+          </button>
+        </div>
+
+        <!-- TAB 1: LOCAL STANDALONE -->
+        <div id="panel-local" class="panel" role="tabpanel" aria-labelledby="tab-local">
+          <div class="badges">
+            <span class="badge badge-ok" title="Embedded PostgreSQL storage with auto-encrypted local secrets">
+              <span class="dot-status ready" aria-hidden="true"></span>
+              <span id="pglite-path-label" class="badge-code">~/Library/Application Support/davecal/pglite</span>
+            </span>
+            <span id="local-server-badge" class="badge">
+              <span id="local-server-dot" class="dot-status starting" aria-hidden="true"></span>
+              <span id="local-server-status">Starting local server…</span>
+            </span>
+            <span id="oauth-configured-badge" class="badge badge-ok" hidden>
+              Google OAuth configured
+            </span>
+          </div>
+
+          <div class="box">
+            <div class="box-label-row">
+              <label class="field-label" for="redirect-uri-input" style="margin-bottom: 0">
+                Authorized redirect URI
+              </label>
+              <button id="open-gcloud-btn" class="link-btn" type="button">
+                Open Google Cloud Console ↗
+              </button>
+            </div>
+            <div class="uri-row">
+              <input
+                id="redirect-uri-input"
+                class="uri-input"
+                type="text"
+                readonly
+                value="http://localhost:3141/api/accounts/oauth/callback"
+                aria-label="Authorized redirect URI"
+              />
+              <button id="copy-redirect-btn" class="btn btn-secondary btn-small" type="button">
+                Copy
+              </button>
+            </div>
+            <ol class="steps">
+              <li>Enable <strong>Google Calendar API</strong> in your Google Cloud project.</li>
+              <li>Under <strong>Google Auth Platform → Audience</strong>, add your Google email(s) under <strong>Test Users</strong>.</li>
+              <li>Create a <strong>Web application</strong> OAuth Client with the Redirect URI above, then paste the ID &amp; Secret below.</li>
+            </ol>
+          </div>
+
+          <form id="local-form" novalidate>
+            <div class="field">
+              <label class="field-label" for="google-client-id">GOOGLE_CLIENT_ID</label>
+              <input
+                id="google-client-id"
+                name="googleClientId"
+                class="text-input mono"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="your-client-id.apps.googleusercontent.com"
+              />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="google-client-secret">GOOGLE_CLIENT_SECRET</label>
+              <div class="input-wrap">
+                <input
+                  id="google-client-secret"
+                  name="googleClientSecret"
+                  class="text-input mono with-toggle"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Paste your Google OAuth Client Secret"
+                />
+                <button
+                  id="toggle-google-secret"
+                  class="toggle-btn"
+                  type="button"
+                  aria-label="Show Google Client Secret"
+                  aria-pressed="false"
+                >
+                  Show
+                </button>
+              </div>
+              <p id="local-secret-hint" class="hint">
+                Stored locally in macOS Keychain (with auto-generated local encryption keys). Never sent anywhere except Google OAuth.
+              </p>
+            </div>
+
+            <div class="actions">
+              <button id="local-save-connect-btn" class="btn btn-primary" type="submit">
+                Save &amp; Connect Google Calendar
+              </button>
+              <button id="local-skip-btn" class="btn btn-secondary" type="button">
+                Skip OAuth for Now — Open Empty Local Calendar
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- TAB 2: CLOUD URL -->
+        <div id="panel-cloud" class="panel" role="tabpanel" aria-labelledby="tab-cloud" hidden>
+          <form id="cloud-form" novalidate>
+            <div class="field">
+              <label class="field-label" for="cloud-url-input">Server URL</label>
+              <input
+                id="cloud-url-input"
+                name="appUrl"
+                class="text-input mono"
+                type="url"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="https://calendar.example.com"
+              />
+              <p class="hint">
+                HTTPS URL of your hosted davecal deployment (or http://localhost:&lt;port&gt; for local dev).
+              </p>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="cloud-secret-input">Owner Secret</label>
+              <div class="input-wrap">
+                <input
+                  id="cloud-secret-input"
+                  name="ownerSecret"
+                  class="text-input mono with-toggle"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Paste your Owner Secret (20+ characters)"
+                />
+                <button
+                  id="toggle-cloud-secret"
+                  class="toggle-btn"
+                  type="button"
+                  aria-label="Show Owner Secret"
+                  aria-pressed="false"
+                >
+                  Show
+                </button>
+              </div>
+              <p class="hint">
+                Verified against /api/auth/login before saving. Your local encryption key is preserved if you switch back later.
+              </p>
+            </div>
+
+            <div class="actions">
+              <button id="cloud-connect-btn" class="btn btn-primary" type="submit">
+                Verify &amp; Connect
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <p class="footer-note">
+          You can change modes or rotate Google OAuth keys anytime from the menu bar → Calendar Mode &amp; OAuth Settings…
+        </p>
+      </section>
+    </main>
+    <script src="./onboarding-renderer.js"></script>
+  </body>
+</html>

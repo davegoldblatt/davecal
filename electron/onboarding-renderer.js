@@ -1,0 +1,382 @@
+"use strict";
+
+(() => {
+  const api = window.davecalOnboarding;
+  if (!api) return;
+
+  const tabLocal = document.getElementById("tab-local");
+  const tabCloud = document.getElementById("tab-cloud");
+  const panelLocal = document.getElementById("panel-local");
+  const panelCloud = document.getElementById("panel-cloud");
+  const cancelBtn = document.getElementById("cancel-settings-btn");
+  const statusBanner = document.getElementById("status-banner");
+  const recoveryActions = document.getElementById("recovery-actions");
+  const retryCredentialsBtn = document.getElementById("retry-credentials-btn");
+  const subtitleEl = document.getElementById("setup-subtitle");
+
+  const pglitePathLabel = document.getElementById("pglite-path-label");
+  const localServerDot = document.getElementById("local-server-dot");
+  const localServerStatus = document.getElementById("local-server-status");
+  const oauthConfiguredBadge = document.getElementById("oauth-configured-badge");
+  const redirectUriInput = document.getElementById("redirect-uri-input");
+  const copyRedirectBtn = document.getElementById("copy-redirect-btn");
+  const openGcloudBtn = document.getElementById("open-gcloud-btn");
+
+  const localForm = document.getElementById("local-form");
+  const googleClientIdInput = document.getElementById("google-client-id");
+  const googleClientSecretInput = document.getElementById("google-client-secret");
+  const toggleGoogleSecretBtn = document.getElementById("toggle-google-secret");
+  const localSecretHint = document.getElementById("local-secret-hint");
+  const localSaveConnectBtn = document.getElementById("local-save-connect-btn");
+  const localSkipBtn = document.getElementById("local-skip-btn");
+
+  const cloudForm = document.getElementById("cloud-form");
+  const cloudUrlInput = document.getElementById("cloud-url-input");
+  const cloudSecretInput = document.getElementById("cloud-secret-input");
+  const toggleCloudSecretBtn = document.getElementById("toggle-cloud-secret");
+  const cloudConnectBtn = document.getElementById("cloud-connect-btn");
+
+  let currentState = null;
+  let activeTab = "local";
+  let busy = false;
+  let initializedDefaults = false;
+  let copyResetTimer = null;
+
+  function showBanner(kind, message) {
+    if (!statusBanner) return;
+    if (!message) {
+      statusBanner.hidden = true;
+      statusBanner.textContent = "";
+      statusBanner.className = "alert";
+      return;
+    }
+    statusBanner.hidden = false;
+    statusBanner.textContent = message;
+    statusBanner.className = `alert ${kind === "info" ? "alert-info" : "alert-error"}`;
+  }
+
+  function setBusy(nextBusy, label) {
+    busy = Boolean(nextBusy);
+    const controls = [
+      tabLocal,
+      tabCloud,
+      cancelBtn,
+      retryCredentialsBtn,
+      localSaveConnectBtn,
+      localSkipBtn,
+      cloudConnectBtn,
+      copyRedirectBtn,
+    ];
+    for (const el of controls) {
+      if (el) el.disabled = busy;
+    }
+    if (localSaveConnectBtn) {
+      localSaveConnectBtn.textContent =
+        busy && activeTab === "local" && label
+          ? label
+          : "Save & Connect Google Calendar";
+    }
+    if (cloudConnectBtn) {
+      cloudConnectBtn.textContent =
+        busy && activeTab === "cloud" && label ? label : "Verify & Connect";
+    }
+  }
+
+  function selectTab(nextTab, options = {}) {
+    if (nextTab !== "local" && nextTab !== "cloud") return;
+    activeTab = nextTab;
+    const isLocal = activeTab === "local";
+
+    if (tabLocal) {
+      tabLocal.setAttribute("aria-selected", String(isLocal));
+      tabLocal.tabIndex = isLocal ? 0 : -1;
+    }
+    if (tabCloud) {
+      tabCloud.setAttribute("aria-selected", String(!isLocal));
+      tabCloud.tabIndex = isLocal ? -1 : 0;
+    }
+    if (panelLocal) panelLocal.hidden = !isLocal;
+    if (panelCloud) panelCloud.hidden = isLocal;
+
+    if (!options.keepBanner) {
+      showBanner(null, "");
+    }
+
+    if (isLocal && !options.skipPreviewRequest) {
+      void api.ensureLocalPreview().catch(() => {});
+    }
+  }
+
+  function applyState(state) {
+    if (!state || typeof state !== "object") return;
+    currentState = state;
+
+    if (cancelBtn) {
+      cancelBtn.hidden = !state.canCancel;
+    }
+    if (subtitleEl) {
+      subtitleEl.textContent = state.canCancel
+        ? "Switch between local standalone mode and a hosted cloud URL, or rotate your Google OAuth credentials."
+        : "Choose how davecal runs on this Mac. Run 100% locally with zero cloud or connect to your hosted server.";
+    }
+
+    if (pglitePathLabel && typeof state.pgliteDisplayPath === "string" && state.pgliteDisplayPath) {
+      pglitePathLabel.textContent = state.pgliteDisplayPath;
+    }
+
+    if (redirectUriInput && typeof state.redirectUri === "string" && state.redirectUri) {
+      redirectUriInput.value = state.redirectUri;
+    }
+
+    if (localServerDot && localServerStatus) {
+      const serverState = state.localServerStatus || "idle";
+      if (serverState === "running") {
+        localServerDot.className = "dot-status ready";
+        localServerStatus.textContent = state.localPort
+          ? `Local server ready on localhost:${state.localPort}`
+          : "Local server ready";
+      } else if (serverState === "error") {
+        localServerDot.className = "dot-status error";
+        localServerStatus.textContent = "Local server error";
+        if (typeof state.localServerError === "string" && state.localServerError) {
+          showBanner("error", state.localServerError);
+        }
+      } else if (serverState === "starting") {
+        localServerDot.className = "dot-status starting";
+        localServerStatus.textContent = "Starting local server…";
+      } else {
+        localServerDot.className = "dot-status";
+        localServerStatus.textContent = "Local server standby";
+      }
+    }
+
+    if (recoveryActions) {
+      recoveryActions.hidden = !state.recoveryRequired;
+    }
+    if (state.recoveryRequired && typeof state.recoveryReason === "string" && state.recoveryReason) {
+      showBanner("error", state.recoveryReason);
+    }
+
+    if (oauthConfiguredBadge) {
+      oauthConfiguredBadge.hidden = !state.hasGoogleOAuth;
+    }
+
+    if (localSecretHint) {
+      const storageDetail =
+        state.storageBackend === "file"
+          ? state.safeStorageAvailable
+            ? "Stored locally in an OS-encrypted config file inside your profile folder."
+            : "Keychain and OS encryption are unavailable; config falls back to an owner-only (0600) local file in your profile folder."
+          : "Stored locally in macOS Keychain (with auto-generated local encryption keys).";
+      localSecretHint.textContent = state.hasGoogleOAuth
+        ? `Google OAuth credentials are already saved. Paste a new Client ID and Secret above to rotate them, or switch/open without overwriting. ${storageDetail}`
+        : `${storageDetail} Never sent anywhere except Google OAuth.`;
+    }
+
+    if (localSkipBtn) {
+      localSkipBtn.textContent = state.hasGoogleOAuth
+        ? "Open Local Calendar (Keep Saved Google OAuth)"
+        : state.configuredMode === "local"
+          ? "Open Local Calendar Without OAuth"
+          : "Skip OAuth for Now — Open Empty Local Calendar";
+    }
+
+    if (!initializedDefaults) {
+      initializedDefaults = true;
+      if (
+        googleClientIdInput &&
+        typeof state.googleClientIdHint === "string" &&
+        state.googleClientIdHint &&
+        !googleClientIdInput.value
+      ) {
+        googleClientIdInput.value = state.googleClientIdHint;
+      }
+      if (
+        cloudUrlInput &&
+        typeof state.cloudAppUrl === "string" &&
+        state.cloudAppUrl &&
+        !cloudUrlInput.value
+      ) {
+        cloudUrlInput.value = state.cloudAppUrl;
+      }
+      if (state.configuredMode === "cloud") {
+        selectTab("cloud", { keepBanner: true, skipPreviewRequest: true });
+      } else {
+        selectTab("local", { keepBanner: true, skipPreviewRequest: true });
+      }
+    }
+  }
+
+  function wirePasswordToggle(inputEl, btnEl, labelName) {
+    if (!inputEl || !btnEl) return;
+    btnEl.addEventListener("click", () => {
+      const showing = inputEl.type === "text";
+      inputEl.type = showing ? "password" : "text";
+      btnEl.textContent = showing ? "Show" : "Hide";
+      btnEl.setAttribute("aria-pressed", String(!showing));
+      btnEl.setAttribute("aria-label", `${showing ? "Show" : "Hide"} ${labelName}`);
+    });
+  }
+
+  wirePasswordToggle(googleClientSecretInput, toggleGoogleSecretBtn, "Google Client Secret");
+  wirePasswordToggle(cloudSecretInput, toggleCloudSecretBtn, "Owner Secret");
+
+  tabLocal?.addEventListener("click", () => selectTab("local"));
+  tabCloud?.addEventListener("click", () => selectTab("cloud"));
+
+  function handleTabKeydown(event) {
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      const target = activeTab === "local" ? "cloud" : "local";
+      selectTab(target);
+      (target === "local" ? tabLocal : tabCloud)?.focus();
+    }
+  }
+  tabLocal?.addEventListener("keydown", handleTabKeydown);
+  tabCloud?.addEventListener("keydown", handleTabKeydown);
+
+  openGcloudBtn?.addEventListener("click", () => {
+    void api.openExternalLink("google-cloud-console").catch(() => {});
+  });
+
+  copyRedirectBtn?.addEventListener("click", async () => {
+    if (!redirectUriInput) return;
+    let copied = false;
+    try {
+      const res = await api.copyRedirectUri();
+      copied = Boolean(res && res.ok);
+    } catch {
+      copied = false;
+    }
+    if (!copied && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(redirectUriInput.value);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (copyResetTimer) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+    if (copied) {
+      copyRedirectBtn.textContent = "Copied!";
+      copyResetTimer = setTimeout(() => {
+        copyRedirectBtn.textContent = "Copy";
+      }, 1800);
+    } else {
+      redirectUriInput.focus();
+      redirectUriInput.select();
+      copyRedirectBtn.textContent = "Press ⌘C";
+      copyResetTimer = setTimeout(() => {
+        copyRedirectBtn.textContent = "Copy";
+      }, 2600);
+    }
+  });
+
+  localForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    showBanner(null, "");
+    setBusy(true, "Saving & Connecting…");
+    try {
+      const res = await api.saveLocalAndConnect({
+        googleClientId: googleClientIdInput?.value ?? "",
+        googleClientSecret: googleClientSecretInput?.value ?? "",
+        expectedRedirectUri: redirectUriInput?.value ?? "",
+      });
+      if (!res || !res.ok) {
+        if (res && typeof res.redirectUri === "string" && redirectUriInput) {
+          redirectUriInput.value = res.redirectUri;
+        }
+        showBanner("error", (res && res.error) || "Failed to save local Google OAuth settings.");
+        setBusy(false);
+        return;
+      }
+      if (res.warning) {
+        showBanner("info", res.warning);
+      }
+    } catch (err) {
+      showBanner("error", err instanceof Error ? err.message : "Failed to save local settings.");
+      setBusy(false);
+    }
+  });
+
+  localSkipBtn?.addEventListener("click", async () => {
+    if (busy) return;
+    showBanner(null, "");
+    setBusy(true, "Opening Local Calendar…");
+    try {
+      const res = await api.skipOAuthLocal();
+      if (!res || !res.ok) {
+        showBanner("error", (res && res.error) || "Failed to open local calendar.");
+        setBusy(false);
+      }
+    } catch (err) {
+      showBanner("error", err instanceof Error ? err.message : "Failed to open local calendar.");
+      setBusy(false);
+    }
+  });
+
+  cloudForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    showBanner(null, "");
+    setBusy(true, "Verifying Connection…");
+    try {
+      const res = await api.verifyAndConnectCloud({
+        appUrl: cloudUrlInput?.value ?? "",
+        ownerSecret: cloudSecretInput?.value ?? "",
+      });
+      if (!res || !res.ok) {
+        showBanner("error", (res && res.error) || "Failed to connect to cloud server.");
+        setBusy(false);
+      }
+    } catch (err) {
+      showBanner("error", err instanceof Error ? err.message : "Failed to verify cloud server.");
+      setBusy(false);
+    }
+  });
+
+  cancelBtn?.addEventListener("click", async () => {
+    if (busy || !currentState?.canCancel) return;
+    setBusy(true);
+    try {
+      await api.cancel();
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  retryCredentialsBtn?.addEventListener("click", async () => {
+    if (busy) return;
+    showBanner(null, "");
+    setBusy(true);
+    try {
+      const res = await api.retryCredentials();
+      if (res && !res.ok && res.error) {
+        showBanner("error", res.error);
+      }
+    } catch (err) {
+      showBanner("error", err instanceof Error ? err.message : "Failed to retry credentials.");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && currentState?.canCancel && !busy) {
+      event.preventDefault();
+      void api.cancel();
+    }
+  });
+
+  api.onStateUpdate(applyState);
+  void api
+    .getState()
+    .then(applyState)
+    .catch(() => {
+      showBanner("error", "Unable to load setup state.");
+    });
+})();

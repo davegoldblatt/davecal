@@ -8,6 +8,8 @@ export interface CompileElectronResult {
   compiledFiles: string[];
 }
 
+export function discoverElectronTsEntries(electronDir: string): string[];
+
 export function compileElectronTypeScript(
   options: CompileElectronOptions,
 ): Promise<CompileElectronResult>;
