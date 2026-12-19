@@ -2,12 +2,15 @@ import { NextResponse } from "next/server";
 import { getValidOwnerSecret } from "../../../../server/auth/config";
 import {
   mintDesktopHandoffTicket,
+  mintDesktopHandoffTicketInDb,
   redeemDesktopHandoffTicket,
+  redeemDesktopHandoffTicketInDb,
   validateHandoffNextPath,
 } from "../../../../server/auth/handoff";
-import { resolveTrustedAppBaseUrl } from "../../../../server/auth/origin";
+import { getTrustedOrigins, resolveTrustedAppBaseUrl } from "../../../../server/auth/origin";
 import { attachSessionCookie, requireOwnerAuth } from "../../../../server/auth/request";
 import { signSessionToken } from "../../../../server/auth/token";
+import { getDb } from "../../../../server/db/client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,18 +32,33 @@ function resolveRequestHost(request: Request): string | null {
   }
 }
 
+function resolveMatchedTrustedOrigin(request: Request): string | null {
+  const requestHost = resolveRequestHost(request);
+  if (!requestHost) {
+    return resolveTrustedAppBaseUrl(request.url);
+  }
+  const trustedOrigins = getTrustedOrigins(request.url);
+  for (const origin of trustedOrigins) {
+    try {
+      if (new URL(origin).host.toLowerCase() === requestHost) {
+        return origin;
+      }
+    } catch {
+      // Ignore malformed configured origin.
+    }
+  }
+  return null;
+}
+
 function isMultiInstanceCloudRuntime(): boolean {
   return process.env.VERCEL === "1";
 }
 
-export async function POST(request: Request): Promise<NextResponse> {
-  if (isMultiInstanceCloudRuntime()) {
-    return NextResponse.json(
-      { error: "Desktop OAuth handoff is only available on single-process local servers" },
-      { status: 404, headers: { "Cache-Control": "no-store" } },
-    );
-  }
+function shouldUseDatabaseHandoffStore(): boolean {
+  return isMultiInstanceCloudRuntime() || Boolean(process.env.DATABASE_URL?.trim());
+}
 
+export async function POST(request: Request): Promise<NextResponse> {
   const guard = await requireOwnerAuth(request);
   if ("response" in guard) {
     guard.response.headers.set("Cache-Control", "no-store");
@@ -51,6 +69,13 @@ export async function POST(request: Request): Promise<NextResponse> {
   if (!ownerConfig.ok) {
     return NextResponse.json(
       { error: ownerConfig.error },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  if (isMultiInstanceCloudRuntime() && !process.env.DATABASE_URL?.trim()) {
+    return NextResponse.json(
+      { error: "Database is required for cloud desktop handoff" },
       { status: 503, headers: { "Cache-Control": "no-store" } },
     );
   }
@@ -93,8 +118,12 @@ export async function POST(request: Request): Promise<NextResponse> {
     );
   }
 
-  const minted = mintDesktopHandoffTicket(ownerConfig.secret, { next: nextValidation.next });
-  const trustedOrigin = resolveTrustedAppBaseUrl(request.url);
+  const minted = shouldUseDatabaseHandoffStore()
+    ? await mintDesktopHandoffTicketInDb(await getDb(), ownerConfig.secret, {
+        next: nextValidation.next,
+      })
+    : mintDesktopHandoffTicket(ownerConfig.secret, { next: nextValidation.next });
+  const trustedOrigin = resolveMatchedTrustedOrigin(request) ?? resolveTrustedAppBaseUrl(request.url);
   return NextResponse.json(
     {
       ticket: minted.ticket,
@@ -111,13 +140,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
-  if (isMultiInstanceCloudRuntime()) {
-    return NextResponse.json(
-      { error: "Desktop OAuth handoff is only available on single-process local servers" },
-      { status: 404, headers: NO_STORE_HEADERS },
-    );
-  }
-
   const ownerConfig = getValidOwnerSecret();
   if (!ownerConfig.ok) {
     return NextResponse.json(
@@ -126,10 +148,15 @@ export async function GET(request: Request): Promise<NextResponse> {
     );
   }
 
-  const trustedOrigin = resolveTrustedAppBaseUrl(request.url);
-  const trustedHost = new URL(trustedOrigin).host.toLowerCase();
-  const requestHost = resolveRequestHost(request);
-  if (requestHost && requestHost !== trustedHost) {
+  if (isMultiInstanceCloudRuntime() && !process.env.DATABASE_URL?.trim()) {
+    return NextResponse.json(
+      { error: "Database is required for cloud desktop handoff" },
+      { status: 503, headers: NO_STORE_HEADERS },
+    );
+  }
+
+  const matchedOrigin = resolveMatchedTrustedOrigin(request);
+  if (!matchedOrigin) {
     return NextResponse.json(
       { error: "Handoff must be redeemed on the configured application origin" },
       { status: 400, headers: NO_STORE_HEADERS },
@@ -138,7 +165,9 @@ export async function GET(request: Request): Promise<NextResponse> {
 
   const reqUrl = new URL(request.url);
   const ticket = reqUrl.searchParams.get("ticket");
-  const redeemed = redeemDesktopHandoffTicket(ticket, ownerConfig.secret);
+  const redeemed = shouldUseDatabaseHandoffStore()
+    ? await redeemDesktopHandoffTicketInDb(await getDb(), ticket, ownerConfig.secret)
+    : redeemDesktopHandoffTicket(ticket, ownerConfig.secret);
   if (!redeemed.ok) {
     return NextResponse.json(
       { error: "Invalid, expired, or already used handoff ticket" },
@@ -147,7 +176,7 @@ export async function GET(request: Request): Promise<NextResponse> {
   }
 
   const { token } = await signSessionToken(ownerConfig.secret);
-  const redirectUrl = new URL(redeemed.payload.next, trustedOrigin);
+  const redirectUrl = new URL(redeemed.payload.next, matchedOrigin);
   const response = NextResponse.redirect(redirectUrl, {
     status: 302,
     headers: NO_STORE_HEADERS,

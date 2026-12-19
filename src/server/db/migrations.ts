@@ -124,6 +124,19 @@ const MIGRATIONS: Migration[] = [
          AND EXISTS (SELECT 1 FROM pruned)`,
     ],
   },
+  {
+    version: 3,
+    name: "desktop_handoff_nonces",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS desktop_handoff_nonces (
+        jti TEXT PRIMARY KEY,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_desktop_handoff_nonces_expires_at
+        ON desktop_handoff_nonces (expires_at)`,
+    ],
+  },
 ];
 
 const EXPECTED_MIGRATION_VERSIONS = MIGRATIONS.map((m) => m.version);

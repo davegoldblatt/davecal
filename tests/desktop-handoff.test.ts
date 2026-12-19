@@ -13,11 +13,14 @@ import {
   getActiveDesktopHandoffCount,
   MAX_ACTIVE_HANDOFF_TICKETS,
   mintDesktopHandoffTicket,
+  mintDesktopHandoffTicketInDb,
   redeemDesktopHandoffTicket,
+  redeemDesktopHandoffTicketInDb,
   resetDesktopHandoffStore,
   validateHandoffNextPath,
 } from "../src/server/auth/handoff";
 import { signSessionToken } from "../src/server/auth/token";
+import { createDbClient } from "../src/server/db/client";
 
 function extractCookiePair(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -270,9 +273,10 @@ test("middleware and /api/auth/desktop-handoff enforce auth, HEAD 405, hostname 
       "http://localhost:3141/api/accounts/oauth/callback",
     );
 
-    // 9. Multi-instance cloud deployment (VERCEL=1) returns 404 so desktop callers fall back cleanly to /login.
+    // 9. Multi-instance cloud deployment (VERCEL=1) without DATABASE_URL fails closed with 503.
     process.env.VERCEL = "1";
-    const cloudPostRes = await handoffPost(
+    delete process.env.DATABASE_URL;
+    const cloudNoDbPostRes = await handoffPost(
       new Request("http://localhost:3141/api/auth/desktop-handoff", {
         method: "POST",
         headers: {
@@ -282,17 +286,136 @@ test("middleware and /api/auth/desktop-handoff enforce auth, HEAD 405, hostname 
         body: JSON.stringify({}),
       }),
     );
-    assert.equal(cloudPostRes.status, 404);
+    assert.equal(cloudNoDbPostRes.status, 503);
 
-    const cloudGetRes = await handoffGet(
+    const cloudNoDbGetRes = await handoffGet(
       new Request(minted.handoffUrl, {
         method: "GET",
         headers: { host: "localhost:3141" },
       }),
     );
-    assert.equal(cloudGetRes.status, 404);
+    assert.equal(cloudNoDbGetRes.status, 503);
   } finally {
     resetDesktopHandoffStore();
     process.env = prevEnv;
+  }
+});
+
+test("multi-instance cloud (VERCEL=1) desktop handoff persists single-use tickets in Postgres and redirects straight to Google OAuth", async () => {
+  const prevEnv = { ...process.env };
+  const prevGlobalDb = globalThis.__davecalDbClientPromise;
+  const db = await createDbClient({ ephemeral: true });
+
+  try {
+    process.env.VERCEL = "1";
+    process.env.DATABASE_URL = "postgres://ephemeral-test.invalid/davecal";
+    process.env.DAVECAL_OWNER_SECRET = "owner-secret-super-strong-cloud-handoff-999";
+    process.env.DAVECAL_APP_ORIGIN = "https://calendar.example.com";
+    process.env.GOOGLE_CLIENT_ID = "cloud-client-id.apps.googleusercontent.com";
+    process.env.GOOGLE_CLIENT_SECRET = "cloud-google-oauth-secret-fixture";
+    delete process.env.GOOGLE_REDIRECT_URI;
+    globalThis.__davecalDbClientPromise = Promise.resolve(db);
+
+    // 1. Mint a ticket with login_hint via POST /api/auth/desktop-handoff (as desktop Reconnect does).
+    const startPath = "/api/accounts/oauth/start?login_hint=alex%40example.com";
+    const mintRes = await handoffPost(
+      new Request("https://calendar.example.com/api/auth/desktop-handoff", {
+        method: "POST",
+        headers: {
+          host: "calendar.example.com",
+          authorization: `Bearer ${process.env.DAVECAL_OWNER_SECRET}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ next: startPath }),
+      }),
+    );
+    assert.equal(mintRes.status, 200);
+    const minted = (await mintRes.json()) as {
+      ticket: string;
+      handoffPath: string;
+      handoffUrl: string;
+      next: string;
+    };
+    assert.equal(minted.next, startPath);
+    assert.equal(minted.handoffUrl, `https://calendar.example.com${minted.handoffPath}`);
+
+    // Confirm the ticket nonce lives in the database (not in-memory process state).
+    assert.equal(getActiveDesktopHandoffCount(), 0);
+    const countBefore = await db.query<{ c: number }>(
+      `SELECT COUNT(*)::int AS c FROM desktop_handoff_nonces`,
+    );
+    assert.equal(Number(countBefore.rows[0]?.c ?? 0), 1);
+
+    // 2. Concurrent GET redemptions yield exactly one 302 with Secure session cookie and one 401.
+    const [resA, resB] = await Promise.all([
+      handoffGet(
+        new Request(minted.handoffUrl, {
+          method: "GET",
+          headers: { host: "calendar.example.com" },
+        }),
+      ),
+      handoffGet(
+        new Request(minted.handoffUrl, {
+          method: "GET",
+          headers: { host: "calendar.example.com" },
+        }),
+      ),
+    ]);
+    assert.deepEqual([resA.status, resB.status].sort((a, b) => a - b), [302, 401]);
+
+    const winner = resA.status === 302 ? resA : resB;
+    assert.equal(winner.headers.get("location"), `https://calendar.example.com${startPath}`);
+    const setCookie = winner.headers.get("set-cookie");
+    const sessionCookie = extractCookiePair(setCookie, "davecal_session");
+    assert.ok(sessionCookie);
+    assert.match(setCookie ?? "", /Secure/i);
+
+    // 3. Follow redirect straight into /api/accounts/oauth/start -> lands on Google Sign-In with login_hint.
+    const oauthRes = await oauthStartGet(
+      new Request(`https://calendar.example.com${startPath}`, {
+        method: "GET",
+        headers: { cookie: sessionCookie },
+      }),
+    );
+    assert.equal(oauthRes.status, 307);
+    const googleUrl = new URL(oauthRes.headers.get("location")!);
+    assert.equal(googleUrl.origin, "https://accounts.google.com");
+    assert.equal(googleUrl.searchParams.get("login_hint"), "alex@example.com");
+
+    // 4. Direct DB-backed expiry & replay checks.
+    const nowMs = 1_760_000_000_000;
+    const expTicket = await mintDesktopHandoffTicketInDb(db, process.env.DAVECAL_OWNER_SECRET, {
+      next: startPath,
+      nowMs,
+    });
+    const tooLate = await redeemDesktopHandoffTicketInDb(
+      db,
+      expTicket.ticket,
+      process.env.DAVECAL_OWNER_SECRET,
+      { nowMs: nowMs + 61_000 },
+    );
+    assert.equal(tooLate.ok, false);
+    assert.equal(tooLate.reason, "expired");
+
+    const onTime = await redeemDesktopHandoffTicketInDb(
+      db,
+      expTicket.ticket,
+      process.env.DAVECAL_OWNER_SECRET,
+      { nowMs: nowMs + 5_000 },
+    );
+    assert.equal(onTime.ok, true);
+
+    const replay = await redeemDesktopHandoffTicketInDb(
+      db,
+      expTicket.ticket,
+      process.env.DAVECAL_OWNER_SECRET,
+      { nowMs: nowMs + 5_000 },
+    );
+    assert.equal(replay.ok, false);
+    assert.equal(replay.reason, "already_used");
+  } finally {
+    globalThis.__davecalDbClientPromise = prevGlobalDb;
+    process.env = prevEnv;
+    await db.close();
   }
 });

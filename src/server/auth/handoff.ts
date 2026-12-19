@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { DbExecutor } from "../db/client";
 
 export const DESKTOP_HANDOFF_DOMAIN = "davecal-desktop-handoff-v1";
 export const DEFAULT_HANDOFF_NEXT_PATH = "/api/accounts/oauth/start";
@@ -109,14 +110,14 @@ export function validateHandoffNextPath(raw: unknown): ValidateHandoffNextResult
   return { ok: true, next: trimmed };
 }
 
-export function mintDesktopHandoffTicket(
+function createSignedDesktopHandoffTicket(
   ownerSecret: string,
   options?: {
     next?: unknown;
     ttlSeconds?: number;
     nowMs?: number;
   },
-): MintedDesktopHandoff {
+): { minted: MintedDesktopHandoff; nowMs: number } {
   if (!ownerSecret || ownerSecret.trim().length === 0) {
     throw new Error("Cannot mint desktop handoff ticket without owner secret");
   }
@@ -150,23 +151,17 @@ export function mintDesktopHandoffTicket(
   const sigB64 = computeTicketSignature(signingInput, ownerSecret).toString("base64url");
   const ticket = `${signingInput}.${sigB64}`;
 
-  const store = getNonceStore();
-  pruneExpiredNonces(store, nowMs);
-  while (store.size >= MAX_ACTIVE_HANDOFF_TICKETS) {
-    const oldest = store.keys().next().value;
-    if (oldest === undefined) break;
-    store.delete(oldest);
-  }
-  store.set(jti, exp * 1000);
-
   return {
-    ticket,
-    handoffPath: `/api/auth/desktop-handoff?ticket=${encodeURIComponent(ticket)}`,
-    payload,
+    nowMs,
+    minted: {
+      ticket,
+      handoffPath: `/api/auth/desktop-handoff?ticket=${encodeURIComponent(ticket)}`,
+      payload,
+    },
   };
 }
 
-export function redeemDesktopHandoffTicket(
+function verifyDesktopHandoffTicketStateless(
   ticket: string | null | undefined,
   ownerSecret: string | null | undefined,
   options?: { nowMs?: number },
@@ -237,18 +232,6 @@ export function redeemDesktopHandoffTicket(
     return { ok: false, reason: "expired" };
   }
 
-  // Synchronous lookup + delete ensures single-use atomicity across concurrent same-process requests.
-  const store = getNonceStore();
-  const storedExpMs = store.get(candidate.jti);
-  if (storedExpMs === undefined) {
-    return { ok: false, reason: "already_used" };
-  }
-  store.delete(candidate.jti);
-
-  if (storedExpMs <= nowMs) {
-    return { ok: false, reason: "expired" };
-  }
-
   return {
     ok: true,
     payload: {
@@ -260,6 +243,111 @@ export function redeemDesktopHandoffTicket(
       exp: candidate.exp,
     },
   };
+}
+
+export function mintDesktopHandoffTicket(
+  ownerSecret: string,
+  options?: {
+    next?: unknown;
+    ttlSeconds?: number;
+    nowMs?: number;
+  },
+): MintedDesktopHandoff {
+  const { minted, nowMs } = createSignedDesktopHandoffTicket(ownerSecret, options);
+  const store = getNonceStore();
+  pruneExpiredNonces(store, nowMs);
+  while (store.size >= MAX_ACTIVE_HANDOFF_TICKETS) {
+    const oldest = store.keys().next().value;
+    if (oldest === undefined) break;
+    store.delete(oldest);
+  }
+  store.set(minted.payload.jti, minted.payload.exp * 1000);
+  return minted;
+}
+
+export function redeemDesktopHandoffTicket(
+  ticket: string | null | undefined,
+  ownerSecret: string | null | undefined,
+  options?: { nowMs?: number },
+): RedeemDesktopHandoffResult {
+  const verified = verifyDesktopHandoffTicketStateless(ticket, ownerSecret, options);
+  if (!verified.ok) {
+    return verified;
+  }
+
+  const nowMs = options?.nowMs ?? Date.now();
+  // Synchronous lookup + delete ensures single-use atomicity across concurrent same-process requests.
+  const store = getNonceStore();
+  const storedExpMs = store.get(verified.payload.jti);
+  if (storedExpMs === undefined) {
+    return { ok: false, reason: "already_used" };
+  }
+  store.delete(verified.payload.jti);
+
+  if (storedExpMs <= nowMs) {
+    return { ok: false, reason: "expired" };
+  }
+
+  return verified;
+}
+
+export async function mintDesktopHandoffTicketInDb(
+  db: DbExecutor,
+  ownerSecret: string,
+  options?: {
+    next?: unknown;
+    ttlSeconds?: number;
+    nowMs?: number;
+  },
+): Promise<MintedDesktopHandoff> {
+  const { minted, nowMs } = createSignedDesktopHandoffTicket(ownerSecret, options);
+  const nowIso = new Date(nowMs).toISOString();
+  const expIso = new Date(minted.payload.exp * 1000).toISOString();
+
+  await db.query(`DELETE FROM desktop_handoff_nonces WHERE expires_at <= $1::timestamptz`, [
+    nowIso,
+  ]);
+  await db.query(
+    `INSERT INTO desktop_handoff_nonces (jti, expires_at, created_at)
+     VALUES ($1, $2::timestamptz, $3::timestamptz)`,
+    [minted.payload.jti, expIso, nowIso],
+  );
+  await db.query(
+    `DELETE FROM desktop_handoff_nonces
+     WHERE jti IN (
+       SELECT jti
+       FROM desktop_handoff_nonces
+       ORDER BY created_at DESC, expires_at DESC, jti DESC
+       OFFSET $1
+     )`,
+    [MAX_ACTIVE_HANDOFF_TICKETS],
+  );
+  return minted;
+}
+
+export async function redeemDesktopHandoffTicketInDb(
+  db: DbExecutor,
+  ticket: string | null | undefined,
+  ownerSecret: string | null | undefined,
+  options?: { nowMs?: number },
+): Promise<RedeemDesktopHandoffResult> {
+  const verified = verifyDesktopHandoffTicketStateless(ticket, ownerSecret, options);
+  if (!verified.ok) {
+    return verified;
+  }
+
+  const nowIso = new Date(options?.nowMs ?? Date.now()).toISOString();
+  // Atomic DELETE ... RETURNING guarantees single-use redemption across concurrent multi-instance requests.
+  const res = await db.query<{ jti: string }>(
+    `DELETE FROM desktop_handoff_nonces
+     WHERE jti = $1 AND expires_at > $2::timestamptz
+     RETURNING jti`,
+    [verified.payload.jti, nowIso],
+  );
+  if (res.rows.length === 0) {
+    return { ok: false, reason: "already_used" };
+  }
+  return verified;
 }
 
 export function resetDesktopHandoffStore(): void {
