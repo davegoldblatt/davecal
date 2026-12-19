@@ -559,23 +559,39 @@ export function DavecalWorkspace() {
     [showToast],
   );
 
+  const launchGoogleOAuth = useCallback(
+    (startPath: string) => {
+      if (typeof window !== "undefined" && window.davecalDesktop?.startGoogleOAuth) {
+        void window.davecalDesktop
+          .startGoogleOAuth(startPath)
+          .then((res) => {
+            const typed = res as { ok?: boolean; error?: string } | null;
+            if (typed && typed.ok === false && typed.error) {
+              showToast(typed.error);
+            }
+          })
+          .catch(() => showToast("Failed to launch Google OAuth"));
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.location.assign(startPath);
+      }
+    },
+    [showToast],
+  );
+
   const handleAddAccount = useCallback(() => {
-    if (typeof window !== "undefined" && window.davecalDesktop?.startGoogleOAuth) {
-      void window.davecalDesktop
-        .startGoogleOAuth("/api/accounts/oauth/start")
-        .then((res) => {
-          const typed = res as { ok?: boolean; error?: string } | null;
-          if (typed && typed.ok === false && typed.error) {
-            showToast(typed.error);
-          }
-        })
-        .catch(() => showToast("Failed to launch Google OAuth"));
-      return;
-    }
-    if (typeof window !== "undefined") {
-      window.location.assign("/api/accounts/oauth/start");
-    }
-  }, [showToast]);
+    launchGoogleOAuth("/api/accounts/oauth/start");
+  }, [launchGoogleOAuth]);
+
+  const handleReconnectAccount = useCallback(
+    (email: string) => {
+      launchGoogleOAuth(
+        `/api/accounts/oauth/start?login_hint=${encodeURIComponent(email)}`,
+      );
+    },
+    [launchGoogleOAuth],
+  );
 
   const handleSyncNow = useCallback(async () => {
     await cache.syncNow(true);
@@ -1564,6 +1580,7 @@ export function DavecalWorkspace() {
           onPatchAccount={controls.patchAccount}
           onSync={handleSyncNow}
           onAddAccount={handleAddAccount}
+          onReconnectAccount={handleReconnectAccount}
           enableGlobalShortcuts={false}
           className="border-t border-white/5 px-4 py-1.5"
         />

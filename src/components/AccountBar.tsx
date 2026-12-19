@@ -32,9 +32,18 @@ export interface AccountBarProps {
   ) => Promise<unknown> | void;
   onSync?: () => Promise<void> | void;
   onAddAccount?: () => void;
+  onReconnectAccount?: (email: string) => void;
   addAccountHref?: string;
   enableGlobalShortcuts?: boolean;
   className?: string;
+}
+
+export function buildAccountReconnectHref(
+  baseHref: string,
+  email: string,
+): string {
+  const separator = baseHref.includes("?") ? "&" : "?";
+  return `${baseHref}${separator}login_hint=${encodeURIComponent(email)}`;
 }
 
 function sanitizeColorHex(colorHex: string): string {
@@ -73,6 +82,7 @@ export function AccountBar({
   onPatchAccount,
   onSync,
   onAddAccount,
+  onReconnectAccount,
   addAccountHref = "/api/accounts/oauth/start",
   enableGlobalShortcuts = false,
   className = "",
@@ -253,7 +263,24 @@ export function AccountBar({
     }
   }
 
+  const accountsWithSyncError = useMemo(
+    () =>
+      orderedAccounts.filter(
+        (account) => Boolean(account.syncError && account.syncError.trim()),
+      ),
+    [orderedAccounts],
+  );
+  const hasSyncIssue = Boolean(syncError) || accountsWithSyncError.length > 0;
   const effectiveError = popoverError ?? controls.actionError ?? syncError;
+  const sharedAccountSyncError = useMemo(() => {
+    if (accountsWithSyncError.length === 0) return null;
+    const uniqueMessages = new Set(
+      accountsWithSyncError.map((account) => account.syncError?.trim() ?? ""),
+    );
+    return uniqueMessages.size === 1
+      ? (accountsWithSyncError[0]?.syncError?.trim() ?? null)
+      : null;
+  }, [accountsWithSyncError]);
 
   const openAccountColorHex = openAccount
     ? sanitizeColorHex(openAccount.colorHex)
@@ -269,129 +296,274 @@ export function AccountBar({
     <header
       ref={headerRef}
       aria-label="Connected Google Accounts"
-      className={`relative z-30 flex items-center justify-between gap-3 border-b border-white/10 bg-[#10131a]/95 px-3 py-2 text-xs text-gray-200 backdrop-blur ${className}`}
+      className={`relative z-30 flex flex-col gap-1.5 border-b border-white/10 bg-[#10131a]/95 px-3 py-2 text-xs text-gray-200 backdrop-blur ${className}`}
     >
-      <div
-        ref={rowRef}
-        className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
-      >
-        {orderedAccounts.length === 0 ? (
-          <span className="px-2 py-1 text-gray-400">
-            No Google accounts connected yet
-          </span>
-        ) : (
-          orderedAccounts.map((account, index) => {
-            const visible = isAccountVisible(account, effectiveSoloId);
-            const isSoloed = effectiveSoloId === account.id;
-            const colorHex = sanitizeColorHex(account.colorHex);
-            const label =
-              account.shortLabel || account.displayName || account.email;
-            const shortcutIndex = index < 9 ? index + 1 : null;
-            const isOpen = openAccountId === account.id;
+      <div className="flex items-center justify-between gap-3">
+        <div
+          ref={rowRef}
+          className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+        >
+          {orderedAccounts.length === 0 ? (
+            <span className="px-2 py-1 text-gray-400">
+              No Google accounts connected yet
+            </span>
+          ) : (
+            orderedAccounts.map((account, index) => {
+              const visible = isAccountVisible(account, effectiveSoloId);
+              const isSoloed = effectiveSoloId === account.id;
+              const colorHex = sanitizeColorHex(account.colorHex);
+              const label =
+                account.shortLabel || account.displayName || account.email;
+              const shortcutIndex = index < 9 ? index + 1 : null;
+              const isOpen = openAccountId === account.id;
+              const hasAccountError = Boolean(account.syncError?.trim());
+              const baseTooltip =
+                shortcutIndex !== null
+                  ? `${account.email} — Click or Cmd+${shortcutIndex} to toggle · Option-click or Opt+${shortcutIndex} to solo`
+                  : `${account.email} — Click to toggle · Option-click to solo`;
 
-            return (
-              <div
-                key={account.id}
-                ref={(el) => {
-                  if (el) {
-                    pillRefs.current.set(account.id, el);
-                  } else {
-                    pillRefs.current.delete(account.id);
-                  }
-                }}
-                className="relative shrink-0"
-              >
+              return (
                 <div
-                  className={`inline-flex items-center rounded-md border transition-colors ${
-                    visible
-                      ? "border-white/15 bg-white/[0.06] text-gray-100"
-                      : "border-white/5 bg-white/[0.02] text-gray-500 opacity-65"
-                  }`}
-                  style={
-                    isSoloed
-                      ? { boxShadow: `0 0 0 1px ${colorHex}` }
-                      : undefined
-                  }
-                >
-                  <button
-                    type="button"
-                    data-account-id={account.id}
-                    data-account-index={shortcutIndex ?? undefined}
-                    aria-pressed={visible}
-                    onClick={(event) => {
-                      if (event.altKey) {
-                        handleSolo(account.id);
-                      } else {
-                        handleToggle(account.id);
-                      }
-                    }}
-                    title={
-                      shortcutIndex !== null
-                        ? `${account.email} — Click or Cmd+${shortcutIndex} to toggle · Option-click or Opt+${shortcutIndex} to solo`
-                        : `${account.email} — Click to toggle · Option-click to solo`
+                  key={account.id}
+                  ref={(el) => {
+                    if (el) {
+                      pillRefs.current.set(account.id, el);
+                    } else {
+                      pillRefs.current.delete(account.id);
                     }
-                    className="inline-flex items-center gap-1.5 rounded-l-md px-2 py-1 text-left font-medium hover:bg-white/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                  }}
+                  className="relative shrink-0"
+                >
+                  <div
+                    className={`inline-flex items-center rounded-md border transition-colors ${
+                      hasAccountError
+                        ? visible
+                          ? "border-rose-500/45 bg-rose-500/[0.08] text-gray-100"
+                          : "border-rose-500/30 bg-rose-500/[0.04] text-gray-400 opacity-75"
+                        : visible
+                          ? "border-white/15 bg-white/[0.06] text-gray-100"
+                          : "border-white/5 bg-white/[0.02] text-gray-500 opacity-65"
+                    }`}
+                    style={
+                      isSoloed
+                        ? { boxShadow: `0 0 0 1px ${colorHex}` }
+                        : undefined
+                    }
                   >
-                    <span
-                      aria-hidden="true"
-                      className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/20"
-                      style={{
-                        backgroundColor: visible ? colorHex : "transparent",
-                        borderColor: colorHex,
+                    <button
+                      type="button"
+                      data-account-id={account.id}
+                      data-account-index={shortcutIndex ?? undefined}
+                      aria-pressed={visible}
+                      onClick={(event) => {
+                        if (event.altKey) {
+                          handleSolo(account.id);
+                        } else {
+                          handleToggle(account.id);
+                        }
                       }}
-                    />
-                    {shortcutIndex !== null && (
-                      <span className="font-mono text-[10px] text-gray-400">
-                        {shortcutIndex}
-                      </span>
-                    )}
-                    <span className="max-w-[140px] truncate">{label}</span>
-                    {isSoloed && (
-                      <span
-                        className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white"
-                        style={{ backgroundColor: colorHex }}
-                      >
-                        Solo
-                      </span>
-                    )}
-                    {account.syncError && (
-                      <span
-                        title={`Sync error: ${account.syncError}`}
-                        aria-label={`Sync error for ${label}`}
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"
-                      />
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-label={`Configure ${label}`}
-                    aria-expanded={isOpen}
-                    aria-haspopup="dialog"
-                    onClick={() => openPopoverFor(account)}
-                    className="inline-flex items-center justify-center rounded-r-md border-l border-white/10 px-1.5 py-1 text-gray-400 hover:bg-white/[0.06] hover:text-gray-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
-                  >
-                    <svg
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      className="h-3 w-3"
-                      aria-hidden="true"
+                      title={
+                        hasAccountError
+                          ? `${baseTooltip} · Sync error: ${account.syncError}`
+                          : baseTooltip
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-l-md px-2 py-1 text-left font-medium hover:bg-white/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
                     >
-                      <path
-                        d="M4 6l4 4 4-4"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
+                      <span
+                        aria-hidden="true"
+                        className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/20"
+                        style={{
+                          backgroundColor: visible ? colorHex : "transparent",
+                          borderColor: colorHex,
+                        }}
                       />
-                    </svg>
-                  </button>
+                      {shortcutIndex !== null && (
+                        <span className="font-mono text-[10px] text-gray-400">
+                          {shortcutIndex}
+                        </span>
+                      )}
+                      <span className="max-w-[140px] truncate">{label}</span>
+                      {isSoloed && (
+                        <span
+                          className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white"
+                          style={{ backgroundColor: colorHex }}
+                        >
+                          Solo
+                        </span>
+                      )}
+                      {hasAccountError && (
+                        <span
+                          title={`Sync error: ${account.syncError}`}
+                          aria-label={`Sync error for ${label}`}
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"
+                        />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={`Configure ${label}`}
+                      aria-expanded={isOpen}
+                      aria-haspopup="dialog"
+                      onClick={() => openPopoverFor(account)}
+                      className="inline-flex items-center justify-center rounded-r-md border-l border-white/10 px-1.5 py-1 text-gray-400 hover:bg-white/[0.06] hover:text-gray-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                    >
+                      <svg
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        className="h-3 w-3"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M4 6l4 4 4-4"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
-              </div>
-            );
-          })
-        )}
+              );
+            })
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {effectiveSoloId !== null && (
+            <button
+              type="button"
+              onClick={() => void handleShowAll()}
+              className="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[11px] font-medium text-gray-100 hover:bg-white/15"
+              title="Show all accounts (Cmd+0)"
+            >
+              Show All (⌘0)
+            </button>
+          )}
+
+          {effectiveError && !openAccountId && (
+            <span
+              role="status"
+              title={effectiveError}
+              className="max-w-[160px] truncate rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300"
+            >
+              {effectiveError}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSyncClick}
+            disabled={isSyncing}
+            title={
+              accountsWithSyncError.length > 0
+                ? `${accountsWithSyncError.length} account${accountsWithSyncError.length === 1 ? "" : "s"} paused — reconnect to resume syncing${lastSyncedAt ? ` (last synced ${lastSyncedAt})` : ""}`
+                : lastSyncedAt
+                  ? `Last synced ${lastSyncedAt}`
+                  : "Sync all connected accounts"
+            }
+            className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/[0.05] px-2.5 py-1 font-medium text-gray-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <span
+              aria-hidden="true"
+              className={`inline-block h-1.5 w-1.5 rounded-full ${
+                hasSyncIssue
+                  ? "bg-rose-400"
+                  : isSyncing
+                    ? "animate-pulse bg-amber-400"
+                    : "bg-emerald-400"
+              }`}
+            />
+            <span>{isSyncing ? "Syncing..." : "Sync"}</span>
+          </button>
+
+          {onAddAccount ? (
+            <button
+              type="button"
+              onClick={onAddAccount}
+              className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
+            >
+              + Add Account
+            </button>
+          ) : (
+            <a
+              href={addAccountHref}
+              className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
+            >
+              + Add Account
+            </a>
+          )}
+        </div>
       </div>
+
+      {accountsWithSyncError.length > 0 && (
+        <div
+          role="alert"
+          data-testid="account-sync-error-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-100"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 shrink-0 rounded-full bg-rose-400"
+            />
+            <span className="truncate">
+              {accountsWithSyncError.length === 1 ? (
+                <>
+                  <strong className="font-semibold text-rose-50">
+                    Sync paused for{" "}
+                    {accountsWithSyncError[0].shortLabel ||
+                      accountsWithSyncError[0].email}
+                    :
+                  </strong>{" "}
+                  {accountsWithSyncError[0].syncError}
+                </>
+              ) : (
+                <>
+                  <strong className="font-semibold text-rose-50">
+                    Sync paused for {accountsWithSyncError.length} accounts
+                    {sharedAccountSyncError ? ":" : "."}
+                  </strong>
+                  {sharedAccountSyncError
+                    ? ` ${sharedAccountSyncError}`
+                    : " Reconnect accounts below to resume syncing."}
+                </>
+              )}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {accountsWithSyncError.map((account) => {
+              const label =
+                account.shortLabel || account.displayName || account.email;
+              const reconnectHref = buildAccountReconnectHref(
+                addAccountHref,
+                account.email,
+              );
+              return onReconnectAccount ? (
+                <button
+                  key={account.id}
+                  type="button"
+                  onClick={() => onReconnectAccount(account.email)}
+                  title={`Reconnect ${account.email}`}
+                  className="rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 font-medium text-rose-50 hover:bg-rose-500/30"
+                >
+                  Reconnect {label}
+                </button>
+              ) : (
+                <a
+                  key={account.id}
+                  href={reconnectHref}
+                  title={`Reconnect ${account.email}`}
+                  className="rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 font-medium text-rose-50 hover:bg-rose-500/30"
+                >
+                  Reconnect {label}
+                </a>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {openAccount && (
         <div
@@ -421,6 +593,37 @@ export function AccountBar({
               ✕
             </button>
           </div>
+
+          {openAccount.syncError && (
+            <div
+              role="alert"
+              className="mb-3 rounded-md border border-rose-500/40 bg-rose-500/10 p-2 text-[11px] text-rose-100"
+            >
+              <div className="font-semibold text-rose-50">Sync paused</div>
+              <div className="mt-0.5 break-words text-rose-200/90">
+                {openAccount.syncError}
+              </div>
+              {onReconnectAccount ? (
+                <button
+                  type="button"
+                  onClick={() => onReconnectAccount(openAccount.email)}
+                  className="mt-2 w-full rounded border border-rose-400/50 bg-rose-500/25 px-2 py-1 text-center font-medium text-rose-50 hover:bg-rose-500/35"
+                >
+                  Reconnect Google Account
+                </button>
+              ) : (
+                <a
+                  href={buildAccountReconnectHref(
+                    addAccountHref,
+                    openAccount.email,
+                  )}
+                  className="mt-2 block w-full rounded border border-rose-400/50 bg-rose-500/25 px-2 py-1 text-center font-medium text-rose-50 hover:bg-rose-500/35"
+                >
+                  Reconnect Google Account
+                </a>
+              )}
+            </div>
+          )}
 
           <form
             onSubmit={(event) => {
@@ -568,70 +771,6 @@ export function AccountBar({
           )}
         </div>
       )}
-
-      <div className="flex shrink-0 items-center gap-2">
-        {effectiveSoloId !== null && (
-          <button
-            type="button"
-            onClick={() => void handleShowAll()}
-            className="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[11px] font-medium text-gray-100 hover:bg-white/15"
-            title="Show all accounts (Cmd+0)"
-          >
-            Show All (⌘0)
-          </button>
-        )}
-
-        {effectiveError && !openAccountId && (
-          <span
-            role="status"
-            title={effectiveError}
-            className="max-w-[160px] truncate rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300"
-          >
-            {effectiveError}
-          </span>
-        )}
-
-        <button
-          type="button"
-          onClick={handleSyncClick}
-          disabled={isSyncing}
-          title={
-            lastSyncedAt
-              ? `Last synced ${lastSyncedAt}`
-              : "Sync all connected accounts"
-          }
-          className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/[0.05] px-2.5 py-1 font-medium text-gray-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <span
-            aria-hidden="true"
-            className={`inline-block h-1.5 w-1.5 rounded-full ${
-              syncError
-                ? "bg-rose-400"
-                : isSyncing
-                  ? "animate-pulse bg-amber-400"
-                  : "bg-emerald-400"
-            }`}
-          />
-          <span>{isSyncing ? "Syncing..." : "Sync"}</span>
-        </button>
-
-        {onAddAccount ? (
-          <button
-            type="button"
-            onClick={onAddAccount}
-            className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
-          >
-            + Add Account
-          </button>
-        ) : (
-          <a
-            href={addAccountHref}
-            className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
-          >
-            + Add Account
-          </a>
-        )}
-      </div>
     </header>
   );
 }

@@ -14,7 +14,7 @@ import {
 } from "../src/client/accounts/shortcuts";
 import { applyShowAllPatches } from "../src/client/accounts/useAccountControls";
 import { createCalendarCacheStore } from "../src/client/cache/calendarStore";
-import { AccountBar } from "../src/components/AccountBar";
+import { AccountBar, buildAccountReconnectHref } from "../src/components/AccountBar";
 import type { AccountRecord, SubCalendarRecord } from "../src/types/calendar";
 
 function makeAccount(
@@ -300,4 +300,59 @@ test("AccountBar SSR render outputs accounts, solo reset control, Sync, and Add 
   assert.match(html, /Sync/);
   assert.match(html, /\+ Add Account/);
   assert.match(html, /\/api\/accounts\/oauth\/start/);
+  assert.match(html, /account-sync-error-banner/);
+  assert.match(html, /Sync paused for Acme Workspace/);
+  assert.match(html, /Token expired/);
+  assert.match(html, /Reconnect Acme Workspace/);
+  assert.match(html, /login_hint=acc-2%40example\.com/);
+  assert.match(html, /bg-rose-400/);
+});
+
+test("AccountBar surfaces shared sync error banner for multiple expired accounts and stays green when healthy", () => {
+  const erroredHtml = renderToStaticMarkup(
+    React.createElement(AccountBar, {
+      accounts: [
+        makeAccount("acc-1", {
+          email: "one@example.com",
+          shortLabel: "Personal",
+          syncError: "Token has been expired or revoked.",
+        }),
+        makeAccount("acc-2", {
+          email: "two@example.com",
+          shortLabel: "Work",
+          syncError: "Token has been expired or revoked.",
+        }),
+      ],
+      calendars: [],
+    }),
+  );
+
+  assert.match(erroredHtml, /Sync paused for 2 accounts:/);
+  assert.match(erroredHtml, /Token has been expired or revoked\./);
+  assert.match(erroredHtml, /Reconnect Personal/);
+  assert.match(erroredHtml, /Reconnect Work/);
+  assert.match(erroredHtml, /login_hint=one%40example\.com/);
+  assert.match(erroredHtml, /login_hint=two%40example\.com/);
+  assert.doesNotMatch(erroredHtml, /bg-emerald-400/);
+
+  const healthyHtml = renderToStaticMarkup(
+    React.createElement(AccountBar, {
+      accounts: [
+        makeAccount("acc-1", { email: "one@example.com", shortLabel: "Personal" }),
+      ],
+      calendars: [],
+    }),
+  );
+
+  assert.doesNotMatch(healthyHtml, /account-sync-error-banner/);
+  assert.match(healthyHtml, /bg-emerald-400/);
+
+  assert.equal(
+    buildAccountReconnectHref("/api/accounts/oauth/start", "user+1@example.com"),
+    "/api/accounts/oauth/start?login_hint=user%2B1%40example.com",
+  );
+  assert.equal(
+    buildAccountReconnectHref("/api/accounts/oauth/start?source=bar", "a@example.com"),
+    "/api/accounts/oauth/start?source=bar&login_hint=a%40example.com",
+  );
 });
