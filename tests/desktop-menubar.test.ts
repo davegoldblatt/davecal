@@ -7,6 +7,7 @@ import type {
   SubCalendarRecord,
 } from "../src/types/calendar";
 import {
+  buildPreMeetingHudWindowOptions,
   createPreMeetingHudTracker,
   DesktopCalendarStore,
   dismissHudOccurrence,
@@ -966,4 +967,33 @@ test("projectMergedEventsForDesktopIpc drops old history, keeps +200d join fallb
   });
   assert.equal(rendererResetAccepted.accepted, true);
   assert.equal(resetStoreB.getEffectiveMergedEvents().length, 0);
+});
+
+test("buildPreMeetingHudWindowOptions creates a non-activating, non-focusable panel on macOS that accepts the first click", () => {
+  const macOpts = buildPreMeetingHudWindowOptions({
+    platform: "darwin",
+    preloadPath: "/app/electron/hud-preload.cjs",
+  });
+  assert.equal(macOpts.type, "panel");
+  assert.equal(macOpts.focusable, false);
+  assert.equal(macOpts.acceptFirstMouse, true);
+  assert.equal(macOpts.hiddenInMissionControl, true);
+  assert.equal(macOpts.alwaysOnTop, true);
+  assert.equal(macOpts.fullscreenable, false);
+  assert.equal(macOpts.skipTaskbar, true);
+  assert.equal(macOpts.show, false);
+  assert.equal(macOpts.webPreferences.preload, "/app/electron/hud-preload.cjs");
+  assert.equal(macOpts.webPreferences.sandbox, true);
+  assert.equal(macOpts.webPreferences.contextIsolation, true);
+  assert.equal(macOpts.webPreferences.nodeIntegration, false);
+
+  // Non-macOS omits macOS-only panel/Mission Control flags while staying non-focusable.
+  const linuxOpts = buildPreMeetingHudWindowOptions({
+    platform: "linux",
+    preloadPath: "/app/electron/hud-preload.cjs",
+  });
+  assert.equal(linuxOpts.type, undefined);
+  assert.equal(linuxOpts.hiddenInMissionControl, undefined);
+  assert.equal(linuxOpts.focusable, false);
+  assert.equal(linuxOpts.acceptFirstMouse, true);
 });

@@ -104,6 +104,30 @@ export interface PreMeetingHudTracker {
   joinedKeys: Set<string>;
 }
 
+export interface PreMeetingHudWindowOptions {
+  width: number;
+  height: number;
+  frame: false;
+  resizable: false;
+  minimizable: false;
+  maximizable: false;
+  fullscreenable: false;
+  alwaysOnTop: true;
+  skipTaskbar: true;
+  focusable: false;
+  acceptFirstMouse: true;
+  hiddenInMissionControl?: true;
+  type?: "panel";
+  backgroundColor: string;
+  show: false;
+  webPreferences: {
+    preload: string;
+    sandbox: true;
+    contextIsolation: true;
+    nodeIntegration: false;
+  };
+}
+
 export interface DiskCacheSnapshot {
   version: 1;
   origin: string;
@@ -1107,6 +1131,39 @@ export function createPreMeetingHudTracker(): PreMeetingHudTracker {
   return {
     dismissedKeys: new Set<string>(),
     joinedKeys: new Set<string>(),
+  };
+}
+
+/**
+ * Builds BrowserWindow options for the pre-meeting toast HUD so clicking Dismiss or Join
+ * works on the first click without activating the davecal app or raising the main window.
+ */
+export function buildPreMeetingHudWindowOptions(input: {
+  platform: NodeJS.Platform;
+  preloadPath: string;
+}): PreMeetingHudWindowOptions {
+  const isMac = input.platform === "darwin";
+  return {
+    width: 360,
+    height: 122,
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    acceptFirstMouse: true,
+    ...(isMac ? { type: "panel" as const, hiddenInMissionControl: true as const } : {}),
+    backgroundColor: "#111520",
+    show: false,
+    webPreferences: {
+      preload: input.preloadPath,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
   };
 }
 

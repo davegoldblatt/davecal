@@ -240,6 +240,7 @@ async function boot() {
   } = credentials;
 
   const {
+    buildPreMeetingHudWindowOptions,
     createPreMeetingHudTracker,
     DesktopCalendarStore,
     dismissHudOccurrence,
@@ -1477,26 +1478,17 @@ async function boot() {
 
   function ensureHudWindow() {
     if (hudWindow && !hudWindow.isDestroyed()) return hudWindow;
-    hudWindow = new BrowserWindow({
-      width: 360,
-      height: 122,
-      frame: false,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      alwaysOnTop: true,
-      visibleOnAllWorkspaces: true,
-      skipTaskbar: true,
-      backgroundColor: "#111520",
-      show: false,
-      webPreferences: {
-        preload: path.join(__dirname, "hud-preload.cjs"),
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-      },
-    });
+    hudWindow = new BrowserWindow(
+      buildPreMeetingHudWindowOptions({
+        platform: process.platform,
+        preloadPath: path.join(__dirname, "hud-preload.cjs"),
+      }),
+    );
     hudWindow.setAlwaysOnTop(true, "floating");
+    hudWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    if (process.platform === "darwin") {
+      hudWindow.excludedFromShownWindowsMenu = true;
+    }
     hudWindow.webContents.on("will-navigate", (e) => e.preventDefault());
     hudWindow.webContents.on("will-redirect", (e) => e.preventDefault());
     hudWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -2833,6 +2825,7 @@ async function boot() {
       dismissHudOccurrence(hudTracker, occurrenceKey);
     }
     currentHudOccurrenceKey = null;
+    latestHudCandidate = null;
     if (hudWindow && !hudWindow.isDestroyed()) {
       hudWindow.hide();
     }
