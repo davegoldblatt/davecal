@@ -117,6 +117,18 @@ if (process.isMainFrame) {
           ipcRenderer.removeListener("davecal:refresh-requested", listener);
         };
       },
+      onWindowShown(callback) {
+        if (typeof callback !== "function") {
+          return () => {};
+        }
+        const listener = () => {
+          callback();
+        };
+        ipcRenderer.on("davecal:window-shown", listener);
+        return () => {
+          ipcRenderer.removeListener("davecal:window-shown", listener);
+        };
+      },
     });
   }
 }

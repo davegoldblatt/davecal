@@ -15,7 +15,7 @@ import {
   getDefaultTimeZone,
 } from "../../client/layout";
 import { MonthGrid } from "./MonthGrid";
-import { TimeGrid } from "./TimeGrid";
+import { type ScrollCurrentTimeRequest, TimeGrid } from "./TimeGrid";
 
 export interface CalendarGridProps {
   viewMode: CalendarViewMode;
@@ -49,6 +49,7 @@ export interface CalendarGridProps {
   onToggleAllDayExpanded?: (expanded: boolean) => void;
   renderDayOverlay?: (day: CalendarDayColumn, hourHeightPx: number) => React.ReactNode;
   scrollToHour?: number;
+  scrollCurrentTimeRequest?: ScrollCurrentTimeRequest;
   maxMonthEventsPerCell?: number;
   className?: string;
   range?: DateHorizonRange;
@@ -85,7 +86,8 @@ export function CalendarGrid({
   allDayExpanded,
   onToggleAllDayExpanded,
   renderDayOverlay,
-  scrollToHour = 8,
+  scrollToHour,
+  scrollCurrentTimeRequest,
   maxMonthEventsPerCell = 4,
   className = "",
   range: externalRange,
@@ -160,6 +162,7 @@ export function CalendarGrid({
           onToggleAllDayExpanded={onToggleAllDayExpanded}
           renderDayOverlay={renderDayOverlay}
           scrollToHour={scrollToHour}
+          scrollCurrentTimeRequest={scrollCurrentTimeRequest}
         />
       )}
     </section>

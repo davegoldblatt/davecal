@@ -2,12 +2,14 @@ import type {
   AccountRecord,
   AttendeeRecord,
   CalendarEventRecord,
+  CalendarViewMode,
   MergedAccountParticipation,
   MergedCalendarEvent,
   ResponseStatus,
   SubCalendarRecord,
   UpdateEventRequest,
 } from "../../types/calendar";
+import type { ActiveOverlay } from "../keyboard";
 import {
   filterMergedEventsForRange,
   type DateHorizonRange,
@@ -1103,4 +1105,62 @@ export function findSiblingCachedEventRecords(params: {
   }
 
   return out;
+}
+
+export interface DayRolloverHorizonCheck {
+  prevTodayKey: string;
+  nextTodayKey: string;
+  activeRange: Pick<DateHorizonRange, "rangeStartKey" | "rangeEndKey">;
+  hasActiveOverlay: boolean;
+}
+
+/**
+ * Returns true when midnight crossed while the user was viewing today's horizon (with no modal open)
+ * and the new calendar day stepped outside the previously rendered range (e.g. Day view overnight,
+ * or Week view rolling over from Saturday night to Sunday morning).
+ */
+export function shouldAdvanceHorizonOnDayRollover(
+  input: DayRolloverHorizonCheck,
+): boolean {
+  if (input.prevTodayKey === input.nextTodayKey || input.hasActiveOverlay) {
+    return false;
+  }
+  const wasViewingPreviousToday =
+    input.prevTodayKey >= input.activeRange.rangeStartKey &&
+    input.prevTodayKey <= input.activeRange.rangeEndKey;
+  if (!wasViewingPreviousToday) {
+    return false;
+  }
+  const nextTodayStillInRange =
+    input.nextTodayKey >= input.activeRange.rangeStartKey &&
+    input.nextTodayKey <= input.activeRange.rangeEndKey;
+  return !nextTodayStillInRange;
+}
+
+export interface AppViewScrollCheck {
+  isClientMounted: boolean;
+  viewMode: CalendarViewMode;
+  activeOverlay: ActiveOverlay;
+  selectedMergeKey: string | null;
+  isGridPointerDown: boolean;
+}
+
+/**
+ * Determines whether opening, focusing, or switching back to davecal should bring
+ * the current-time red line into view (skipping Month view, active overlays/selections,
+ * and in-flight pointer clicks directly onto an unfocused calendar grid).
+ */
+export function shouldScrollCurrentTimeOnAppView(
+  input: AppViewScrollCheck,
+): boolean {
+  if (!input.isClientMounted || input.viewMode === "month") {
+    return false;
+  }
+  if (input.activeOverlay !== "none" || input.selectedMergeKey !== null) {
+    return false;
+  }
+  if (input.isGridPointerDown) {
+    return false;
+  }
+  return true;
 }

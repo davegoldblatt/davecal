@@ -51,6 +51,8 @@ import {
   resolveDefaultWriteAccountId,
   resolveEventAnchorDate,
   resolveTargetParticipationFailClosed,
+  shouldAdvanceHorizonOnDayRollover,
+  shouldScrollCurrentTimeOnAppView,
   toggleEditFormAllDay,
   updateEditFormEndLocal,
   updateEditFormStartLocal,
@@ -58,6 +60,7 @@ import {
 } from "../client/workspace/workspaceHelpers";
 import { AccountBar } from "./AccountBar";
 import { CalendarGrid } from "./grid/CalendarGrid";
+import type { ScrollCurrentTimeRequest } from "./grid/TimeGrid";
 import {
   EventPopover,
   getParticipationKey,
@@ -87,6 +90,7 @@ interface DavecalDesktopBridge {
   startGoogleOAuth?: (startPath: string) => Promise<{ ok?: boolean; error?: string } | unknown>;
   onFocusEvent?: (callback: (eventId: string) => void) => () => void;
   onRefreshRequested?: (callback: (options?: { pullOnly?: boolean }) => void) => () => void;
+  onWindowShown?: (callback: () => void) => () => void;
 }
 
 declare global {
@@ -131,7 +135,22 @@ export function DavecalWorkspace() {
   const [nDays, setNDays] = useState<number>(4);
   const [anchorDate, setAnchorDate] = useState<Date>(SSR_FALLBACK_ANCHOR);
   const [allDayExpanded, setAllDayExpanded] = useState<boolean>(false);
+  const [scrollCurrentTimeRequest, setScrollCurrentTimeRequest] = useState<
+    ScrollCurrentTimeRequest | undefined
+  >(undefined);
   const didMountInitRef = useRef<boolean>(false);
+  const prevTodayKeyRef = useRef<string>("2026-01-01");
+  const isGridPointerDownRef = useRef<boolean>(false);
+
+  const requestScrollToCurrentTime = useCallback(
+    (mode: ScrollCurrentTimeRequest["mode"]) => {
+      setScrollCurrentTimeRequest((prev) => ({
+        seq: (prev?.seq ?? 0) + 1,
+        mode,
+      }));
+    },
+    [],
+  );
 
   const bootstrapCache = cache.bootstrap;
   useEffect(() => {
@@ -142,8 +161,10 @@ export function DavecalWorkspace() {
 
     const detectedTz = getDefaultTimeZone();
     const now = new Date();
+    const initialTodayKey = formatDateKeyInTimeZone(now.getTime(), detectedTz);
+    prevTodayKeyRef.current = initialTodayKey;
     setPrimaryTimeZone(detectedTz);
-    setTodayKey(formatDateKeyInTimeZone(now.getTime(), detectedTz));
+    setTodayKey(initialTodayKey);
     setAnchorDate(now);
     setIsClientMounted(true);
 
@@ -163,17 +184,6 @@ export function DavecalWorkspace() {
       }
     }
   }, [bootstrapCache, showToast]);
-
-  useEffect(() => {
-    if (!isClientMounted) return;
-    const refreshTodayKey = () => {
-      const nextKey = formatDateKeyInTimeZone(Date.now(), primaryTimeZone);
-      setTodayKey((prev) => (prev === nextKey ? prev : nextKey));
-    };
-    refreshTodayKey();
-    const timer = window.setInterval(refreshTodayKey, 60_000);
-    return () => window.clearInterval(timer);
-  }, [isClientMounted, primaryTimeZone]);
 
   const activeRange: DateHorizonRange = useMemo(
     () =>
@@ -270,16 +280,30 @@ export function DavecalWorkspace() {
   }, [cache.authRequired, syncNowAction]);
 
   // Switching to Month view always exits Slots mode cleanly (Month view has no hourly drag surface)
-  const setViewMode = useCallback((nextMode: CalendarViewMode, nextNDays?: number) => {
-    setViewModeState(nextMode);
-    if (nextNDays !== undefined) {
-      setNDays(nextNDays);
-    }
-    if (nextMode === "month") {
-      setSlotsActive(false);
-      setTzPickerOpen(false);
-    }
-  }, []);
+  const setViewMode = useCallback(
+    (nextMode: CalendarViewMode, nextNDays?: number) => {
+      setViewModeState(nextMode);
+      if (nextNDays !== undefined) {
+        setNDays(nextNDays);
+      }
+      if (nextMode === "month") {
+        setSlotsActive(false);
+        setTzPickerOpen(false);
+      } else {
+        requestScrollToCurrentTime("if-out-of-view");
+      }
+    },
+    [requestScrollToCurrentTime],
+  );
+
+  const handleJumpToToday = useCallback(() => {
+    const now = new Date();
+    const nextKey = formatDateKeyInTimeZone(now.getTime(), primaryTimeZone);
+    prevTodayKeyRef.current = nextKey;
+    setTodayKey(nextKey);
+    setAnchorDate(now);
+    requestScrollToCurrentTime("center");
+  }, [primaryTimeZone, requestScrollToCurrentTime]);
 
   const closeQuickCreate = useCallback(() => {
     quickCreateEpochRef.current += 1;
@@ -1273,6 +1297,125 @@ export function DavecalWorkspace() {
     tzPickerOpen,
   ]);
 
+  const latestViewContextRef = useRef({
+    isClientMounted,
+    viewMode,
+    activeRange,
+    activeOverlay,
+    selectedMergeKey,
+  });
+  latestViewContextRef.current = {
+    isClientMounted,
+    viewMode,
+    activeRange,
+    activeOverlay,
+    selectedMergeKey,
+  };
+
+  const syncTodayKeyAndRollover = useCallback(() => {
+    const nowMs = Date.now();
+    const nextKey = formatDateKeyInTimeZone(nowMs, primaryTimeZone);
+    const prevKey = prevTodayKeyRef.current;
+    if (prevKey === nextKey) {
+      return;
+    }
+    prevTodayKeyRef.current = nextKey;
+    setTodayKey(nextKey);
+
+    const ctx = latestViewContextRef.current;
+    if (
+      shouldAdvanceHorizonOnDayRollover({
+        prevTodayKey: prevKey,
+        nextTodayKey: nextKey,
+        activeRange: ctx.activeRange,
+        hasActiveOverlay: ctx.activeOverlay !== "none",
+      })
+    ) {
+      setAnchorDate(new Date(nowMs));
+    }
+    if (ctx.activeOverlay === "none" && ctx.viewMode !== "month") {
+      requestScrollToCurrentTime("if-out-of-view");
+    }
+  }, [primaryTimeZone, requestScrollToCurrentTime]);
+
+  useEffect(() => {
+    if (!isClientMounted) return;
+    syncTodayKeyAndRollover();
+    const timer = window.setInterval(syncTodayKeyAndRollover, 60_000);
+    return () => window.clearInterval(timer);
+  }, [isClientMounted, syncTodayKeyAndRollover]);
+
+  useEffect(() => {
+    if (!isClientMounted || typeof window === "undefined") return;
+
+    const clearGridPointerDown = () => {
+      isGridPointerDownRef.current = false;
+    };
+
+    let pendingRafId: number | null = null;
+    const cancelPendingRaf = () => {
+      if (pendingRafId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(pendingRafId);
+        pendingRafId = null;
+      }
+    };
+
+    const runAppViewedCheck = () => {
+      syncTodayKeyAndRollover();
+      const ctx = latestViewContextRef.current;
+      if (
+        shouldScrollCurrentTimeOnAppView({
+          isClientMounted: ctx.isClientMounted,
+          viewMode: ctx.viewMode,
+          activeOverlay: ctx.activeOverlay,
+          selectedMergeKey: ctx.selectedMergeKey,
+          isGridPointerDown: isGridPointerDownRef.current,
+        })
+      ) {
+        requestScrollToCurrentTime("if-out-of-view");
+      }
+    };
+
+    const scheduleDeferredAppViewedCheck = () => {
+      cancelPendingRaf();
+      if (typeof window.requestAnimationFrame === "function") {
+        pendingRafId = window.requestAnimationFrame(() => {
+          pendingRafId = null;
+          runAppViewedCheck();
+        });
+      } else {
+        runAppViewedCheck();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        scheduleDeferredAppViewedCheck();
+      }
+    };
+
+    window.addEventListener("pointerup", clearGridPointerDown, true);
+    window.addEventListener("pointercancel", clearGridPointerDown, true);
+    window.addEventListener("blur", clearGridPointerDown);
+    window.addEventListener("focus", scheduleDeferredAppViewedCheck);
+    window.addEventListener("pageshow", scheduleDeferredAppViewedCheck);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unsubDesktopShown = window.davecalDesktop?.onWindowShown?.(() => {
+      scheduleDeferredAppViewedCheck();
+    });
+
+    return () => {
+      cancelPendingRaf();
+      window.removeEventListener("pointerup", clearGridPointerDown, true);
+      window.removeEventListener("pointercancel", clearGridPointerDown, true);
+      window.removeEventListener("blur", clearGridPointerDown);
+      window.removeEventListener("focus", scheduleDeferredAppViewedCheck);
+      window.removeEventListener("pageshow", scheduleDeferredAppViewedCheck);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unsubDesktopShown?.();
+    };
+  }, [isClientMounted, requestScrollToCurrentTime, syncTodayKeyAndRollover]);
+
   useVimcalKeyboard({
     enabled: isClientMounted,
     viewMode,
@@ -1301,7 +1444,7 @@ export function DavecalWorkspace() {
         return ev.mergeKey;
       });
     },
-    onToday: () => setAnchorDate(new Date()),
+    onToday: handleJumpToToday,
     onSetView: (mode, nextNDays) => setViewMode(mode, nextNDays),
     onOpenQuickCreate: () => openQuickCreate(null),
     onToggleSlots: () => {
@@ -1429,7 +1572,7 @@ export function DavecalWorkspace() {
               </button>
               <button
                 type="button"
-                onClick={() => setAnchorDate(new Date())}
+                onClick={handleJumpToToday}
                 title="Jump to Today (t)"
                 className="rounded px-2.5 py-1 text-xs font-medium text-gray-200 hover:bg-white/10 hover:text-white"
               >
@@ -1587,7 +1730,12 @@ export function DavecalWorkspace() {
       </header>
 
       {/* Main Unified Calendar Grid (with TimezoneGutter & SlotsOverlay) */}
-      <main className="relative flex min-h-0 flex-1 overflow-hidden">
+      <main
+        onPointerDownCapture={() => {
+          isGridPointerDownRef.current = true;
+        }}
+        className="relative flex min-h-0 flex-1 overflow-hidden"
+      >
         {cache.isHydrated && cache.accounts.length === 0 ? (
           <div className="pointer-events-none absolute inset-x-0 top-6 z-20 flex justify-center">
             <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-blue-400/30 bg-[#131826]/95 px-4 py-2.5 shadow-xl backdrop-blur-md">
@@ -1614,6 +1762,7 @@ export function DavecalWorkspace() {
           accounts={controls.orderedAccounts}
           timeZone={primaryTimeZone}
           hourHeightPx={DEFAULT_HOUR_HEIGHT_PX}
+          scrollCurrentTimeRequest={scrollCurrentTimeRequest}
           selectedEventKey={selectedMergeKey}
           focusedEventKey={focusedMergeKey}
           allDayExpanded={allDayExpanded}
@@ -1743,12 +1892,15 @@ export function DavecalWorkspace() {
         nDays={nDays}
         referenceDate={anchorDate}
         timeZone={primaryTimeZone}
-        onJumpToDate={(date) => setAnchorDate(date)}
+        onJumpToDate={(date) => {
+          setAnchorDate(date);
+          requestScrollToCurrentTime("if-out-of-view");
+        }}
         onToggleAccount={controls.toggleAccount}
         onSoloAccount={controls.soloAccount}
         onShowAllAccounts={() => void controls.showAllAccounts()}
         onSetView={(mode, nextNDays) => setViewMode(mode, nextNDays)}
-        onToday={() => setAnchorDate(new Date())}
+        onToday={handleJumpToToday}
         onSync={() => void handleSyncNow()}
         onOpenQuickCreate={() => openQuickCreate(null)}
         onOpenSearch={() => {

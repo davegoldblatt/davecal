@@ -24,6 +24,8 @@ import {
   resolveDefaultWriteAccountId,
   resolveEventAnchorDate,
   resolveTargetParticipationFailClosed,
+  shouldAdvanceHorizonOnDayRollover,
+  shouldScrollCurrentTimeOnAppView,
   toggleEditFormAllDay,
   updateEditFormEndLocal,
   updateEditFormStartLocal,
@@ -999,4 +1001,134 @@ test("updating an event propagates immediately across all subscribed mirrors of 
   } finally {
     await db.close();
   }
+});
+
+test("workspace app-view scroll and overnight rollover helpers keep current-time view synced without disrupting edits or clicks", () => {
+  // Normal open / focus / tab-visible state in Week, Day, and N-Day views scrolls current time into view.
+  assert.equal(
+    shouldScrollCurrentTimeOnAppView({
+      isClientMounted: true,
+      viewMode: "week",
+      activeOverlay: "none",
+      selectedMergeKey: null,
+      isGridPointerDown: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldScrollCurrentTimeOnAppView({
+      isClientMounted: true,
+      viewMode: "day",
+      activeOverlay: "none",
+      selectedMergeKey: null,
+      isGridPointerDown: false,
+    }),
+    true,
+  );
+
+  // Never jump scroll during Month view, unmounted SSR pass, active overlays/selections, or direct grid pointerdown clicks.
+  assert.equal(
+    shouldScrollCurrentTimeOnAppView({
+      isClientMounted: false,
+      viewMode: "week",
+      activeOverlay: "none",
+      selectedMergeKey: null,
+      isGridPointerDown: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldScrollCurrentTimeOnAppView({
+      isClientMounted: true,
+      viewMode: "month",
+      activeOverlay: "none",
+      selectedMergeKey: null,
+      isGridPointerDown: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldScrollCurrentTimeOnAppView({
+      isClientMounted: true,
+      viewMode: "week",
+      activeOverlay: "quick-create",
+      selectedMergeKey: null,
+      isGridPointerDown: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldScrollCurrentTimeOnAppView({
+      isClientMounted: true,
+      viewMode: "week",
+      activeOverlay: "none",
+      selectedMergeKey: "evt-selected",
+      isGridPointerDown: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldScrollCurrentTimeOnAppView({
+      isClientMounted: true,
+      viewMode: "week",
+      activeOverlay: "none",
+      selectedMergeKey: null,
+      isGridPointerDown: true,
+    }),
+    false,
+  );
+
+  // Saturday -> Sunday midnight rollover advances Week view when the user was on Saturday's week.
+  const satWeekRange = buildDateRange({
+    mode: "week",
+    anchorDate: "2026-12-19",
+    todayKey: "2026-12-19",
+    timeZone: "America/Los_Angeles",
+  });
+  assert.equal(satWeekRange.rangeStartKey, "2026-12-13");
+  assert.equal(satWeekRange.rangeEndKey, "2026-12-19");
+
+  assert.equal(
+    shouldAdvanceHorizonOnDayRollover({
+      prevTodayKey: "2026-12-19",
+      nextTodayKey: "2026-12-20",
+      activeRange: satWeekRange,
+      hasActiveOverlay: false,
+    }),
+    true,
+  );
+
+  // Intra-week rollover (Sunday -> Monday) keeps the existing week range without forcing an anchor jump.
+  const sunWeekRange = buildDateRange({
+    mode: "week",
+    anchorDate: "2026-12-20",
+    todayKey: "2026-12-20",
+    timeZone: "America/Los_Angeles",
+  });
+  assert.equal(
+    shouldAdvanceHorizonOnDayRollover({
+      prevTodayKey: "2026-12-20",
+      nextTodayKey: "2026-12-21",
+      activeRange: sunWeekRange,
+      hasActiveOverlay: false,
+    }),
+    false,
+  );
+
+  // Browsing a future week (e.g. Jan 2027) is preserved across midnight rollover.
+  const futureRange = buildDateRange({
+    mode: "week",
+    anchorDate: "2027-01-15",
+    todayKey: "2026-12-19",
+    timeZone: "America/Los_Angeles",
+  });
+  assert.equal(
+    shouldAdvanceHorizonOnDayRollover({
+      prevTodayKey: "2026-12-19",
+      nextTodayKey: "2026-12-20",
+      activeRange: futureRange,
+      hasActiveOverlay: false,
+    }),
+    false,
+  );
 });

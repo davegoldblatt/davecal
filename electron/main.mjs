@@ -117,11 +117,14 @@ function showMainWindow(focusEventId) {
   mainWindow.show();
   mainWindow.focus();
   if (
-    focusEventId &&
     screenMode === "app" &&
     !mainWindow.webContents.isLoading()
   ) {
-    mainWindow.webContents.send("davecal:focus-event", focusEventId);
+    if (focusEventId) {
+      mainWindow.webContents.send("davecal:focus-event", focusEventId);
+    } else {
+      mainWindow.webContents.send("davecal:window-shown");
+    }
   }
 }
 
@@ -2858,6 +2861,15 @@ async function boot() {
 
   powerMonitor.on("resume", () => {
     if (isQuitting || configuredMode === "unconfigured" || recoveryRequired) return;
+    if (
+      screenMode === "app" &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.isVisible() &&
+      !mainWindow.webContents.isLoading()
+    ) {
+      mainWindow.webContents.send("davecal:window-shown");
+    }
     if (configuredMode === "local" && embeddedSupervisor) {
       void embeddedSupervisor.triggerBackgroundSync().finally(() => {
         if (!isQuitting && configuredMode === "local") {

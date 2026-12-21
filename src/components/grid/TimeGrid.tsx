@@ -42,6 +42,146 @@ export interface TimeGridProps {
   onToggleAllDayExpanded?: (expanded: boolean) => void;
   renderDayOverlay?: (day: CalendarDayColumn, hourHeightPx: number) => React.ReactNode;
   scrollToHour?: number;
+  scrollCurrentTimeRequest?: ScrollCurrentTimeRequest;
+}
+
+export const DEFAULT_FALLBACK_SCROLL_HOUR = 8;
+export const CURRENT_TIME_VIEWPORT_ANCHOR_RATIO = 0.38;
+const DEFAULT_STICKY_DAY_HEADER_HEIGHT_PX = 40;
+
+export interface ScrollCurrentTimeRequest {
+  seq: number;
+  mode: "center" | "if-out-of-view";
+}
+
+export interface TimeGridScrollMetrics {
+  currentTimeTopPx: number;
+  hourHeightPx: number;
+  totalGridHeightPx: number;
+  clientHeightPx: number;
+  stickyHeaderHeightPx: number;
+  anchorRatio?: number;
+}
+
+export interface CurrentTimeVisibilityInput {
+  currentTimeTopPx: number;
+  scrollTopPx: number;
+  hourHeightPx: number;
+  totalGridHeightPx: number;
+  clientHeightPx: number;
+  stickyHeaderHeightPx: number;
+  edgePaddingPx?: number;
+}
+
+/**
+ * Resolves today's column index and the current-time indicator Y offset inside the 24-hour body.
+ */
+export function resolveCurrentTimeTopPx(
+  range: Pick<DateHorizonRange, "days" | "timeZone">,
+  nowMs: number,
+  hourHeightPx: number
+): { todayColIndex: number; currentTimeTopPx: number | null } {
+  if (!Number.isFinite(nowMs)) {
+    return { todayColIndex: -1, currentTimeTopPx: null };
+  }
+  const todayColIndex = range.days.findIndex(
+    (day) => nowMs >= day.dayStartMs && nowMs < day.nextDayStartMs
+  );
+  if (todayColIndex === -1) {
+    return { todayColIndex: -1, currentTimeTopPx: null };
+  }
+  const minutes = isoToWallClockMinutes(nowMs, range.timeZone);
+  return {
+    todayColIndex,
+    currentTimeTopPx: (minutes / 60) * hourHeightPx,
+  };
+}
+
+/**
+ * Computes the target `scrollTop` that places the current-time red line comfortably inside
+ * the unobscured calendar body (below the sticky day/all-day header), clamped to valid scroll bounds.
+ */
+export function computeCurrentTimeScrollTop(metrics: TimeGridScrollMetrics): number {
+  const safeHeaderPx = Math.max(
+    0,
+    Number.isFinite(metrics.stickyHeaderHeightPx) ? metrics.stickyHeaderHeightPx : 0
+  );
+  const safeClientHeightPx = Math.max(
+    0,
+    Number.isFinite(metrics.clientHeightPx) ? metrics.clientHeightPx : 0
+  );
+  const visibleBodyHeightPx = Math.max(0, safeClientHeightPx - safeHeaderPx);
+  if (visibleBodyHeightPx <= 0) {
+    return Math.max(
+      0,
+      Math.min(
+        metrics.totalGridHeightPx,
+        Math.round(metrics.currentTimeTopPx - 2 * metrics.hourHeightPx)
+      )
+    );
+  }
+
+  const anchorRatio = metrics.anchorRatio ?? CURRENT_TIME_VIEWPORT_ANCHOR_RATIO;
+  const maxScrollTop = Math.max(0, metrics.totalGridHeightPx - visibleBodyHeightPx);
+  const desiredOffsetBelowHeader = visibleBodyHeightPx * anchorRatio;
+  const rawScrollTop = metrics.currentTimeTopPx - desiredOffsetBelowHeader;
+  return Math.max(0, Math.min(maxScrollTop, Math.round(rawScrollTop)));
+}
+
+/**
+ * Returns true when the current-time red line is comfortably visible below the sticky header
+ * and above the bottom edge of the scroll viewport (allowing edge-flush positions near 00:00 and 24:00).
+ */
+export function isCurrentTimeLineInView(input: CurrentTimeVisibilityInput): boolean {
+  const safeHeaderPx = Math.max(
+    0,
+    Number.isFinite(input.stickyHeaderHeightPx) ? input.stickyHeaderHeightPx : 0
+  );
+  const safeClientHeightPx = Math.max(
+    0,
+    Number.isFinite(input.clientHeightPx) ? input.clientHeightPx : 0
+  );
+  const visibleBodyHeightPx = safeClientHeightPx - safeHeaderPx;
+  if (visibleBodyHeightPx <= 0) {
+    return false;
+  }
+
+  const maxScrollTop = Math.max(0, input.totalGridHeightPx - visibleBodyHeightPx);
+  const clampedScrollTop = Math.max(0, Math.min(maxScrollTop, input.scrollTopPx));
+  const offsetBelowHeader = input.currentTimeTopPx - clampedScrollTop;
+  const padding =
+    input.edgePaddingPx ??
+    Math.min(input.hourHeightPx * 0.75, visibleBodyHeightPx * 0.2);
+
+  const minVisibleOffset = clampedScrollTop <= 1 ? 0 : padding;
+  const maxVisibleOffset =
+    clampedScrollTop >= maxScrollTop - 1
+      ? visibleBodyHeightPx
+      : visibleBodyHeightPx - padding;
+
+  return offsetBelowHeader >= minVisibleOffset && offsetBelowHeader <= maxVisibleOffset;
+}
+
+function measureStickyHeaderHeightPx(
+  scrollEl: HTMLElement,
+  columnsEl: HTMLElement | null,
+  fallbackHeaderPx: number
+): number {
+  if (
+    columnsEl &&
+    typeof scrollEl.getBoundingClientRect === "function" &&
+    typeof columnsEl.getBoundingClientRect === "function"
+  ) {
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const columnsRect = columnsEl.getBoundingClientRect();
+    if (scrollRect.height > 0 || columnsRect.height > 0) {
+      const measured = columnsRect.top - scrollRect.top + scrollEl.scrollTop;
+      if (Number.isFinite(measured) && measured >= 0) {
+        return measured;
+      }
+    }
+  }
+  return Math.max(0, fallbackHeaderPx);
 }
 
 interface ActiveSlotDrag {
@@ -127,10 +267,19 @@ export function TimeGrid({
   allDayExpanded: controlledAllDayExpanded,
   onToggleAllDayExpanded,
   renderDayOverlay,
-  scrollToHour = 8,
+  scrollToHour,
+  scrollCurrentTimeRequest,
 }: TimeGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const columnsWrapperRef = useRef<HTMLDivElement>(null);
+  const hasAutoScrolledToNowRef = useRef<boolean>(false);
+  const hasAppliedFallbackScrollRef = useRef<boolean>(false);
+  const hadNonZeroViewportRef = useRef<boolean>(false);
+  const userHasManuallyScrolledRef = useRef<boolean>(false);
+  const wasCurrentTimeInViewRef = useRef<boolean>(false);
+  const lastProgrammaticScrollTopRef = useRef<number | null>(null);
+  const lastHandledRequestSeqRef = useRef<number>(0);
+
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
   const [liveNowMs, setLiveNowMs] = useState<number>(() =>
     nowIso ? Date.parse(nowIso) : Date.now()
@@ -147,15 +296,24 @@ export function TimeGrid({
     return () => clearInterval(timer);
   }, [nowIso]);
 
+  const applyProgrammaticScroll = (el: HTMLDivElement, targetTop: number) => {
+    const roundedTop = Math.max(0, Math.round(targetTop));
+    lastProgrammaticScrollTopRef.current = roundedTop;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: roundedTop, behavior: "auto" });
+    } else {
+      el.scrollTop = roundedTop;
+    }
+    lastProgrammaticScrollTopRef.current = el.scrollTop;
+    wasCurrentTimeInViewRef.current = true;
+  };
+
   useEffect(() => {
+    if (scrollToHour === undefined) return;
     const el = scrollContainerRef.current;
     if (!el) return;
     const targetTop = Math.max(0, (scrollToHour - 0.5) * hourHeightPx);
-    if (typeof el.scrollTo === "function") {
-      el.scrollTo({ top: targetTop, behavior: "auto" });
-    } else {
-      el.scrollTop = targetTop;
-    }
+    applyProgrammaticScroll(el, targetTop);
   }, [hourHeightPx, scrollToHour]);
 
   useEffect(() => {
@@ -211,18 +369,254 @@ export function TimeGrid({
     onToggleAllDayExpanded?.(next);
   };
 
-  const todayColIndex = useMemo(() => {
-    if (!Number.isFinite(effectiveNowMs)) return -1;
-    return range.days.findIndex(
-      (day) => effectiveNowMs >= day.dayStartMs && effectiveNowMs < day.nextDayStartMs
-    );
-  }, [effectiveNowMs, range.days]);
+  const { todayColIndex, currentTimeTopPx } = useMemo(
+    () => resolveCurrentTimeTopPx(range, effectiveNowMs, hourHeightPx),
+    [effectiveNowMs, hourHeightPx, range]
+  );
 
-  const currentTimeTopPx = useMemo(() => {
-    if (todayColIndex === -1 || !Number.isFinite(effectiveNowMs)) return null;
-    const minutes = isoToWallClockMinutes(effectiveNowMs, range.timeZone);
-    return (minutes / 60) * hourHeightPx;
-  }, [effectiveNowMs, hourHeightPx, range.timeZone, todayColIndex]);
+  const bannerStripHeightPx =
+    visibleTrackLimit > 0
+      ? visibleTrackLimit * BANNER_ROW_HEIGHT_PX +
+        8 +
+        (bannerLayout.trackCount > ALL_DAY_COLLAPSE_THRESHOLD ? 22 : 0)
+      : 0;
+  const fallbackStickyHeaderPx = DEFAULT_STICKY_DAY_HEADER_HEIGHT_PX + bannerStripHeightPx;
+
+  const latestScrollContextRef = useRef({
+    currentTimeTopPx,
+    hourHeightPx,
+    totalGridHeightPx,
+    fallbackStickyHeaderPx,
+    scrollToHour,
+  });
+  latestScrollContextRef.current = {
+    currentTimeTopPx,
+    hourHeightPx,
+    totalGridHeightPx,
+    fallbackStickyHeaderPx,
+    scrollToHour,
+  };
+
+  // Automatic initial scroll to current time (including post-SSR timezone hydration)
+  // and passive follow when all-day banners hydrate or the live clock advances past the viewport edge.
+  useEffect(() => {
+    if (scrollToHour !== undefined) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    if (currentTimeTopPx !== null) {
+      const stickyHeaderPx = measureStickyHeaderHeightPx(
+        el,
+        columnsWrapperRef.current,
+        fallbackStickyHeaderPx
+      );
+
+      if (!hasAutoScrolledToNowRef.current) {
+        hasAutoScrolledToNowRef.current = true;
+        hadNonZeroViewportRef.current = el.clientHeight > 0;
+        userHasManuallyScrolledRef.current = false;
+        applyProgrammaticScroll(
+          el,
+          computeCurrentTimeScrollTop({
+            currentTimeTopPx,
+            hourHeightPx,
+            totalGridHeightPx,
+            clientHeightPx: el.clientHeight,
+            stickyHeaderHeightPx: stickyHeaderPx,
+          })
+        );
+        return;
+      }
+
+      if (
+        activeDrag === null &&
+        (!userHasManuallyScrolledRef.current || wasCurrentTimeInViewRef.current)
+      ) {
+        const inView = isCurrentTimeLineInView({
+          currentTimeTopPx,
+          scrollTopPx: el.scrollTop,
+          hourHeightPx,
+          totalGridHeightPx,
+          clientHeightPx: el.clientHeight,
+          stickyHeaderHeightPx: stickyHeaderPx,
+        });
+        if (!inView) {
+          applyProgrammaticScroll(
+            el,
+            computeCurrentTimeScrollTop({
+              currentTimeTopPx,
+              hourHeightPx,
+              totalGridHeightPx,
+              clientHeightPx: el.clientHeight,
+              stickyHeaderHeightPx: stickyHeaderPx,
+            })
+          );
+        }
+      }
+      return;
+    }
+
+    if (!hasAutoScrolledToNowRef.current && !hasAppliedFallbackScrollRef.current) {
+      hasAppliedFallbackScrollRef.current = true;
+      const fallbackTop = Math.max(0, (DEFAULT_FALLBACK_SCROLL_HOUR - 0.5) * hourHeightPx);
+      applyProgrammaticScroll(el, fallbackTop);
+      wasCurrentTimeInViewRef.current = false;
+    }
+  }, [
+    activeDrag,
+    currentTimeTopPx,
+    fallbackStickyHeaderPx,
+    hourHeightPx,
+    scrollToHour,
+    totalGridHeightPx,
+  ]);
+
+  // Re-align when the scroll container finishes initial layout (clientHeight 0 -> >0) or resizes smaller.
+  useEffect(() => {
+    if (scrollToHour !== undefined) return;
+    const el = scrollContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+
+    const observer = new ResizeObserver(() => {
+      if (el.clientHeight <= 0) return;
+      const ctx = latestScrollContextRef.current;
+      if (ctx.scrollToHour !== undefined || ctx.currentTimeTopPx === null) return;
+
+      const stickyHeaderPx = measureStickyHeaderHeightPx(
+        el,
+        columnsWrapperRef.current,
+        ctx.fallbackStickyHeaderPx
+      );
+
+      if (!hadNonZeroViewportRef.current && !userHasManuallyScrolledRef.current) {
+        hadNonZeroViewportRef.current = true;
+        applyProgrammaticScroll(
+          el,
+          computeCurrentTimeScrollTop({
+            currentTimeTopPx: ctx.currentTimeTopPx,
+            hourHeightPx: ctx.hourHeightPx,
+            totalGridHeightPx: ctx.totalGridHeightPx,
+            clientHeightPx: el.clientHeight,
+            stickyHeaderHeightPx: stickyHeaderPx,
+          })
+        );
+        return;
+      }
+
+      if (!userHasManuallyScrolledRef.current || wasCurrentTimeInViewRef.current) {
+        const inView = isCurrentTimeLineInView({
+          currentTimeTopPx: ctx.currentTimeTopPx,
+          scrollTopPx: el.scrollTop,
+          hourHeightPx: ctx.hourHeightPx,
+          totalGridHeightPx: ctx.totalGridHeightPx,
+          clientHeightPx: el.clientHeight,
+          stickyHeaderHeightPx: stickyHeaderPx,
+        });
+        if (!inView) {
+          applyProgrammaticScroll(
+            el,
+            computeCurrentTimeScrollTop({
+              currentTimeTopPx: ctx.currentTimeTopPx,
+              hourHeightPx: ctx.hourHeightPx,
+              totalGridHeightPx: ctx.totalGridHeightPx,
+              clientHeightPx: el.clientHeight,
+              stickyHeaderHeightPx: stickyHeaderPx,
+            })
+          );
+        }
+      }
+    });
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollToHour]);
+
+  // Respond to explicit Today / app-open / tab-visible / window-focus scroll requests,
+  // refreshing `liveNowMs` immediately so background-throttled timers never use a stale clock.
+  useEffect(() => {
+    if (!scrollCurrentTimeRequest || scrollToHour !== undefined) return;
+    if (scrollCurrentTimeRequest.seq === lastHandledRequestSeqRef.current) return;
+    lastHandledRequestSeqRef.current = scrollCurrentTimeRequest.seq;
+
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const freshNowMs = nowIso ? Date.parse(nowIso) : Date.now();
+    if (!nowIso && Number.isFinite(freshNowMs)) {
+      setLiveNowMs(freshNowMs);
+    }
+
+    const { currentTimeTopPx: freshTopPx } = resolveCurrentTimeTopPx(
+      range,
+      freshNowMs,
+      hourHeightPx
+    );
+    if (freshTopPx === null) return;
+
+    const stickyHeaderPx = measureStickyHeaderHeightPx(
+      el,
+      columnsWrapperRef.current,
+      fallbackStickyHeaderPx
+    );
+    const alreadyInView = isCurrentTimeLineInView({
+      currentTimeTopPx: freshTopPx,
+      scrollTopPx: el.scrollTop,
+      hourHeightPx,
+      totalGridHeightPx,
+      clientHeightPx: el.clientHeight,
+      stickyHeaderHeightPx: stickyHeaderPx,
+    });
+
+    if (scrollCurrentTimeRequest.mode === "center" || !alreadyInView) {
+      hasAutoScrolledToNowRef.current = true;
+      hadNonZeroViewportRef.current = el.clientHeight > 0;
+      userHasManuallyScrolledRef.current = false;
+      applyProgrammaticScroll(
+        el,
+        computeCurrentTimeScrollTop({
+          currentTimeTopPx: freshTopPx,
+          hourHeightPx,
+          totalGridHeightPx,
+          clientHeightPx: el.clientHeight,
+          stickyHeaderHeightPx: stickyHeaderPx,
+        })
+      );
+    }
+  }, [
+    fallbackStickyHeaderPx,
+    hourHeightPx,
+    nowIso,
+    range,
+    scrollCurrentTimeRequest,
+    scrollToHour,
+    totalGridHeightPx,
+  ]);
+
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const programmaticTop = lastProgrammaticScrollTopRef.current;
+    if (programmaticTop !== null && Math.abs(el.scrollTop - programmaticTop) <= 2) {
+      lastProgrammaticScrollTopRef.current = null;
+    } else {
+      userHasManuallyScrolledRef.current = true;
+    }
+
+    if (currentTimeTopPx !== null && el.clientHeight > 0) {
+      const stickyHeaderPx = measureStickyHeaderHeightPx(
+        el,
+        columnsWrapperRef.current,
+        fallbackStickyHeaderPx
+      );
+      wasCurrentTimeInViewRef.current = isCurrentTimeLineInView({
+        currentTimeTopPx,
+        scrollTopPx: el.scrollTop,
+        hourHeightPx,
+        totalGridHeightPx,
+        clientHeightPx: el.clientHeight,
+        stickyHeaderHeightPx: stickyHeaderPx,
+      });
+    }
+  };
 
   const primaryTzLabel = getTimeZoneShortName(range.timeZone, range.rangeStartMs);
   const referenceDateKey = range.days[0]?.dateKey ?? range.anchorDateKey;
@@ -397,15 +791,11 @@ export function TimeGrid({
     );
   };
 
-  const bannerStripHeightPx =
-    visibleTrackLimit > 0
-      ? visibleTrackLimit * BANNER_ROW_HEIGHT_PX + 8 + (bannerLayout.trackCount > ALL_DAY_COLLAPSE_THRESHOLD ? 22 : 0)
-      : 0;
-
   return (
     <div
       data-view-mode={range.mode}
       ref={scrollContainerRef}
+      onScroll={handleScroll}
       className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-[#0b0d12] text-gray-100"
     >
       {/* Shared 2-column CSS Grid guarantees pixel-aligned columns across sticky headers, all-day strip, and 24h body */}

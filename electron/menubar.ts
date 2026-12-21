@@ -51,6 +51,7 @@ export interface DavecalDesktopBridge {
   retryAuth(): Promise<{ ok: boolean; error?: string }>;
   onFocusEvent(cb: (eventId: string) => void): () => void;
   onRefreshRequested(cb: () => void): () => void;
+  onWindowShown?(cb: () => void): () => void;
 }
 
 export interface TrayAgendaItem {

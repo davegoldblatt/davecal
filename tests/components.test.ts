@@ -3,8 +3,18 @@ import assert from "node:assert/strict";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AccountRecord, MergedCalendarEvent } from "../src/types/calendar";
-import { sanitizeExternalUrl, tokenizeSafeDescription } from "../src/client/layout";
-import { CalendarGrid } from "../src/components/grid";
+import {
+  DEFAULT_HOUR_HEIGHT_PX,
+  buildDateRange,
+  sanitizeExternalUrl,
+  tokenizeSafeDescription,
+} from "../src/client/layout";
+import {
+  CalendarGrid,
+  computeCurrentTimeScrollTop,
+  isCurrentTimeLineInView,
+  resolveCurrentTimeTopPx,
+} from "../src/components/grid";
 import {
   EventPopover,
   dispatchPopoverKeyAction,
@@ -429,4 +439,136 @@ test("CalendarGrid renders Day, N-Day, Week, and Month views with status styling
   assert.match(monthHtml, /data-view-mode="month"/);
   assert.match(monthHtml, /data-month-week="5"/); // 0..5 -> 6 rows
   assert.match(monthHtml, /data-month-overflow="2026-08-15"/);
+});
+
+test("TimeGrid current-time scroll helpers keep evening, early-morning, and all-day-header lines in view", () => {
+  const hourHeightPx = DEFAULT_HOUR_HEIGHT_PX; // 56px/hr -> 1344px total 24h body
+  const totalGridHeightPx = 24 * hourHeightPx;
+  const range = buildDateRange({
+    mode: "week",
+    anchorDate: "2026-12-20",
+    todayKey: "2026-12-20",
+    timeZone: "America/Los_Angeles",
+  });
+
+  // 9:00 PM PST on 2026-12-20 -> 2026-12-21T05:00:00.000Z
+  const ninePmMs = Date.parse("2026-12-21T05:00:00.000Z");
+  const resolvedNinePm = resolveCurrentTimeTopPx(range, ninePmMs, hourHeightPx);
+  assert.equal(resolvedNinePm.todayColIndex, 0);
+  assert.equal(resolvedNinePm.currentTimeTopPx, 21 * hourHeightPx);
+
+  const clientHeightPx = 700;
+  const stickyHeaderHeightPx = 100; // Day header + multi-track all-day banners -> 600px visible body
+  const legacyEightAmScrollTop = (8 - 0.5) * hourHeightPx; // 420px (7:30 AM)
+
+  assert.equal(
+    isCurrentTimeLineInView({
+      currentTimeTopPx: resolvedNinePm.currentTimeTopPx!,
+      scrollTopPx: legacyEightAmScrollTop,
+      hourHeightPx,
+      totalGridHeightPx,
+      clientHeightPx,
+      stickyHeaderHeightPx,
+    }),
+    false,
+    "legacy 8 AM scroll leaves 9:00 PM line completely below the viewport"
+  );
+
+  const ninePmTargetScrollTop = computeCurrentTimeScrollTop({
+    currentTimeTopPx: resolvedNinePm.currentTimeTopPx!,
+    hourHeightPx,
+    totalGridHeightPx,
+    clientHeightPx,
+    stickyHeaderHeightPx,
+  });
+  assert.equal(ninePmTargetScrollTop, 744); // Clamped to maxScrollTop (1344 - 600)
+  assert.equal(
+    isCurrentTimeLineInView({
+      currentTimeTopPx: resolvedNinePm.currentTimeTopPx!,
+      scrollTopPx: ninePmTargetScrollTop,
+      hourHeightPx,
+      totalGridHeightPx,
+      clientHeightPx,
+      stickyHeaderHeightPx,
+    }),
+    true,
+    "computed evening scrollTop brings 9:00 PM line comfortably into view"
+  );
+
+  // Early morning (12:10 AM) clamps cleanly to scrollTop=0 and reports as in view.
+  const twelveTenAmTopPx = (10 / 60) * hourHeightPx;
+  const earlyScrollTop = computeCurrentTimeScrollTop({
+    currentTimeTopPx: twelveTenAmTopPx,
+    hourHeightPx,
+    totalGridHeightPx,
+    clientHeightPx,
+    stickyHeaderHeightPx,
+  });
+  assert.equal(earlyScrollTop, 0);
+  assert.equal(
+    isCurrentTimeLineInView({
+      currentTimeTopPx: twelveTenAmTopPx,
+      scrollTopPx: earlyScrollTop,
+      hourHeightPx,
+      totalGridHeightPx,
+      clientHeightPx,
+      stickyHeaderHeightPx,
+    }),
+    true
+  );
+
+  // Late night (11:55 PM) stays visible right above midnight when scrolled to maxScrollTop.
+  const elevenFiftyFivePmTopPx = ((23 * 60 + 55) / 60) * hourHeightPx;
+  const lateScrollTop = computeCurrentTimeScrollTop({
+    currentTimeTopPx: elevenFiftyFivePmTopPx,
+    hourHeightPx,
+    totalGridHeightPx,
+    clientHeightPx,
+    stickyHeaderHeightPx,
+  });
+  assert.equal(lateScrollTop, 744);
+  assert.equal(
+    isCurrentTimeLineInView({
+      currentTimeTopPx: elevenFiftyFivePmTopPx,
+      scrollTopPx: lateScrollTop,
+      hourHeightPx,
+      totalGridHeightPx,
+      clientHeightPx,
+      stickyHeaderHeightPx,
+    }),
+    true
+  );
+
+  // Midday (2:00 PM) places the line ~38% down the unobscured body below the sticky header.
+  const twoPmTopPx = 14 * hourHeightPx; // 784px
+  const twoPmScrollTop = computeCurrentTimeScrollTop({
+    currentTimeTopPx: twoPmTopPx,
+    hourHeightPx,
+    totalGridHeightPx,
+    clientHeightPx,
+    stickyHeaderHeightPx,
+  });
+  assert.equal(twoPmScrollTop, Math.round(twoPmTopPx - 600 * 0.38)); // 556px
+  assert.equal(
+    isCurrentTimeLineInView({
+      currentTimeTopPx: twoPmTopPx,
+      scrollTopPx: twoPmScrollTop,
+      hourHeightPx,
+      totalGridHeightPx,
+      clientHeightPx,
+      stickyHeaderHeightPx,
+    }),
+    true
+  );
+
+  // Viewing a future week outside `nowMs` returns null currentTimeTopPx.
+  const futureWeekRange = buildDateRange({
+    mode: "week",
+    anchorDate: "2027-01-10",
+    todayKey: "2026-12-20",
+    timeZone: "America/Los_Angeles",
+  });
+  const futureResolved = resolveCurrentTimeTopPx(futureWeekRange, ninePmMs, hourHeightPx);
+  assert.equal(futureResolved.todayColIndex, -1);
+  assert.equal(futureResolved.currentTimeTopPx, null);
 });
