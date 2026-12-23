@@ -22,9 +22,18 @@ import {
   type EventDragDropPayload,
   type EventDragStartCheckResult,
   buildDateRange,
+  detectConferenceProvider,
   formatDateKeyInTimeZone,
   getDefaultTimeZone,
+  normalizeHttpsConferenceUrl,
 } from "../client/layout";
+import {
+  DEFAULT_VIDEO_CALL_PREFERENCES,
+  loadVideoCallPreferences,
+  saveVideoCallPreferences,
+  upsertVideoCallPreset,
+  type VideoCallPreferences,
+} from "../client/video";
 import {
   openExternalMeetingUrl,
   useVimcalKeyboard,
@@ -59,10 +68,12 @@ import {
   resolveEventDragTarget,
   resolveSurvivingSelectionMergeKey,
   resolveTargetParticipationFailClosed,
+  setEditFormVideoCallMode,
   shouldAdvanceHorizonOnDayRollover,
   shouldScrollCurrentTimeOnAppView,
   shouldTriggerIdleBuildReload,
   toggleEditFormAllDay,
+  updateEditFormCustomConferenceUrl,
   updateEditFormEndLocal,
   updateEditFormStartLocal,
   validateEventDragCommit,
@@ -337,6 +348,9 @@ export function DavecalWorkspace() {
   const [tzPickerOpen, setTzPickerOpen] = useState<boolean>(false);
 
   const [editModal, setEditModal] = useState<EditEventFormState | null>(null);
+  const [editVideoPrefs, setEditVideoPrefs] = useState<VideoCallPreferences>(
+    DEFAULT_VIDEO_CALL_PREFERENCES,
+  );
   const [editSubmitting, setEditSubmitting] = useState<boolean>(false);
   const [editAttendeeHighlight, setEditAttendeeHighlight] = useState<number>(0);
   const [editDismissedAttendeeQuery, setEditDismissedAttendeeQuery] = useState<string | null>(null);
@@ -931,7 +945,14 @@ export function DavecalWorkspace() {
       description: null,
       location: ghostDraft.location,
       htmlLink: null,
-      conferenceUrl: ghostDraft.createMeetLink ? "https://meet.google.com/new" : null,
+      conferenceUrl:
+        ghostDraft.videoCallMode === "google_meet"
+          ? "https://meet.google.com/new"
+          : ghostDraft.videoCallMode === "custom_url" && ghostDraft.customConferenceUrl
+            ? ghostDraft.customConferenceUrl
+            : ghostDraft.createMeetLink
+              ? "https://meet.google.com/new"
+              : null,
       startIso: ghostDraft.startIso,
       endIso: ghostDraft.endIso,
       isAllDay: ghostDraft.isAllDay,
@@ -1042,9 +1063,16 @@ export function DavecalWorkspace() {
         status: "confirmed",
         title: request.title,
         description: request.description ?? null,
-        location: request.location ?? null,
+        location:
+          request.location ??
+          (request.videoCallMode === "custom_url" && request.customConferenceUrl
+            ? request.customConferenceUrl
+            : null),
         htmlLink: null,
-        conferenceUrl: null,
+        conferenceUrl:
+          request.videoCallMode === "custom_url" && request.customConferenceUrl
+            ? request.customConferenceUrl
+            : null,
         startIso: request.startIso,
         endIso: request.endIso,
         isAllDay: Boolean(request.isAllDay),
@@ -1249,6 +1277,7 @@ export function DavecalWorkspace() {
         return;
       }
       closeTransientDialogs();
+      setEditVideoPrefs(loadVideoCallPreferences());
       setEditAttendeeHighlight(0);
       setEditDismissedAttendeeQuery(null);
       setEditModal(formState);
@@ -1340,6 +1369,12 @@ export function DavecalWorkspace() {
             diff.payload.description !== undefined
               ? diff.payload.description || null
               : base.description,
+          conferenceUrl:
+            diff.payload.videoCallMode === "none"
+              ? null
+              : diff.payload.videoCallMode === "custom_url"
+                ? (diff.payload.customConferenceUrl ?? null)
+                : base.conferenceUrl,
           attendees:
             diff.payload.attendeeEmails !== undefined
               ? buildOptimisticEditedAttendees(
@@ -3152,6 +3187,219 @@ export function DavecalWorkspace() {
                       </button>
                     ))}
                   </div>
+                ) : null}
+              </div>
+
+              <div data-testid="edit-event-video-section">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-[var(--dc-panel-muted)]">
+                    Video Call
+                  </label>
+                  {editModal.videoCallMode === "custom_url" &&
+                  normalizeHttpsConferenceUrl(editModal.customConferenceUrl) ? (
+                    <span className="text-[11px] font-medium text-[var(--dc-panel-ink)]">
+                      {detectConferenceProvider(editModal.customConferenceUrl)}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="mt-1 grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      {
+                        mode: "none",
+                        label: "None",
+                        testId: "edit-video-mode-none",
+                      },
+                      {
+                        mode: "google_meet",
+                        label: "Google Meet",
+                        testId: "edit-video-mode-meet",
+                      },
+                      {
+                        mode: "custom_url",
+                        label: "Custom Link",
+                        testId: "edit-video-mode-custom",
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = editModal.videoCallMode === opt.mode;
+                    return (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        data-testid={opt.testId}
+                        aria-pressed={selected}
+                        onClick={() =>
+                          setEditModal((m) =>
+                            m ? setEditFormVideoCallMode(m, opt.mode) : m,
+                          )
+                        }
+                        className={`dc-focusable rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                          selected
+                            ? opt.mode === "none"
+                              ? "border-[var(--dc-selected-row-border)] bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                              : "border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] text-[var(--dc-slot-ink)]"
+                            : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {editModal.videoCallMode === "google_meet" ? (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] px-2.5 py-1.5 text-[11px] text-[var(--dc-slot-ink)]">
+                    {editModal.initialVideoCallMode === "google_meet" &&
+                    editModal.initialConferenceUrl ? (
+                      <>
+                        <span className="truncate font-mono text-[11px]">
+                          {editModal.initialConferenceUrl.replace(/^https:\/\//i, "")}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (
+                                typeof navigator !== "undefined" &&
+                                navigator.clipboard?.writeText &&
+                                editModal.initialConferenceUrl
+                              ) {
+                                void navigator.clipboard
+                                  .writeText(editModal.initialConferenceUrl)
+                                  .then(() => showToast("Copied Google Meet link"))
+                                  .catch(() => {});
+                              }
+                            }}
+                            className="dc-focusable rounded border border-[var(--dc-subtle-border)] bg-[var(--dc-panel-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                          >
+                            Copy
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (editModal.initialConferenceUrl) {
+                                void handleOpenMeetingUrl(editModal.initialConferenceUrl);
+                              }
+                            }}
+                            className="dc-focusable rounded bg-[var(--dc-cta-bg)] px-2 py-0.5 text-[10px] font-semibold text-[var(--dc-cta-ink)] hover:opacity-90"
+                          >
+                            Join ↗
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <span>A new Google Meet room will be created when you save.</span>
+                    )}
+                  </div>
+                ) : null}
+
+                {editModal.videoCallMode === "custom_url" ? (
+                  <div className="mt-1.5 space-y-1.5">
+                    {editVideoPrefs.presets.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {editVideoPrefs.presets.map((preset) => {
+                          const isCurrent =
+                            editModal.customConferenceUrl.trim() === preset.url;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() =>
+                                setEditModal((m) =>
+                                  m
+                                    ? updateEditFormCustomConferenceUrl(m, preset.url)
+                                    : m,
+                                )
+                              }
+                              className={`dc-focusable rounded-md border px-2 py-0.5 text-[11px] transition ${
+                                isCurrent
+                                  ? "border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] font-medium text-[var(--dc-slot-ink)]"
+                                  : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="url"
+                        data-testid="edit-video-custom-url-input"
+                        value={editModal.customConferenceUrl}
+                        placeholder="https://zoom.us/j/... or Teams / Webex / Whereby URL"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEditModal((m) =>
+                            m ? updateEditFormCustomConferenceUrl(m, val) : m,
+                          );
+                        }}
+                        className="dc-themed-input min-w-0 flex-1 rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-3 py-1.5 text-xs text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
+                      />
+                      {normalizeHttpsConferenceUrl(editModal.customConferenceUrl) ? (
+                        <>
+                          <button
+                            type="button"
+                            title="Copy video call link"
+                            onClick={() => {
+                              const clean = normalizeHttpsConferenceUrl(
+                                editModal.customConferenceUrl,
+                              );
+                              if (
+                                clean &&
+                                typeof navigator !== "undefined" &&
+                                navigator.clipboard?.writeText
+                              ) {
+                                void navigator.clipboard
+                                  .writeText(clean)
+                                  .then(() => showToast("Copied video call link"))
+                                  .catch(() => {});
+                              }
+                            }}
+                            className="dc-focusable shrink-0 rounded-lg border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-1.5 text-[11px] text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                          >
+                            Copy
+                          </button>
+                          {!editVideoPrefs.presets.some(
+                            (p) =>
+                              p.url ===
+                              normalizeHttpsConferenceUrl(editModal.customConferenceUrl),
+                          ) ? (
+                            <button
+                              type="button"
+                              title="Save as reusable video room preset"
+                              onClick={() => {
+                                const res = upsertVideoCallPreset(editVideoPrefs, {
+                                  url: editModal.customConferenceUrl,
+                                });
+                                if (res.ok) {
+                                  setEditVideoPrefs(res.prefs);
+                                  saveVideoCallPreferences(res.prefs);
+                                  showToast(`Saved "${res.preset.label}" preset`);
+                                } else {
+                                  showToast(res.error, "error");
+                                }
+                              }}
+                              className="dc-focusable shrink-0 rounded-lg bg-[var(--dc-cta-bg)] px-2 py-1.5 text-[11px] font-medium text-[var(--dc-cta-ink)] hover:opacity-90"
+                            >
+                              Save room
+                            </button>
+                          ) : null}
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+
+                {editModal.videoCallMode === "none" &&
+                editModal.initialVideoCallMode !== "none" ? (
+                  <p className="mt-1 text-[11px] text-[var(--dc-panel-muted)]">
+                    Existing video call link will be removed when you save.
+                  </p>
                 ) : null}
               </div>
 

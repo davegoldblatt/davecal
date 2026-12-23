@@ -121,6 +121,7 @@ export const SHORTCUT_CATALOG: readonly ShortcutDefinition[] = [
     category: "Events",
     keys: ["c"],
     description: "Quick-create event",
+    note: "Opt+M or Cmd+Shift+M toggles video call inside Quick Create",
   },
   {
     id: "evt-open-edit",

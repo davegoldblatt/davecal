@@ -15,6 +15,8 @@ export type ResponseStatus = "accepted" | "declined" | "tentative" | "needsActio
 
 export type EventStatus = "confirmed" | "tentative" | "cancelled";
 
+export type VideoCallMode = "none" | "google_meet" | "custom_url";
+
 export interface AccountRecord {
   id: string;
   email: string;
@@ -158,6 +160,8 @@ export interface CreateEventRequest {
   description?: string;
   attendeeEmails?: string[];
   createMeetLink?: boolean;
+  videoCallMode?: VideoCallMode;
+  customConferenceUrl?: string;
 }
 
 export interface UpdateEventRequest {
@@ -168,6 +172,8 @@ export interface UpdateEventRequest {
   location?: string;
   description?: string;
   attendeeEmails?: string[];
+  videoCallMode?: VideoCallMode;
+  customConferenceUrl?: string;
   scope?: "single" | "following";
 }
 

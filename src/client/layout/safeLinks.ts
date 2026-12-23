@@ -11,6 +11,17 @@ export type ConferenceProvider =
   | "Zoom"
   | "Microsoft Teams"
   | "Webex"
+  | "Whereby"
+  | "Around"
+  | "Amazon Chime"
+  | "Jitsi Meet"
+  | "BlueJeans"
+  | "GoTo"
+  | "Cal.com Video"
+  | "Daily"
+  | "Riverside"
+  | "Tuple"
+  | "Slack Huddle"
   | "Video Call";
 
 const SAFE_URL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
@@ -56,24 +67,96 @@ export function sanitizeExternalUrl(raw: string | null | undefined): string | nu
 }
 
 /**
+ * Validates and normalizes an external HTTPS conference/video call URL.
+ * Requires `https://`, no embedded credentials, and a domain hostname containing a dot.
+ */
+export function normalizeHttpsConferenceUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const cleaned = raw.replace(CONTROL_CHARS_RE, "").trim();
+  if (!cleaned || cleaned.length > 2048) return null;
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol.toLowerCase() !== "https:") return null;
+    if (parsed.username !== "" || parsed.password !== "") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes(".") || host.startsWith(".") || host.endsWith(".")) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Detects a readable video conferencing provider name from a validated conference URL.
  */
 export function detectConferenceProvider(url: string | null | undefined): ConferenceProvider {
   const safe = sanitizeExternalUrl(url);
   if (!safe) return "Video Call";
   try {
-    const host = new URL(safe).hostname.toLowerCase();
+    const parsed = new URL(safe);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
     if (host === "meet.google.com" || host.endsWith(".meet.google.com")) {
       return "Google Meet";
     }
-    if (host === "zoom.us" || host.endsWith(".zoom.us") || host === "zoom.com" || host.endsWith(".zoom.com")) {
+    if (
+      host === "zoom.us" ||
+      host.endsWith(".zoom.us") ||
+      host === "zoom.com" ||
+      host.endsWith(".zoom.com") ||
+      host.endsWith(".zoomgov.com")
+    ) {
       return "Zoom";
     }
-    if (host === "teams.microsoft.com" || host === "teams.live.com" || host.endsWith(".teams.microsoft.com")) {
+    if (
+      host === "teams.microsoft.com" ||
+      host === "teams.live.com" ||
+      host.endsWith(".teams.microsoft.com")
+    ) {
       return "Microsoft Teams";
     }
     if (host === "webex.com" || host.endsWith(".webex.com")) {
       return "Webex";
+    }
+    if (host === "whereby.com" || host.endsWith(".whereby.com")) {
+      return "Whereby";
+    }
+    if (host === "around.co" || host.endsWith(".around.co")) {
+      return "Around";
+    }
+    if (host === "chime.aws" || host.endsWith(".chime.aws")) {
+      return "Amazon Chime";
+    }
+    if (host === "meet.jit.si") {
+      return "Jitsi Meet";
+    }
+    if (host === "bluejeans.com" || host.endsWith(".bluejeans.com")) {
+      return "BlueJeans";
+    }
+    if (
+      host === "gotomeeting.com" ||
+      host.endsWith(".gotomeeting.com") ||
+      host === "goto.com" ||
+      host.endsWith(".goto.com")
+    ) {
+      return "GoTo";
+    }
+    if ((host === "cal.com" || host.endsWith(".cal.com")) && path.includes("/video")) {
+      return "Cal.com Video";
+    }
+    if (host.endsWith(".daily.co")) {
+      return "Daily";
+    }
+    if (host === "riverside.fm" || host.endsWith(".riverside.fm")) {
+      return "Riverside";
+    }
+    if (host === "tuple.app" || host.endsWith(".tuple.app")) {
+      return "Tuple";
+    }
+    if (host === "app.slack.com" && path.startsWith("/huddle")) {
+      return "Slack Huddle";
     }
     return "Video Call";
   } catch {

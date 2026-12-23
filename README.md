@@ -41,7 +41,7 @@ If you have a personal Gmail and one or two work Google Workspace accounts, seei
 | `j` / `k` | Cycle through visible events |
 | `t` | Jump to today |
 | `d` / `w` / `m` / `2`–`7` | Switch between Day, Week, Month, and 2–7 day views |
-| `c` | Quick-create with natural language (`"Coffee with alex@example.com Thu 2pm 45m"`) |
+| `c` | Quick-create with natural language (`"Coffee with alex@example.com Thu 2pm 45m"`), plus Google Meet / Zoom / Teams / custom video call options (`Opt+M` or `Cmd+Shift+M`) |
 | `e` / `Backspace` | Edit or delete selected event |
 | `y` / `n` / `m` (on event) | RSVP Yes / No / Maybe |
 | `s` or `/` | Instant local search |

@@ -202,16 +202,64 @@ function isRecognizedMeetingUrl(parsed: URL): boolean {
     );
   }
 
-  if (host === "zoom.us" || host.endsWith(".zoom.us") || host.endsWith(".zoomgov.com")) {
-    return /^\/(?:j|w|wc|my|s)\/[^/?#]+/i.test(pathname);
+  if (
+    host === "zoom.us" ||
+    host.endsWith(".zoom.us") ||
+    host === "zoom.com" ||
+    host.endsWith(".zoom.com") ||
+    host.endsWith(".zoomgov.com")
+  ) {
+    return /^\/(?:j|w|wc|my|s)\/[^?#]+/i.test(pathname);
   }
 
-  if (host === "teams.microsoft.com" || host === "teams.live.com") {
+  if (
+    host === "teams.microsoft.com" ||
+    host.endsWith(".teams.microsoft.com") ||
+    host === "teams.live.com"
+  ) {
     return /^\/(?:l\/meetup-join|meet)\/[^?#]+/i.test(pathname);
   }
 
-  if (host.endsWith(".webex.com")) {
+  if (host === "webex.com" || host.endsWith(".webex.com")) {
     return /^\/(?:meet|join|m|wbxmjs)\/[^?#]+/i.test(pathname);
+  }
+
+  if (
+    host === "whereby.com" ||
+    host.endsWith(".whereby.com") ||
+    host === "around.co" ||
+    host.endsWith(".around.co") ||
+    host === "chime.aws" ||
+    host.endsWith(".chime.aws") ||
+    host === "meet.jit.si" ||
+    host === "bluejeans.com" ||
+    host.endsWith(".bluejeans.com") ||
+    host.endsWith(".daily.co") ||
+    host === "tuple.app" ||
+    host.endsWith(".tuple.app")
+  ) {
+    return /^\/[^?#]+/i.test(pathname);
+  }
+
+  if (
+    host === "gotomeeting.com" ||
+    host.endsWith(".gotomeeting.com") ||
+    host === "goto.com" ||
+    host.endsWith(".goto.com")
+  ) {
+    return /^\/join\/[^?#]+/i.test(pathname);
+  }
+
+  if (host === "cal.com" || host.endsWith(".cal.com")) {
+    return /^\/video\/[^?#]+/i.test(pathname);
+  }
+
+  if (host === "riverside.fm" || host.endsWith(".riverside.fm")) {
+    return /^\/studio\/[^?#]+/i.test(pathname);
+  }
+
+  if (host === "app.slack.com") {
+    return /^\/huddle\/[^?#]+/i.test(pathname);
   }
 
   return false;

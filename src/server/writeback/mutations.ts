@@ -5,11 +5,16 @@ import type {
   CreateEventRequest,
   ResponseStatus,
   UpdateEventRequest,
+  VideoCallMode,
 } from "../../types/calendar";
 import { acquireGlobalSeqLock, type DbClient, type DbExecutor } from "../db/client";
 import { getCommittedWatermark, mapEventRow } from "../db/queries";
 import { GoogleApiError, type GoogleEventAttendee, type GoogleEventItem } from "../google/calendar-api";
-import { extractConferenceUrl } from "../google/conference";
+import {
+  DAVECAL_CONFERENCE_URL_PROP,
+  extractConferenceUrl,
+  normalizeCustomConferenceUrl,
+} from "../google/conference";
 import { zonedDateMidnightToUtcIso } from "../google/timezone";
 import {
   SYNC_FORWARD_HORIZON_MS,
@@ -217,8 +222,75 @@ function normalizeEmailList(emails: string[] | undefined): string[] | undefined 
   return out;
 }
 
+interface ResolvedCreateVideoCall {
+  mode: VideoCallMode;
+  customUrl: string | null;
+}
+
+function resolveCreateVideoCall(req: CreateEventRequest): ResolvedCreateVideoCall {
+  if (req.videoCallMode === "custom_url") {
+    const normalized = normalizeCustomConferenceUrl(req.customConferenceUrl);
+    if (!normalized) {
+      throw new WritebackError(
+        400,
+        "INVALID_CONFERENCE_URL",
+        "Enter a valid https:// video call link",
+      );
+    }
+    return { mode: "custom_url", customUrl: normalized };
+  }
+  if (
+    req.videoCallMode === "google_meet" ||
+    (req.videoCallMode === undefined && Boolean(req.createMeetLink))
+  ) {
+    return { mode: "google_meet", customUrl: null };
+  }
+  return { mode: "none", customUrl: null };
+}
+
+function appendVideoCallLineToDescription(
+  description: string | null | undefined,
+  customUrl: string,
+): string {
+  const existing = description ?? "";
+  if (existing.includes(customUrl)) {
+    return existing;
+  }
+  const trimmed = existing.trim();
+  return trimmed ? `${trimmed}\n\nVideo call: ${customUrl}` : `Video call: ${customUrl}`;
+}
+
+function stripPriorConferenceUrlFromDescription(
+  description: string | null | undefined,
+  priorUrl: string | null | undefined,
+): string | null | undefined {
+  if (description === undefined || description === null || !priorUrl) {
+    return description;
+  }
+  const trimmedUrl = priorUrl.trim();
+  if (!trimmedUrl || !description.includes(trimmedUrl)) {
+    return description;
+  }
+  const escaped = trimmedUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const labeledLineRe = new RegExp(
+    `(?:^|\\r?\\n)\\s*Video call:\\s*${escaped}\\s*(?=\\r?\\n|$)`,
+    "gi",
+  );
+  let next = description.replace(labeledLineRe, "");
+  if (next === description) {
+    const standaloneLineRe = new RegExp(
+      `(?:^|\\r?\\n)\\s*${escaped}\\s*(?=\\r?\\n|$)`,
+      "g",
+    );
+    next = description.replace(standaloneLineRe, "");
+  }
+  next = next.replace(/\n{3,}/g, "\n\n").trim();
+  return next;
+}
+
 function computeCreateFingerprint(req: CreateEventRequest, timeZone: string): string {
   const isAllDay = Boolean(req.isAllDay);
+  const video = resolveCreateVideoCall(req);
   const timing = buildGoogleTimingFields({
     startIso: req.startIso,
     endIso: req.endIso,
@@ -235,7 +307,8 @@ function computeCreateFingerprint(req: CreateEventRequest, timeZone: string): st
     location: req.location?.trim() || null,
     description: req.description ?? null,
     attendeeEmails: (normalizeEmailList(req.attendeeEmails) ?? []).slice().sort(),
-    createMeetLink: Boolean(req.createMeetLink),
+    createMeetLink: video.mode === "google_meet",
+    ...(video.mode === "custom_url" ? { customConferenceUrl: video.customUrl } : {}),
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
 }
@@ -1023,6 +1096,7 @@ export async function createCalendarEvent(
     timeZone,
   });
   const attendeeEmails = normalizeEmailList(request.attendeeEmails);
+  const video = resolveCreateVideoCall(request);
   const idempotencyKey = options.idempotencyKey?.trim() || null;
   const reqFingerprint = computeCreateFingerprint(request, timeZone);
   const deterministicId = idempotencyKey
@@ -1032,12 +1106,27 @@ export async function createCalendarEvent(
       )
     : undefined;
 
+  const trimmedLocation = request.location?.trim() || null;
+  const effectiveCreateLocation =
+    video.mode === "custom_url" && video.customUrl && !trimmedLocation
+      ? video.customUrl
+      : trimmedLocation;
+  const effectiveCreateDescription =
+    video.mode === "custom_url" &&
+    video.customUrl &&
+    trimmedLocation &&
+    trimmedLocation !== video.customUrl
+      ? appendVideoCallLineToDescription(request.description, video.customUrl)
+      : request.description;
+
   const insertPayload: GoogleEventWritePayload = {
     ...(deterministicId ? { id: deterministicId } : {}),
     summary: request.title.trim(),
     ...timing,
-    ...(request.location?.trim() ? { location: request.location.trim() } : {}),
-    ...(request.description !== undefined ? { description: request.description } : {}),
+    ...(effectiveCreateLocation ? { location: effectiveCreateLocation } : {}),
+    ...(effectiveCreateDescription !== undefined
+      ? { description: effectiveCreateDescription }
+      : {}),
     ...(attendeeEmails !== undefined
       ? { attendees: buildAttendeesFromEmails(attendeeEmails) }
       : {}),
@@ -1045,8 +1134,15 @@ export async function createCalendarEvent(
       private: {
         davecalReqHash: reqFingerprint,
       },
+      ...(video.mode === "custom_url" && video.customUrl
+        ? {
+            shared: {
+              [DAVECAL_CONFERENCE_URL_PROP]: video.customUrl,
+            },
+          }
+        : {}),
     },
-    ...(request.createMeetLink
+    ...(video.mode === "google_meet"
       ? {
           conferenceData: {
             createRequest: {
@@ -1074,7 +1170,7 @@ export async function createCalendarEvent(
       async (accessToken, fetchFn) => {
         try {
           return await insertGoogleEvent(accessToken, target.google_calendar_id, insertPayload, {
-            conferenceDataVersion: request.createMeetLink ? 1 : 0,
+            conferenceDataVersion: video.mode === "google_meet" ? 1 : 0,
             fetchFn,
           });
         } catch (err) {
@@ -1093,20 +1189,20 @@ export async function createCalendarEvent(
             }
 
             // User deliberately edited draft fields before retrying: apply full updated payload,
-            // including explicit attendee removals (attendees: []) and Meet removal (conferenceData: null).
-            const existingHasMeet = Boolean(
-              existing.conferenceData || existing.hangoutLink || extractConferenceUrl(existing),
+            // including explicit attendee removals (attendees: []) and video call transitions.
+            const existingHasNativeMeet = Boolean(
+              existing.conferenceData || existing.hangoutLink,
             );
-            const wantMeet = Boolean(request.createMeetLink);
+            const wantMeet = video.mode === "google_meet";
             const patchConference =
-              wantMeet && !existingHasMeet
+              wantMeet && !existingHasNativeMeet
                 ? {
                     createRequest: {
                       requestId: `${idempotencyKey ?? deterministicId}-meet`,
                       conferenceSolutionKey: { type: "hangoutsMeet" as const },
                     },
                   }
-                : !wantMeet && existingHasMeet
+                : !wantMeet && existingHasNativeMeet
                   ? null
                   : undefined;
 
@@ -1119,13 +1215,18 @@ export async function createCalendarEvent(
                 timeZone,
                 clearOpposite: true,
               }),
-              location: request.location?.trim() || null,
-              description: request.description ?? null,
+              location: effectiveCreateLocation,
+              description: effectiveCreateDescription ?? null,
               attendees: buildAttendeesFromEmails(attendeeEmails ?? []),
               extendedProperties: {
                 private: {
                   ...(existing.extendedProperties?.private ?? {}),
                   davecalReqHash: reqFingerprint,
+                },
+                shared: {
+                  ...(existing.extendedProperties?.shared ?? {}),
+                  [DAVECAL_CONFERENCE_URL_PROP]:
+                    video.mode === "custom_url" && video.customUrl ? video.customUrl : "",
                 },
               },
               ...(patchConference !== undefined ? { conferenceData: patchConference } : {}),
@@ -1177,11 +1278,13 @@ export async function createCalendarEvent(
 function buildUpdatePayloadFromRequest(
   request: UpdateEventRequest,
   row: JoinedEventContextRow,
-): GoogleEventWritePayload {
+  idempotencyKey?: string | null,
+): { payload: GoogleEventWritePayload; conferenceDataVersion: 0 | 1 } {
   const effectiveIsAllDay =
     request.isAllDay !== undefined ? request.isAllDay : Boolean(row.is_all_day);
   const timeZone = row.time_zone || row.calendar_time_zone || "UTC";
   const payload: GoogleEventWritePayload = {};
+  let conferenceDataVersion: 0 | 1 = 0;
 
   if (request.title !== undefined) {
     payload.summary = request.title.trim();
@@ -1211,7 +1314,88 @@ function buildUpdatePayloadFromRequest(
     payload.end = timing.end;
   }
 
-  return payload;
+  if (request.videoCallMode !== undefined) {
+    const priorUrl = row.conference_url?.trim() || null;
+    const currentLocation =
+      payload.location !== undefined ? payload.location : (row.location?.trim() || null);
+    const currentDescription =
+      payload.description !== undefined ? payload.description : row.description;
+
+    if (request.videoCallMode === "none") {
+      payload.conferenceData = null;
+      payload.extendedProperties = {
+        shared: {
+          [DAVECAL_CONFERENCE_URL_PROP]: "",
+        },
+      };
+      if (priorUrl && currentLocation === priorUrl && request.location === undefined) {
+        payload.location = null;
+      }
+      if (priorUrl) {
+        const cleanedDesc = stripPriorConferenceUrlFromDescription(currentDescription, priorUrl);
+        if (cleanedDesc !== currentDescription) {
+          payload.description = cleanedDesc ?? "";
+        }
+      }
+      conferenceDataVersion = 1;
+    } else if (request.videoCallMode === "google_meet") {
+      const meetReqSeed = idempotencyKey?.trim() || `${row.google_event_id}-${randomUUID().slice(0, 8)}`;
+      payload.conferenceData = {
+        createRequest: {
+          requestId: `${meetReqSeed}-meet`,
+          conferenceSolutionKey: { type: "hangoutsMeet" },
+        },
+      };
+      payload.extendedProperties = {
+        shared: {
+          [DAVECAL_CONFERENCE_URL_PROP]: "",
+        },
+      };
+      if (priorUrl && !priorUrl.toLowerCase().includes("meet.google.com")) {
+        if (currentLocation === priorUrl && request.location === undefined) {
+          payload.location = null;
+        }
+        const cleanedDesc = stripPriorConferenceUrlFromDescription(currentDescription, priorUrl);
+        if (cleanedDesc !== currentDescription) {
+          payload.description = cleanedDesc ?? "";
+        }
+      }
+      conferenceDataVersion = 1;
+    } else if (request.videoCallMode === "custom_url") {
+      const customUrl = normalizeCustomConferenceUrl(request.customConferenceUrl);
+      if (!customUrl) {
+        throw new WritebackError(
+          400,
+          "INVALID_CONFERENCE_URL",
+          "Enter a valid https:// video call link",
+        );
+      }
+      payload.conferenceData = null;
+      payload.extendedProperties = {
+        shared: {
+          [DAVECAL_CONFERENCE_URL_PROP]: customUrl,
+        },
+      };
+      const strippedDesc =
+        priorUrl && priorUrl !== customUrl
+          ? stripPriorConferenceUrlFromDescription(currentDescription, priorUrl)
+          : currentDescription;
+
+      if (!currentLocation || (priorUrl && currentLocation === priorUrl && request.location === undefined)) {
+        payload.location = customUrl;
+        if (strippedDesc !== currentDescription) {
+          payload.description = strippedDesc ?? "";
+        }
+      } else if (currentLocation !== customUrl) {
+        payload.description = appendVideoCallLineToDescription(strippedDesc, customUrl);
+      } else if (strippedDesc !== currentDescription) {
+        payload.description = strippedDesc ?? "";
+      }
+      conferenceDataVersion = 1;
+    }
+  }
+
+  return { payload, conferenceDataVersion };
 }
 
 function cloneConferenceForSplit(
@@ -1286,33 +1470,124 @@ function toSafeCreateFromMasterAndPatch(
   const guestsCanSeeOtherGuests =
     instance?.guestsCanSeeOtherGuests ?? master.guestsCanSeeOtherGuests;
   const reminders = instance?.reminders ?? master.reminders;
-  const conferenceData =
+  const priorConferenceUrl =
+    row.conference_url?.trim() ||
+    (instance ? extractConferenceUrl(instance) : null) ||
+    extractConferenceUrl(master);
+  const inheritedLocation =
+    request.location !== undefined
+      ? request.location.trim() || null
+      : instance?.location !== undefined
+        ? instance.location
+        : master.location !== undefined
+          ? master.location
+          : null;
+  const inheritedDescription =
+    request.description !== undefined
+      ? request.description
+      : instance?.description !== undefined
+        ? instance.description
+        : master.description;
+
+  let resolvedLocation = inheritedLocation;
+  let resolvedDescription = inheritedDescription;
+  let conferenceData: GoogleConferencePayload | undefined =
     (instance ? cloneConferenceForSplit(instance, splitSeriesId) : undefined) ??
     cloneConferenceForSplit(master, splitSeriesId);
+  let splitExtendedProperties = instance?.extendedProperties ?? master.extendedProperties;
+
+  if (request.videoCallMode === "none") {
+    conferenceData = undefined;
+    if (priorConferenceUrl && resolvedLocation === priorConferenceUrl && request.location === undefined) {
+      resolvedLocation = null;
+    }
+    if (priorConferenceUrl) {
+      resolvedDescription =
+        stripPriorConferenceUrlFromDescription(resolvedDescription, priorConferenceUrl) ?? undefined;
+    }
+    splitExtendedProperties = {
+      ...(splitExtendedProperties ?? {}),
+      shared: {
+        ...(splitExtendedProperties?.shared ?? {}),
+        [DAVECAL_CONFERENCE_URL_PROP]: "",
+      },
+    };
+  } else if (request.videoCallMode === "google_meet") {
+    if (!conferenceData) {
+      conferenceData = {
+        createRequest: {
+          requestId: `${splitSeriesId}-meet`,
+          conferenceSolutionKey: { type: "hangoutsMeet" },
+        },
+      };
+    }
+    if (
+      priorConferenceUrl &&
+      !priorConferenceUrl.toLowerCase().includes("meet.google.com")
+    ) {
+      if (resolvedLocation === priorConferenceUrl && request.location === undefined) {
+        resolvedLocation = null;
+      }
+      resolvedDescription =
+        stripPriorConferenceUrlFromDescription(resolvedDescription, priorConferenceUrl) ?? undefined;
+    }
+    splitExtendedProperties = {
+      ...(splitExtendedProperties ?? {}),
+      shared: {
+        ...(splitExtendedProperties?.shared ?? {}),
+        [DAVECAL_CONFERENCE_URL_PROP]: "",
+      },
+    };
+  } else if (request.videoCallMode === "custom_url") {
+    const customUrl = normalizeCustomConferenceUrl(request.customConferenceUrl);
+    if (!customUrl) {
+      throw new WritebackError(
+        400,
+        "INVALID_CONFERENCE_URL",
+        "Enter a valid https:// video call link",
+      );
+    }
+    conferenceData = undefined;
+    const stripped =
+      priorConferenceUrl && priorConferenceUrl !== customUrl
+        ? stripPriorConferenceUrlFromDescription(resolvedDescription, priorConferenceUrl)
+        : resolvedDescription;
+    if (
+      !resolvedLocation ||
+      (priorConferenceUrl && resolvedLocation === priorConferenceUrl && request.location === undefined)
+    ) {
+      resolvedLocation = customUrl;
+      resolvedDescription = stripped ?? undefined;
+    } else if (resolvedLocation !== customUrl) {
+      resolvedDescription = appendVideoCallLineToDescription(stripped, customUrl);
+    } else {
+      resolvedDescription = stripped ?? undefined;
+    }
+    splitExtendedProperties = {
+      ...(splitExtendedProperties ?? {}),
+      shared: {
+        ...(splitExtendedProperties?.shared ?? {}),
+        [DAVECAL_CONFERENCE_URL_PROP]: customUrl,
+      },
+    };
+  }
 
   return {
     id: splitSeriesId,
     summary: (request.title ?? instance?.summary ?? master.summary ?? row.title).trim(),
-    ...(request.location !== undefined
-      ? { location: request.location.trim() || null }
-      : instance?.location !== undefined
-        ? { location: instance.location }
-        : master.location !== undefined
-          ? { location: master.location }
-          : {}),
-    ...(request.description !== undefined
-      ? { description: request.description }
-      : instance?.description !== undefined
-        ? { description: instance.description }
-        : master.description !== undefined
-          ? { description: master.description }
-          : {}),
+    ...(resolvedLocation !== null && resolvedLocation !== undefined
+      ? { location: resolvedLocation }
+      : request.location !== undefined
+        ? { location: null }
+        : {}),
+    ...(resolvedDescription !== undefined ? { description: resolvedDescription } : {}),
     ...(visibility !== undefined ? { visibility } : {}),
     ...(transparency !== undefined ? { transparency } : {}),
     ...(guestsCanInviteOthers !== undefined ? { guestsCanInviteOthers } : {}),
     ...(guestsCanModify !== undefined ? { guestsCanModify } : {}),
     ...(guestsCanSeeOtherGuests !== undefined ? { guestsCanSeeOtherGuests } : {}),
     ...(reminders !== undefined ? { reminders } : {}),
+    ...(splitExtendedProperties !== undefined ? { extendedProperties: splitExtendedProperties } : {}),
     ...(conferenceData !== undefined ? { conferenceData } : {}),
     ...timing,
     ...(attendees ? { attendees } : {}),
@@ -1429,7 +1704,11 @@ export async function updateCalendarEvent(
       throw new WritebackError(404, "EVENT_NOT_FOUND", `Event ${eventId} not found`);
     }
     const duplicateSiblings = await findWritableDuplicateAppointments(db, row);
-    const patchPayload = buildUpdatePayloadFromRequest(request, row);
+    const { payload: patchPayload, conferenceDataVersion } = buildUpdatePayloadFromRequest(
+      request,
+      row,
+      options.idempotencyKey,
+    );
     let updatedItem: GoogleEventWithRecurrence;
     try {
       updatedItem = await withAccountGoogleToken(
@@ -1444,6 +1723,7 @@ export async function updateCalendarEvent(
         (accessToken, fetchFn) =>
           patchGoogleEvent(accessToken, row.google_calendar_id, row.google_event_id, patchPayload, {
             ifMatch,
+            conferenceDataVersion,
             fetchFn,
           }),
       );
@@ -1479,7 +1759,12 @@ export async function updateCalendarEvent(
     const duplicateUpdated: CalendarEventRecord[] = [];
     for (const dup of duplicateSiblings) {
       try {
-        const dupPayload = buildUpdatePayloadFromRequest({ ...request, scope: "single" }, dup);
+        const { payload: dupPayload, conferenceDataVersion: dupConfVer } =
+          buildUpdatePayloadFromRequest(
+            { ...request, scope: "single" },
+            dup,
+            options.idempotencyKey ? `${options.idempotencyKey}-${dup.id}` : undefined,
+          );
         const dupGoogleItem = await withAccountGoogleToken(
           {
             db,
@@ -1492,6 +1777,7 @@ export async function updateCalendarEvent(
           (accessToken, fetchFn) =>
             patchGoogleEvent(accessToken, dup.google_calendar_id, dup.google_event_id, dupPayload, {
               ifMatch: dup.etag ?? undefined,
+              conferenceDataVersion: dupConfVer,
               fetchFn,
             }),
         );
@@ -1585,12 +1871,17 @@ export async function updateCalendarEvent(
         }
 
         if (preExistingSplit && preExistingSplit.status !== "cancelled") {
+          const prePatch = buildUpdatePayloadFromRequest(request, row, options.idempotencyKey);
           createdOrRecoveredSeries = await patchGoogleEvent(
             accessToken,
             row.google_calendar_id,
             splitSeriesId,
-            buildUpdatePayloadFromRequest(request, row),
-            { ifMatch: preExistingSplit.etag, fetchFn },
+            prePatch.payload,
+            {
+              ifMatch: preExistingSplit.etag,
+              conferenceDataVersion: prePatch.conferenceDataVersion,
+              fetchFn,
+            },
           );
           splitOccurrences = await fetchVerifiedWindowOccurrences(
             accessToken,
@@ -1631,13 +1922,17 @@ export async function updateCalendarEvent(
         const masterStartMs = getGoogleDateComparableMs(master.start, tz);
 
         if (originalStartBoundaryMs <= masterStartMs || !master.recurrence?.length) {
-          const directPatch = buildUpdatePayloadFromRequest(request, row);
+          const directPatch = buildUpdatePayloadFromRequest(request, row, options.idempotencyKey);
           createdOrRecoveredSeries = await patchGoogleEvent(
             accessToken,
             row.google_calendar_id,
             resolvedMasterId,
-            directPatch,
-            { ifMatch: master.etag, fetchFn },
+            directPatch.payload,
+            {
+              ifMatch: master.etag,
+              conferenceDataVersion: directPatch.conferenceDataVersion,
+              fetchFn,
+            },
           );
           splitOccurrences = await fetchVerifiedWindowOccurrences(
             accessToken,
@@ -1714,12 +2009,21 @@ export async function updateCalendarEvent(
               splitSeriesId,
               fetchFn,
             );
+            const conflictPatch = buildUpdatePayloadFromRequest(
+              request,
+              row,
+              options.idempotencyKey,
+            );
             createdOrRecoveredSeries = await patchGoogleEvent(
               accessToken,
               row.google_calendar_id,
               splitSeriesId,
-              buildUpdatePayloadFromRequest(request, row),
-              { ifMatch: existingSplit.etag, fetchFn },
+              conflictPatch.payload,
+              {
+                ifMatch: existingSplit.etag,
+                conferenceDataVersion: conflictPatch.conferenceDataVersion,
+                fetchFn,
+              },
             );
           } else {
             // Probe Google before deciding whether to restore the truncated master.
@@ -1742,12 +2046,21 @@ export async function updateCalendarEvent(
             }
 
             if (recoveredAfterLostReply && recoveredAfterLostReply.status !== "cancelled") {
+              const recoveredPatch = buildUpdatePayloadFromRequest(
+                request,
+                row,
+                options.idempotencyKey,
+              );
               createdOrRecoveredSeries = await patchGoogleEvent(
                 accessToken,
                 row.google_calendar_id,
                 splitSeriesId,
-                buildUpdatePayloadFromRequest(request, row),
-                { ifMatch: recoveredAfterLostReply.etag, fetchFn },
+                recoveredPatch.payload,
+                {
+                  ifMatch: recoveredAfterLostReply.etag,
+                  conferenceDataVersion: recoveredPatch.conferenceDataVersion,
+                  fetchFn,
+                },
               );
             } else if (confirmedMissing) {
               let masterRestored = false;

@@ -1,9 +1,10 @@
 import * as chrono from "chrono-node";
+import { isKnownMeetingUrl, sanitizeHttpUrl } from "@/client/keyboard/events";
 import {
   getZonedParts as getGridZonedParts,
   zonedDateTimeToMs,
 } from "@/client/layout/dateGrid";
-import type { CreateEventRequest, TimeSlotRange } from "@/types/calendar";
+import type { CreateEventRequest, TimeSlotRange, VideoCallMode } from "@/types/calendar";
 import { formatClock12Hour } from "./quickCreateTiming";
 
 export interface ParseQuickEventOptions {
@@ -23,6 +24,10 @@ export interface ParsedExplicitDateSpec {
   spanDays: number;
 }
 
+export type ParsedInlineVideoCall =
+  | { mode: "google_meet" }
+  | { mode: "custom_url"; url: string };
+
 export interface ParsedQuickEventDraft {
   rawInput: string;
   title: string;
@@ -36,6 +41,7 @@ export interface ParsedQuickEventDraft {
   /** Resolved timed duration (explicit duration -> dragged timed slot -> default 30m) preserved even on all-day drafts. */
   resolvedTimedDurationMinutes: number;
   location: string | null;
+  inlineVideoCall: ParsedInlineVideoCall | null;
   attendeeEmails: string[];
   invalidAttendeeTokens: string[];
   /** Non-null when an explicit local wall time does not exist on the target date (e.g. Spring-Forward DST gap). */
@@ -336,6 +342,45 @@ function blankSpanWithDelimiter(text: string, index: number, length: number): st
 
 interface AllDayMatchSpan extends ConsumedSpan {
   endIndex: number;
+}
+
+const INLINE_HTTPS_URL_CLAUSE_RE =
+  /(?:^|\s)(?:(?:at|@|on|via)\s+)?(https:\/\/[^\s,;<>[\]"]+)(?=$|[\s,;])/gi;
+const INLINE_GOOGLE_MEET_CLAUSE_RE =
+  /(?:^|\s)(?:\+meet\b|(?:on|via|with)\s+google\s+meet\b)(?=$|[\s,;])/gi;
+
+function extractInlineVideoCall(text: string): {
+  inlineVideoCall: ParsedInlineVideoCall | null;
+  spans: ConsumedSpan[];
+  cleanedText: string;
+} {
+  let cleanedText = text;
+  let inlineVideoCall: ParsedInlineVideoCall | null = null;
+  const spans: ConsumedSpan[] = [];
+
+  for (const match of text.matchAll(INLINE_HTTPS_URL_CLAUSE_RE)) {
+    const rawUrl = match[1];
+    const safe = sanitizeHttpUrl(rawUrl);
+    if (safe && safe.startsWith("https://") && isKnownMeetingUrl(safe)) {
+      const idx = match.index ?? 0;
+      const len = match[0].length;
+      inlineVideoCall = { mode: "custom_url", url: safe };
+      spans.push({ index: idx, length: len });
+      cleanedText = blankSpanWithDelimiter(cleanedText, idx, len);
+    }
+  }
+
+  for (const match of cleanedText.matchAll(INLINE_GOOGLE_MEET_CLAUSE_RE)) {
+    const idx = match.index ?? 0;
+    const len = match[0].length;
+    if (!inlineVideoCall) {
+      inlineVideoCall = { mode: "google_meet" };
+    }
+    spans.push({ index: idx, length: len });
+    cleanedText = blankSpanWithDelimiter(cleanedText, idx, len);
+  }
+
+  return { inlineVideoCall, spans, cleanedText };
 }
 
 function extractAllDayFlags(text: string): {
@@ -922,7 +967,8 @@ export function parseQuickEvent(options: ParseQuickEventOptions): ParsedQuickEve
   const rawInput = options.input;
 
   const emailResult = extractAttendeeEmails(rawInput);
-  const allDayResult = extractAllDayFlags(emailResult.cleanedText);
+  const videoResult = extractInlineVideoCall(emailResult.cleanedText);
+  const allDayResult = extractAllDayFlags(videoResult.cleanedText);
   const relativeStartResult = extractRelativeStarts(allDayResult.cleanedText, now);
   const durationResult = extractDuration(relativeStartResult.cleanedText);
 
@@ -996,6 +1042,9 @@ export function parseQuickEvent(options: ParseQuickEventOptions): ParsedQuickEve
 
   // Strip all consumed spans using plain whitespace on `emailResult.cleanedText` (no `;` placeholders).
   let textWithoutDateAndTime = emailResult.cleanedText;
+  for (const s of videoResult.spans) {
+    textWithoutDateAndTime = blankSpan(textWithoutDateAndTime, s.index, s.length);
+  }
   for (const m of allDayResult.matches) {
     textWithoutDateAndTime = blankSpan(textWithoutDateAndTime, m.index, m.length);
   }
@@ -1296,6 +1345,7 @@ export function parseQuickEvent(options: ParseQuickEventOptions): ParsedQuickEve
     durationMinutes: finalDurationMinutes,
     resolvedTimedDurationMinutes: resolvedDurationMinutes,
     location: locationResult.location,
+    inlineVideoCall: videoResult.inlineVideoCall,
     attendeeEmails: emailResult.emails,
     invalidAttendeeTokens: emailResult.invalidAttendeeTokens,
     invalidTimeError,
@@ -1317,6 +1367,8 @@ export function draftToCreateEventRequest(
     subCalendarId?: string;
     extraAttendeeEmails?: string[];
     createMeetLink?: boolean;
+    videoCallMode?: VideoCallMode;
+    customConferenceUrl?: string;
     description?: string;
   },
 ): CreateEventRequest {
@@ -1330,6 +1382,47 @@ export function draftToCreateEventRequest(
     }
   }
 
+  let videoFields: Pick<
+    CreateEventRequest,
+    "createMeetLink" | "videoCallMode" | "customConferenceUrl"
+  >;
+  if (target.videoCallMode === "custom_url" && target.customConferenceUrl?.trim()) {
+    videoFields = {
+      createMeetLink: false,
+      videoCallMode: "custom_url",
+      customConferenceUrl: target.customConferenceUrl.trim(),
+    };
+  } else if (target.videoCallMode === "google_meet") {
+    videoFields = {
+      createMeetLink: true,
+      videoCallMode: "google_meet",
+    };
+  } else if (target.videoCallMode === "none") {
+    videoFields = {
+      createMeetLink: false,
+      videoCallMode: "none",
+    };
+  } else if (target.createMeetLink !== undefined) {
+    videoFields = {
+      createMeetLink: Boolean(target.createMeetLink),
+    };
+  } else if (draft.inlineVideoCall?.mode === "custom_url") {
+    videoFields = {
+      createMeetLink: false,
+      videoCallMode: "custom_url",
+      customConferenceUrl: draft.inlineVideoCall.url,
+    };
+  } else if (draft.inlineVideoCall?.mode === "google_meet") {
+    videoFields = {
+      createMeetLink: true,
+      videoCallMode: "google_meet",
+    };
+  } else {
+    videoFields = {
+      createMeetLink: false,
+    };
+  }
+
   return {
     accountId: target.accountId,
     ...(target.subCalendarId ? { subCalendarId: target.subCalendarId } : {}),
@@ -1341,6 +1434,6 @@ export function draftToCreateEventRequest(
     ...(draft.location ? { location: draft.location } : {}),
     ...(target.description ? { description: target.description } : {}),
     attendeeEmails: mergedEmails,
-    createMeetLink: Boolean(target.createMeetLink),
+    ...videoFields,
   };
 }

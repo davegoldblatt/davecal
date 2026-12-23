@@ -8,14 +8,17 @@ import type {
   ResponseStatus,
   SubCalendarRecord,
   UpdateEventRequest,
+  VideoCallMode,
 } from "../../types/calendar";
 import type { ActiveOverlay } from "../keyboard";
 import { computeEventMergeKey } from "../accounts/mergeEvents";
 import {
   doesTimingMatchTimeGridSurface,
   filterMergedEventsForRange,
+  normalizeHttpsConferenceUrl,
   type DateHorizonRange,
 } from "../layout";
+import { isGoogleMeetConferenceUrl } from "../video";
 import { addDaysToDateKey } from "../slots/timezones";
 import { zonedNoonToDate } from "../keyboard/dates";
 import {
@@ -45,6 +48,9 @@ export interface EditEventFormState {
   initialEndLocal: string;
   initialLocation: string;
   initialDescription: string;
+  initialConferenceUrl: string | null;
+  initialVideoCallMode: VideoCallMode;
+  initialCustomConferenceUrl: string;
   organizerEmail: string | null;
   organizerDisplayName: string | null;
   initialGuestEmails: string[];
@@ -59,6 +65,8 @@ export interface EditEventFormState {
   allDaySpanDays: number;
   location: string;
   description: string;
+  videoCallMode: VideoCallMode;
+  customConferenceUrl: string;
   scope: "single" | "following";
 }
 
@@ -323,6 +331,15 @@ export function createEditFormState(params: {
     }
   }
 
+  const normalizedConfUrl = normalizeHttpsConferenceUrl(rawRecord.conferenceUrl);
+  const initialVideoCallMode: VideoCallMode = normalizedConfUrl
+    ? isGoogleMeetConferenceUrl(normalizedConfUrl)
+      ? "google_meet"
+      : "custom_url"
+    : "none";
+  const initialCustomConferenceUrl =
+    initialVideoCallMode === "custom_url" && normalizedConfUrl ? normalizedConfUrl : "";
+
   return {
     modalEpoch,
     idempotencyKey: createClientIdempotencyKey(),
@@ -339,6 +356,9 @@ export function createEditFormState(params: {
     initialEndLocal: endLocal,
     initialLocation: location,
     initialDescription: description,
+    initialConferenceUrl: normalizedConfUrl,
+    initialVideoCallMode,
+    initialCustomConferenceUrl,
     organizerEmail,
     organizerDisplayName,
     initialGuestEmails,
@@ -353,6 +373,8 @@ export function createEditFormState(params: {
     allDaySpanDays,
     location,
     description,
+    videoCallMode: initialVideoCallMode,
+    customConferenceUrl: initialCustomConferenceUrl,
     scope: "single",
   };
 }
@@ -444,6 +466,58 @@ export function addEditFormAttendees(
     guestEmails: nextGuests,
     attendeeInput: "",
     attendeeMetaByEmail: nextMeta,
+  };
+}
+
+export function setEditFormVideoCallMode(
+  state: EditEventFormState,
+  nextMode: VideoCallMode,
+): EditEventFormState {
+  if (state.videoCallMode === nextMode) {
+    return state;
+  }
+  let nextLocation = state.location;
+  // If Location was solely holding the old custom conference URL, clear it when switching to None or Google Meet.
+  if (
+    (nextMode === "none" || nextMode === "google_meet") &&
+    state.initialConferenceUrl &&
+    state.location.trim() === state.initialConferenceUrl
+  ) {
+    nextLocation = "";
+  } else if (
+    nextMode === "custom_url" &&
+    !state.location.trim() &&
+    state.initialLocation.trim() === state.initialConferenceUrl &&
+    state.customConferenceUrl.trim()
+  ) {
+    nextLocation = state.customConferenceUrl.trim();
+  }
+  return {
+    ...state,
+    idempotencyKey: createClientIdempotencyKey(),
+    videoCallMode: nextMode,
+    location: nextLocation,
+  };
+}
+
+export function updateEditFormCustomConferenceUrl(
+  state: EditEventFormState,
+  nextUrl: string,
+): EditEventFormState {
+  const prevCustom = state.customConferenceUrl.trim();
+  let nextLocation = state.location;
+  if (
+    (prevCustom && state.location.trim() === prevCustom) ||
+    (state.initialConferenceUrl && state.location.trim() === state.initialConferenceUrl)
+  ) {
+    nextLocation = nextUrl.trim();
+  }
+  return {
+    ...state,
+    idempotencyKey: createClientIdempotencyKey(),
+    videoCallMode: "custom_url",
+    customConferenceUrl: nextUrl,
+    location: nextLocation,
   };
 }
 
@@ -766,6 +840,31 @@ export function buildChangedUpdatePayload(
     hasFieldChange = true;
   }
 
+  if (state.videoCallMode === "custom_url") {
+    const normalizedCustom = normalizeHttpsConferenceUrl(state.customConferenceUrl);
+    if (!normalizedCustom) {
+      return { error: "Enter a valid https:// video call link" };
+    }
+    if (
+      state.initialVideoCallMode !== "custom_url" ||
+      normalizedCustom !== state.initialCustomConferenceUrl
+    ) {
+      payload.videoCallMode = "custom_url";
+      payload.customConferenceUrl = normalizedCustom;
+      hasFieldChange = true;
+    }
+  } else if (state.videoCallMode === "google_meet") {
+    if (state.initialVideoCallMode !== "google_meet") {
+      payload.videoCallMode = "google_meet";
+      hasFieldChange = true;
+    }
+  } else if (state.videoCallMode === "none") {
+    if (state.initialVideoCallMode !== "none") {
+      payload.videoCallMode = "none";
+      hasFieldChange = true;
+    }
+  }
+
   const timingEdited =
     state.isAllDay !== state.initialIsAllDay ||
     state.startLocal !== state.initialStartLocal ||
@@ -861,14 +960,57 @@ function isDesktopRecognizedMeetingUrl(parsed: URL): boolean {
       pathname,
     );
   }
-  if (host === "zoom.us" || host.endsWith(".zoom.us") || host.endsWith(".zoomgov.com")) {
-    return /^\/(?:j|w|wc|my|s)\/[^/?#]+/i.test(pathname);
+  if (
+    host === "zoom.us" ||
+    host.endsWith(".zoom.us") ||
+    host === "zoom.com" ||
+    host.endsWith(".zoom.com") ||
+    host.endsWith(".zoomgov.com")
+  ) {
+    return /^\/(?:j|w|wc|my|s)\/[^?#]+/i.test(pathname);
   }
-  if (host === "teams.microsoft.com" || host === "teams.live.com") {
+  if (
+    host === "teams.microsoft.com" ||
+    host.endsWith(".teams.microsoft.com") ||
+    host === "teams.live.com"
+  ) {
     return /^\/(?:l\/meetup-join|meet)\/[^?#]+/i.test(pathname);
   }
-  if (host.endsWith(".webex.com")) {
+  if (host === "webex.com" || host.endsWith(".webex.com")) {
     return /^\/(?:meet|join|m|wbxmjs)\/[^?#]+/i.test(pathname);
+  }
+  if (
+    host === "whereby.com" ||
+    host.endsWith(".whereby.com") ||
+    host === "around.co" ||
+    host.endsWith(".around.co") ||
+    host === "chime.aws" ||
+    host.endsWith(".chime.aws") ||
+    host === "meet.jit.si" ||
+    host === "bluejeans.com" ||
+    host.endsWith(".bluejeans.com") ||
+    host.endsWith(".daily.co") ||
+    host === "tuple.app" ||
+    host.endsWith(".tuple.app")
+  ) {
+    return /^\/[^?#]+/i.test(pathname);
+  }
+  if (
+    host === "gotomeeting.com" ||
+    host.endsWith(".gotomeeting.com") ||
+    host === "goto.com" ||
+    host.endsWith(".goto.com")
+  ) {
+    return /^\/join\/[^?#]+/i.test(pathname);
+  }
+  if (host === "cal.com" || host.endsWith(".cal.com")) {
+    return /^\/video\/[^?#]+/i.test(pathname);
+  }
+  if (host === "riverside.fm" || host.endsWith(".riverside.fm")) {
+    return /^\/studio\/[^?#]+/i.test(pathname);
+  }
+  if (host === "app.slack.com") {
+    return /^\/huddle\/[^?#]+/i.test(pathname);
   }
   return false;
 }

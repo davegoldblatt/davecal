@@ -4,19 +4,31 @@ import { requireOwnerAuth } from "../../../server/auth/request";
 import { getDb } from "../../../server/db/client";
 import { createCalendarEvent, WritebackError } from "../../../server/writeback";
 
-const CreateEventSchema = z.object({
-  accountId: z.string().trim().min(1),
-  subCalendarId: z.string().trim().min(1).optional(),
-  title: z.string().trim().min(1).max(1024),
-  startIso: z.string().trim().min(1),
-  endIso: z.string().trim().min(1),
-  isAllDay: z.boolean().optional(),
-  timeZone: z.string().trim().min(1).optional(),
-  location: z.string().max(1024).optional(),
-  description: z.string().max(32_000).optional(),
-  attendeeEmails: z.array(z.string().trim().email()).max(200).optional(),
-  createMeetLink: z.boolean().optional(),
-});
+const CreateEventSchema = z
+  .object({
+    accountId: z.string().trim().min(1),
+    subCalendarId: z.string().trim().min(1).optional(),
+    title: z.string().trim().min(1).max(1024),
+    startIso: z.string().trim().min(1),
+    endIso: z.string().trim().min(1),
+    isAllDay: z.boolean().optional(),
+    timeZone: z.string().trim().min(1).optional(),
+    location: z.string().max(1024).optional(),
+    description: z.string().max(32_000).optional(),
+    attendeeEmails: z.array(z.string().trim().email()).max(200).optional(),
+    createMeetLink: z.boolean().optional(),
+    videoCallMode: z.enum(["none", "google_meet", "custom_url"]).optional(),
+    customConferenceUrl: z.string().trim().max(2048).optional(),
+  })
+  .refine(
+    (val) =>
+      val.videoCallMode !== "custom_url" ||
+      Boolean(val.customConferenceUrl && val.customConferenceUrl.trim().length > 0),
+    {
+      message: "customConferenceUrl is required when videoCallMode is 'custom_url'",
+      path: ["customConferenceUrl"],
+    },
+  );
 
 function toErrorResponse(err: unknown): NextResponse {
   if (err instanceof WritebackError) {

@@ -278,11 +278,13 @@ export function EventPopover({
   );
   const [hasExplicitUserSelection, setHasExplicitUserSelection] = useState(false);
   const [showAllAttendees, setShowAllAttendees] = useState(false);
+  const [copiedMeetingLink, setCopiedMeetingLink] = useState(false);
 
   useEffect(() => {
     setSelectedParticipationKey(initialSelectedParticipationKey ?? null);
     setHasExplicitUserSelection(false);
     setShowAllAttendees(false);
+    setCopiedMeetingLink(false);
   }, [event?.mergeKey, initialSelectedParticipationKey]);
 
   const activeParticipation = useMemo(() => {
@@ -492,24 +494,46 @@ export function EventPopover({
 
       {/* Scrollable Body */}
       <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-4 py-3 text-xs">
-        {/* 1-Click Video Call Join CTA */}
+        {/* 1-Click Video Call Join CTA + Copy Link */}
         {safeConferenceUrl ? (
-          <a
-            href={safeConferenceUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            data-join-meeting="true"
-            onClick={(e) => {
-              if (onJoinMeeting) {
-                e.preventDefault();
-                onJoinMeeting(safeConferenceUrl, event);
-              }
-            }}
-            className="dc-focusable flex items-center justify-center gap-2 rounded-lg bg-[var(--dc-cta-bg)] px-3 py-2 text-xs font-semibold text-[var(--dc-cta-ink)] shadow-sm transition hover:opacity-92"
-          >
-            <span>Join {conferenceProvider}</span>
-            <span className="text-[10px] opacity-85">↗</span>
-          </a>
+          <div className="flex items-stretch gap-1.5">
+            <a
+              href={safeConferenceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-join-meeting="true"
+              onClick={(e) => {
+                if (onJoinMeeting) {
+                  e.preventDefault();
+                  onJoinMeeting(safeConferenceUrl, event);
+                }
+              }}
+              className="dc-focusable flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--dc-cta-bg)] px-3 py-2 text-xs font-semibold text-[var(--dc-cta-ink)] shadow-sm transition hover:opacity-92"
+            >
+              <span>Join {conferenceProvider}</span>
+              <span className="text-[10px] opacity-85">↗</span>
+            </a>
+            <button
+              type="button"
+              data-copy-meeting-link="true"
+              aria-label="Copy video call link"
+              title="Copy video call link"
+              onClick={() => {
+                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                  void navigator.clipboard
+                    .writeText(safeConferenceUrl)
+                    .then(() => {
+                      setCopiedMeetingLink(true);
+                      window.setTimeout(() => setCopiedMeetingLink(false), 1800);
+                    })
+                    .catch(() => {});
+                }
+              }}
+              className="dc-focusable shrink-0 rounded-lg border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2.5 py-2 text-[11px] font-medium text-[var(--dc-panel-ink)] transition hover:bg-[var(--dc-subtle-hover-bg)]"
+            >
+              {copiedMeetingLink ? "Copied" : "Copy"}
+            </button>
+          </div>
         ) : null}
 
         {/* Participating Accounts & Per-Account RSVP Selection */}

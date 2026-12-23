@@ -36,6 +36,7 @@ import type {
   CreateEventRequest,
   SubCalendarRecord,
   TimeSlotRange,
+  VideoCallMode,
 } from "@/types/calendar";
 import {
   BASELINE_VARIANT,
@@ -43,6 +44,23 @@ import {
   resolveAccountIndicatorColors,
   type VariantSpec,
 } from "@/client/theme/variants";
+import {
+  detectConferenceProvider,
+  normalizeHttpsConferenceUrl,
+} from "@/client/layout";
+import {
+  DEFAULT_VIDEO_CALL_PREFERENCES,
+  formatQuickCreateVideoPill,
+  loadVideoCallPreferences,
+  removeVideoCallPreset,
+  resolveEffectiveQuickCreateVideo,
+  resolvePreferredVideoSelection,
+  saveVideoCallPreferences,
+  upsertVideoCallPreset,
+  type AutoVideoCallPolicy,
+  type QuickCreateVideoSelection,
+  type VideoCallPreferences,
+} from "@/client/video";
 
 export interface QuickCreateGhostDraft {
   title: string;
@@ -57,6 +75,8 @@ export interface QuickCreateGhostDraft {
   location: string | null;
   attendeeEmails: string[];
   createMeetLink: boolean;
+  videoCallMode: VideoCallMode;
+  customConferenceUrl: string | null;
 }
 
 export interface QuickCreateBarProps {
@@ -240,7 +260,17 @@ export function QuickCreateBar({
   });
   const [extraAttendees, setExtraAttendees] = useState<string[]>([]);
   const [attendeeInput, setAttendeeInput] = useState("");
-  const [createMeetLink, setCreateMeetLink] = useState(Boolean(defaultCreateMeetLink));
+  const [videoPrefs, setVideoPrefs] = useState<VideoCallPreferences>(
+    DEFAULT_VIDEO_CALL_PREFERENCES,
+  );
+  const [manualVideoOverride, setManualVideoOverride] =
+    useState<QuickCreateVideoSelection | null>(() =>
+      defaultCreateMeetLink ? { mode: "google_meet" } : null,
+    );
+  const [videoMenuOpen, setVideoMenuOpen] = useState(false);
+  const [customVideoUrlInput, setCustomVideoUrlInput] = useState("");
+  const [customVideoLabelInput, setCustomVideoLabelInput] = useState("");
+  const [customVideoError, setCustomVideoError] = useState<string | null>(null);
   const [targetAccountId, setTargetAccountId] = useState<string | null>(initialTarget.accountId);
   const [targetSubCalendarId, setTargetSubCalendarId] = useState<string | null>(
     initialTarget.subCalendarId,
@@ -264,6 +294,9 @@ export function QuickCreateBar({
   const dialogRef = useRef<HTMLDivElement>(null);
   const accountMenuContainerRef = useRef<HTMLDivElement>(null);
   const accountPillRef = useRef<HTMLButtonElement>(null);
+  const videoMenuContainerRef = useRef<HTMLDivElement>(null);
+  const videoMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const customVideoInputRef = useRef<HTMLInputElement>(null);
   const timeButtonRef = useRef<HTMLButtonElement>(null);
   const timeEditorContainerRef = useRef<HTMLDivElement>(null);
   const startTimeInputRef = useRef<HTMLInputElement>(null);
@@ -292,7 +325,12 @@ export function QuickCreateBar({
       setTimingState(INITIAL_QUICK_CREATE_TIMING_STATE);
       setExtraAttendees([]);
       setAttendeeInput("");
-      setCreateMeetLink(Boolean(defaultCreateMeetLink));
+      setVideoPrefs(loadVideoCallPreferences());
+      setManualVideoOverride(defaultCreateMeetLink ? { mode: "google_meet" } : null);
+      setVideoMenuOpen(false);
+      setCustomVideoUrlInput("");
+      setCustomVideoLabelInput("");
+      setCustomVideoError(null);
       setAccountMenuOpen(false);
       setHighlightedSuggestion(0);
       setAutocompleteSource("inline");
@@ -312,6 +350,7 @@ export function QuickCreateBar({
       backdropMouseDownRef.current = false;
       setLocalSubmitting(false);
       setAccountMenuOpen(false);
+      setVideoMenuOpen(false);
       setTimingState(INITIAL_QUICK_CREATE_TIMING_STATE);
       onDraftChangeRef.current?.(null);
 
@@ -504,6 +543,88 @@ export function QuickCreateBar({
     return out;
   }, [effectiveDraft?.attendeeEmails, extraAttendees]);
 
+  const effectiveVideoSelection = useMemo<QuickCreateVideoSelection>(
+    () =>
+      resolveEffectiveQuickCreateVideo({
+        prefs: videoPrefs,
+        hasAttendees: combinedAttendeeEmails.length > 0,
+        inlineVideoCall: effectiveDraft?.inlineVideoCall ?? null,
+        manualOverride: manualVideoOverride,
+        defaultCreateMeetLink,
+      }),
+    [
+      videoPrefs,
+      combinedAttendeeEmails.length,
+      effectiveDraft?.inlineVideoCall,
+      manualVideoOverride,
+      defaultCreateMeetLink,
+    ],
+  );
+
+  const videoPill = useMemo(
+    () => formatQuickCreateVideoPill(effectiveVideoSelection, videoPrefs),
+    [effectiveVideoSelection, videoPrefs],
+  );
+
+  const persistVideoPrefs = useCallback((nextPrefs: VideoCallPreferences) => {
+    setVideoPrefs(nextPrefs);
+    saveVideoCallPreferences(nextPrefs);
+  }, []);
+
+  const toggleQuickCreateVideoCall = useCallback(() => {
+    idempotencyKeyRef.current = generateIdempotencyKey();
+    if (effectiveVideoSelection.mode !== "none") {
+      setManualVideoOverride({ mode: "none" });
+    } else if (effectiveDraft?.inlineVideoCall?.mode === "custom_url") {
+      setManualVideoOverride({
+        mode: "custom_url",
+        url: effectiveDraft.inlineVideoCall.url,
+      });
+    } else {
+      setManualVideoOverride(resolvePreferredVideoSelection(videoPrefs));
+    }
+  }, [effectiveVideoSelection.mode, effectiveDraft?.inlineVideoCall, videoPrefs]);
+
+  const applyCustomVideoUrl = useCallback(
+    (saveAsPreset: boolean) => {
+      const normalized = normalizeHttpsConferenceUrl(customVideoUrlInput);
+      if (!normalized) {
+        setCustomVideoError("Enter a valid https:// video call link (Zoom, Teams, Webex, etc.)");
+        customVideoInputRef.current?.focus();
+        return;
+      }
+      setCustomVideoError(null);
+      idempotencyKeyRef.current = generateIdempotencyKey();
+      const label = customVideoLabelInput.trim() || undefined;
+      if (saveAsPreset) {
+        const res = upsertVideoCallPreset(videoPrefs, {
+          url: normalized,
+          label,
+          makePreferred: videoPrefs.presets.length === 0,
+        });
+        if (res.ok) {
+          persistVideoPrefs(res.prefs);
+          setManualVideoOverride({
+            mode: "custom_url",
+            url: res.preset.url,
+            label: res.preset.label,
+          });
+        }
+      } else {
+        setManualVideoOverride({
+          mode: "custom_url",
+          url: normalized,
+          label,
+        });
+      }
+      setCustomVideoUrlInput("");
+      setCustomVideoLabelInput("");
+      setVideoMenuOpen(false);
+      queueMicrotask(() => mainInputRef.current?.focus());
+    },
+    [customVideoLabelInput, customVideoUrlInput, persistVideoPrefs, videoPrefs],
+  );
+
   // Emit live ghost-block draft for grid preview whenever effective draft or target account changes
   useEffect(() => {
     if (!open || !effectiveDraft || !activeOption) {
@@ -522,7 +643,10 @@ export function QuickCreateBar({
       shortLabel: activeOption.account.shortLabel,
       location: effectiveDraft.location,
       attendeeEmails: combinedAttendeeEmails,
-      createMeetLink,
+      createMeetLink: effectiveVideoSelection.mode === "google_meet",
+      videoCallMode: effectiveVideoSelection.mode,
+      customConferenceUrl:
+        effectiveVideoSelection.mode === "custom_url" ? effectiveVideoSelection.url : null,
     });
   }, [
     open,
@@ -530,7 +654,7 @@ export function QuickCreateBar({
     activeOption,
     activeSubCalendar,
     combinedAttendeeEmails,
-    createMeetLink,
+    effectiveVideoSelection,
   ]);
 
   const normalizedSuggestions = useMemo(
@@ -678,6 +802,7 @@ export function QuickCreateBar({
       }
       dismissSuggestions();
       setAccountMenuOpen(false);
+      setVideoMenuOpen(false);
       setLocalError(null);
       setTimingState((prev) => {
         const opened = openQuickCreateTimeEditor(prev, rawParsedDraft, resolvedTimeZone);
@@ -733,6 +858,7 @@ export function QuickCreateBar({
 
   const openAccountMenu = useCallback(() => {
     dismissSuggestions();
+    setVideoMenuOpen(false);
     if (rawParsedDraft && timingState.timeEditorOpen) {
       const committed = commitPendingQuickCreateTime({
         state: timingState,
@@ -748,8 +874,37 @@ export function QuickCreateBar({
     setAccountMenuOpen(true);
   }, [dismissSuggestions, rawParsedDraft, timingState, resolvedTimeZone]);
 
+  const openVideoMenu = useCallback(() => {
+    dismissSuggestions();
+    setAccountMenuOpen(false);
+    setCustomVideoError(null);
+    if (effectiveVideoSelection.mode === "custom_url") {
+      setCustomVideoUrlInput(effectiveVideoSelection.url);
+    }
+    if (rawParsedDraft && timingState.timeEditorOpen) {
+      const committed = commitPendingQuickCreateTime({
+        state: timingState,
+        rawParsedDraft,
+        timeZone: resolvedTimeZone,
+        closeEditor: true,
+        confirmOpenDefault: false,
+      });
+      if (committed.ok) {
+        setTimingState(committed.nextState);
+      }
+    }
+    setVideoMenuOpen(true);
+  }, [
+    dismissSuggestions,
+    effectiveVideoSelection,
+    rawParsedDraft,
+    timingState,
+    resolvedTimeZone,
+  ]);
+
   const handleClose = useCallback(() => {
     setAccountMenuOpen(false);
+    setVideoMenuOpen(false);
     setTimingState(INITIAL_QUICK_CREATE_TIMING_STATE);
     onDraftChangeRef.current?.(null);
     onClose();
@@ -766,6 +921,12 @@ export function QuickCreateBar({
       queueMicrotask(() => timeButtonRef.current?.focus());
       return;
     }
+    if (videoMenuOpen) {
+      setVideoMenuOpen(false);
+      setCustomVideoError(null);
+      queueMicrotask(() => videoMenuButtonRef.current?.focus());
+      return;
+    }
     if (accountMenuOpen) {
       setAccountMenuOpen(false);
       queueMicrotask(() => accountPillRef.current?.focus());
@@ -776,6 +937,7 @@ export function QuickCreateBar({
     suggestions.length,
     dismissSuggestions,
     timingState.timeEditorOpen,
+    videoMenuOpen,
     accountMenuOpen,
     handleClose,
   ]);
@@ -863,7 +1025,10 @@ export function QuickCreateBar({
       accountId: activeOption.account.id,
       ...(activeSubCalendar ? { subCalendarId: activeSubCalendar.id } : {}),
       extraAttendeeEmails: extraAttendees,
-      createMeetLink,
+      videoCallMode: effectiveVideoSelection.mode,
+      ...(effectiveVideoSelection.mode === "custom_url"
+        ? { customConferenceUrl: effectiveVideoSelection.url }
+        : {}),
     });
 
     const submitEpoch = openEpochRef.current;
@@ -915,7 +1080,7 @@ export function QuickCreateBar({
     activeOption,
     activeSubCalendar,
     extraAttendees,
-    createMeetLink,
+    effectiveVideoSelection,
     onSubmit,
     onClose,
   ]);
@@ -948,9 +1113,13 @@ export function QuickCreateBar({
         return;
       }
 
-      if ((e.metaKey && e.shiftKey && e.key.toLowerCase() === "m") || (e.altKey && e.key.toLowerCase() === "m")) {
+      const isKeyM = e.code === "KeyM" || e.key.toLowerCase() === "m";
+      if (
+        (e.metaKey && e.shiftKey && !e.ctrlKey && !e.altKey && isKeyM) ||
+        (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && isKeyM)
+      ) {
         e.preventDefault();
-        setCreateMeetLink((prev) => !prev);
+        toggleQuickCreateVideoCall();
         return;
       }
 
@@ -975,7 +1144,14 @@ export function QuickCreateBar({
         handleEscape();
       }
     },
-    [targetOptions, selectTargetOption, handleOpenTimeEditor, isActiveOverlay, handleEscape],
+    [
+      targetOptions,
+      selectTargetOption,
+      toggleQuickCreateVideoCall,
+      handleOpenTimeEditor,
+      isActiveOverlay,
+      handleEscape,
+    ],
   );
 
   const handleMainInputKeyDown = useCallback(
@@ -1083,6 +1259,13 @@ export function QuickCreateBar({
             !accountMenuContainerRef.current.contains(targetNode)
           ) {
             setAccountMenuOpen(false);
+          }
+          if (
+            videoMenuOpen &&
+            videoMenuContainerRef.current &&
+            !videoMenuContainerRef.current.contains(targetNode)
+          ) {
+            setVideoMenuOpen(false);
           }
           if (
             timingState.timeEditorOpen &&
@@ -1331,20 +1514,303 @@ export function QuickCreateBar({
             />
 
             <div className="flex shrink-0 items-center gap-1.5">
-              {/* 1-toggle Google Meet link generator */}
-              <button
-                type="button"
-                data-testid="quick-create-meet-toggle"
-                aria-pressed={createMeetLink}
-                onClick={() => setCreateMeetLink((prev) => !prev)}
-                className={`dc-focusable rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                  createMeetLink
-                    ? "border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] text-[var(--dc-slot-ink)]"
-                    : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-muted)] hover:text-[var(--dc-panel-ink)]"
-                }`}
-              >
-                {createMeetLink ? "Meet ON" : "+ Meet"}
-              </button>
+              {/* Video call toggle + provider options menu (Google Meet, Zoom, Teams, Webex, saved presets) */}
+              <div ref={videoMenuContainerRef} className="relative flex items-center">
+                <button
+                  type="button"
+                  data-testid="quick-create-meet-toggle"
+                  aria-pressed={videoPill.active}
+                  title={`Toggle video call (${videoPill.providerLabel}) — ⌥M or ⌘⇧M`}
+                  onClick={toggleQuickCreateVideoCall}
+                  className={`dc-focusable rounded-l-lg border-y border-l px-2.5 py-1 text-xs font-medium transition ${
+                    videoPill.active
+                      ? "border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] text-[var(--dc-slot-ink)]"
+                      : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-muted)] hover:text-[var(--dc-panel-ink)]"
+                  }`}
+                >
+                  {videoPill.label}
+                </button>
+                <button
+                  ref={videoMenuButtonRef}
+                  type="button"
+                  data-testid="quick-create-video-menu-button"
+                  aria-label="Video call options"
+                  aria-haspopup="dialog"
+                  aria-expanded={videoMenuOpen}
+                  title="Choose video call provider (Google Meet, Zoom, Teams, custom link, auto-add rules)"
+                  onClick={() => {
+                    if (videoMenuOpen) {
+                      setVideoMenuOpen(false);
+                    } else {
+                      openVideoMenu();
+                    }
+                  }}
+                  className={`dc-focusable rounded-r-lg border px-1.5 py-1 text-[10px] leading-none transition ${
+                    videoPill.active
+                      ? "border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] text-[var(--dc-slot-ink)] hover:opacity-90"
+                      : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
+                  }`}
+                >
+                  ▾
+                </button>
+
+                {videoMenuOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Video call options"
+                    data-testid="quick-create-video-menu"
+                    className="absolute right-0 bottom-full z-50 mb-1.5 w-[min(calc(100vw-3.5rem),340px)] rounded-xl border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] p-2.5 text-xs text-[var(--dc-panel-ink)] shadow-2xl"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-panel-muted)]">
+                        Video Call for This Event
+                      </span>
+                      <span className="text-[10px] text-[var(--dc-panel-muted)]">⌥M / ⌘⇧M</span>
+                    </div>
+
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        data-testid="video-option-none"
+                        onClick={() => {
+                          idempotencyKeyRef.current = generateIdempotencyKey();
+                          setManualVideoOverride({ mode: "none" });
+                          setVideoMenuOpen(false);
+                          queueMicrotask(() => mainInputRef.current?.focus());
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition ${
+                          effectiveVideoSelection.mode === "none"
+                            ? "bg-[var(--dc-selected-row-bg)] font-medium text-[var(--dc-selected-row-ink)]"
+                            : "text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                        }`}
+                      >
+                        <span>No video call</span>
+                        {effectiveVideoSelection.mode === "none" ? (
+                          <span className="text-[10px]">✓</span>
+                        ) : null}
+                      </button>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          data-testid="video-option-google-meet"
+                          onClick={() => {
+                            idempotencyKeyRef.current = generateIdempotencyKey();
+                            setManualVideoOverride({ mode: "google_meet" });
+                            setVideoMenuOpen(false);
+                            queueMicrotask(() => mainInputRef.current?.focus());
+                          }}
+                          className={`flex min-w-0 flex-1 items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition ${
+                            effectiveVideoSelection.mode === "google_meet"
+                              ? "border border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] font-medium text-[var(--dc-slot-ink)]"
+                              : "text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                          }`}
+                        >
+                          <span>Google Meet (auto-generate)</span>
+                          {effectiveVideoSelection.mode === "google_meet" ? (
+                            <span className="text-[10px]">✓</span>
+                          ) : null}
+                        </button>
+                        {videoPrefs.presets.length > 0 && (
+                          <button
+                            type="button"
+                            title="Use Google Meet as your default video provider"
+                            onClick={() =>
+                              persistVideoPrefs({
+                                ...videoPrefs,
+                                preferredProvider: "google_meet",
+                              })
+                            }
+                            className={`shrink-0 rounded px-1.5 py-1 text-[10px] transition ${
+                              videoPrefs.preferredProvider === "google_meet"
+                                ? "bg-[var(--dc-selected-row-bg)] font-medium text-[var(--dc-selected-row-ink)]"
+                                : "text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
+                            }`}
+                          >
+                            {videoPrefs.preferredProvider === "google_meet" ? "Default" : "Set default"}
+                          </button>
+                        )}
+                      </div>
+
+                      {videoPrefs.presets.map((preset) => {
+                        const isSelected =
+                          effectiveVideoSelection.mode === "custom_url" &&
+                          effectiveVideoSelection.url === preset.url;
+                        const isDefault =
+                          videoPrefs.preferredProvider === `preset:${preset.id}`;
+                        return (
+                          <div key={preset.id} className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                idempotencyKeyRef.current = generateIdempotencyKey();
+                                setManualVideoOverride({
+                                  mode: "custom_url",
+                                  url: preset.url,
+                                  label: preset.label,
+                                });
+                                setVideoMenuOpen(false);
+                                queueMicrotask(() => mainInputRef.current?.focus());
+                              }}
+                              className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
+                                isSelected
+                                  ? "border border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] font-medium text-[var(--dc-slot-ink)]"
+                                  : "text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                              }`}
+                            >
+                              <span className="min-w-0 truncate">
+                                <span className="font-medium">{preset.label}</span>
+                                <span className="ml-1.5 text-[10px] opacity-75">
+                                  {preset.provider}
+                                </span>
+                              </span>
+                              {isSelected ? (
+                                <span className="shrink-0 text-[10px]">✓</span>
+                              ) : null}
+                            </button>
+                            <button
+                              type="button"
+                              title="Use this room as your default video provider"
+                              onClick={() =>
+                                persistVideoPrefs({
+                                  ...videoPrefs,
+                                  preferredProvider: `preset:${preset.id}`,
+                                })
+                              }
+                              className={`shrink-0 rounded px-1.5 py-1 text-[10px] transition ${
+                                isDefault
+                                  ? "bg-[var(--dc-selected-row-bg)] font-medium text-[var(--dc-selected-row-ink)]"
+                                  : "text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
+                              }`}
+                            >
+                              {isDefault ? "Default" : "Set default"}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove saved preset ${preset.label}`}
+                              title="Remove preset"
+                              onClick={() =>
+                                persistVideoPrefs(removeVideoCallPreset(videoPrefs, preset.id))
+                              }
+                              className="shrink-0 rounded px-1.5 py-1 text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Custom Zoom / Teams / Webex / Personal Room Link */}
+                    <div className="mt-2.5 border-t border-[var(--dc-subtle-border)] pt-2">
+                      <label className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-panel-muted)]">
+                        Custom Link (Zoom, Teams, Webex…)
+                      </label>
+                      <input
+                        ref={customVideoInputRef}
+                        type="url"
+                        data-testid="quick-create-custom-video-input"
+                        value={customVideoUrlInput}
+                        onChange={(e) => {
+                          setCustomVideoUrlInput(e.target.value);
+                          if (customVideoError) setCustomVideoError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            applyCustomVideoUrl(false);
+                          }
+                        }}
+                        placeholder="https://zoom.us/j/... or Teams / Webex URL"
+                        className="dc-themed-input mt-1 w-full rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-2.5 py-1.5 text-xs text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
+                      />
+                      <div className="mt-1.5 flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={customVideoLabelInput}
+                          onChange={(e) => setCustomVideoLabelInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              applyCustomVideoUrl(true);
+                            }
+                          }}
+                          placeholder="Preset name (optional)"
+                          className="dc-themed-input min-w-0 flex-1 rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-2 py-1 text-[11px] text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          data-testid="quick-create-use-custom-video"
+                          onClick={() => applyCustomVideoUrl(false)}
+                          className="dc-focusable shrink-0 rounded-lg border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-1 text-[11px] font-medium text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                        >
+                          Use link
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="quick-create-save-video-preset"
+                          onClick={() => applyCustomVideoUrl(true)}
+                          className="dc-focusable shrink-0 rounded-lg bg-[var(--dc-cta-bg)] px-2 py-1 text-[11px] font-medium text-[var(--dc-cta-ink)] hover:opacity-90"
+                        >
+                          Save room
+                        </button>
+                      </div>
+                      {customVideoError ? (
+                        <p
+                          className={`mt-1 text-[11px] ${
+                            isLightPanel ? "text-rose-800" : "text-rose-300"
+                          }`}
+                        >
+                          {customVideoError}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    {/* Auto-add default rule */}
+                    <div className="mt-2.5 border-t border-[var(--dc-subtle-border)] pt-2">
+                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-panel-muted)]">
+                        Auto-add Default Video Call
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(
+                          [
+                            { id: "guests", label: "With guests" },
+                            { id: "always", label: "Always" },
+                            { id: "manual", label: "Manual" },
+                          ] as const satisfies ReadonlyArray<{
+                            id: AutoVideoCallPolicy;
+                            label: string;
+                          }>
+                        ).map((opt) => {
+                          const active = videoPrefs.autoAddPolicy === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              data-testid={`video-auto-policy-${opt.id}`}
+                              onClick={() =>
+                                persistVideoPrefs({
+                                  ...videoPrefs,
+                                  autoAddPolicy: opt.id,
+                                })
+                              }
+                              className={`dc-focusable rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                                active
+                                  ? "border-[var(--dc-selected-row-border)] bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                                  : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-muted)] hover:text-[var(--dc-panel-ink)]"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -1599,6 +2065,30 @@ export function QuickCreateBar({
                 @{effectiveDraft.location}
               </span>
             )}
+            {effectiveVideoSelection.mode !== "none" && (
+              <span
+                data-testid="quick-create-video-chip"
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] px-2 py-0.5 text-[var(--dc-slot-ink)]"
+              >
+                <span>
+                  {effectiveVideoSelection.mode === "google_meet"
+                    ? "Google Meet"
+                    : effectiveVideoSelection.label ||
+                      detectConferenceProvider(effectiveVideoSelection.url)}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Remove video call"
+                  onClick={() => {
+                    idempotencyKeyRef.current = generateIdempotencyKey();
+                    setManualVideoOverride({ mode: "none" });
+                  }}
+                  className="opacity-80 hover:opacity-100"
+                >
+                  ×
+                </button>
+              </span>
+            )}
             {combinedAttendeeEmails.map((email) => (
               <span
                 key={email}
@@ -1665,7 +2155,7 @@ export function QuickCreateBar({
               className="dc-themed-input w-32 bg-transparent px-1 py-0.5 text-xs text-[var(--dc-panel-ink)] focus:outline-none"
             />
             <span className="ml-auto text-[11px] text-[var(--dc-panel-muted)]">
-              Tab / ⌘1–9 switch account · ⌥T time · ⌘⇧M Meet · Esc close
+              Tab / ⌘1–9 switch account · ⌥T time · ⌥M / ⌘⇧M video · Esc close
             </span>
           </div>
 

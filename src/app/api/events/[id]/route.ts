@@ -17,6 +17,8 @@ const UpdateEventSchema = z
     location: z.string().max(1024).optional(),
     description: z.string().max(32_000).optional(),
     attendeeEmails: z.array(z.string().trim().email()).max(200).optional(),
+    videoCallMode: z.enum(["none", "google_meet", "custom_url"]).optional(),
+    customConferenceUrl: z.string().trim().max(2048).optional(),
     scope: z.enum(["single", "following"]).optional(),
   })
   .refine(
@@ -27,8 +29,18 @@ const UpdateEventSchema = z
       val.isAllDay !== undefined ||
       val.location !== undefined ||
       val.description !== undefined ||
-      val.attendeeEmails !== undefined,
+      val.attendeeEmails !== undefined ||
+      val.videoCallMode !== undefined,
     { message: "At least one updatable field is required" },
+  )
+  .refine(
+    (val) =>
+      val.videoCallMode !== "custom_url" ||
+      Boolean(val.customConferenceUrl && val.customConferenceUrl.trim().length > 0),
+    {
+      message: "customConferenceUrl is required when videoCallMode is 'custom_url'",
+      path: ["customConferenceUrl"],
+    },
   );
 
 function toErrorResponse(err: unknown): NextResponse {

@@ -26,6 +26,7 @@ export interface JoinableMeetingTarget {
 const KNOWN_VIDEO_HOST_PATTERNS: readonly RegExp[] = [
   /(^|\.)meet\.google\.com$/i,
   /(^|\.)zoom\.us$/i,
+  /(^|\.)zoom\.com$/i,
   /(^|\.)zoomgov\.com$/i,
   /(^|\.)teams\.microsoft\.com$/i,
   /(^|\.)teams\.live\.com$/i,
@@ -36,6 +37,10 @@ const KNOWN_VIDEO_HOST_PATTERNS: readonly RegExp[] = [
   /(^|\.)meet\.jit\.si$/i,
   /(^|\.)bluejeans\.com$/i,
   /(^|\.)gotomeeting\.com$/i,
+  /(^|\.)goto\.com$/i,
+  /(^|\.)daily\.co$/i,
+  /(^|\.)riverside\.fm$/i,
+  /(^|\.)tuple\.app$/i,
 ];
 
 const URL_IN_TEXT_REGEX = /https?:\/\/[^\s<>"')\]}]+/gi;
@@ -58,7 +63,7 @@ export function sanitizeHttpUrl(rawUrl: string | null | undefined): string | nul
   }
 }
 
-function isKnownMeetingUrl(rawUrl: string): boolean {
+export function isKnownMeetingUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase();
@@ -67,6 +72,9 @@ function isKnownMeetingUrl(rawUrl: string): boolean {
     }
     if (host === "cal.com" || host.endsWith(".cal.com")) {
       return parsed.pathname.toLowerCase().includes("/video");
+    }
+    if (host === "app.slack.com") {
+      return parsed.pathname.toLowerCase().startsWith("/huddle/");
     }
     return false;
   } catch {

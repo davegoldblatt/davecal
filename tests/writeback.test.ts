@@ -207,6 +207,19 @@ function buildGoogleFetch(store: SimulatedCalendarStore): typeof fetch {
         if (parsedBody && "conferenceData" in parsedBody && parsedBody.conferenceData === null) {
           delete next.conferenceData;
           delete next.hangoutLink;
+        } else if (
+          url.searchParams.get("conferenceDataVersion") === "1" &&
+          Boolean((parsedBody as Partial<SimulatedGoogleEvent> | null)?.conferenceData?.createRequest)
+        ) {
+          next.hangoutLink = "https://meet.google.com/abc-defg-hij";
+          next.conferenceData = {
+            entryPoints: [
+              {
+                entryPointType: "video",
+                uri: "https://meet.google.com/abc-defg-hij",
+              },
+            ],
+          };
         }
         if (next.start?.dateTime && parsedBody?.start && (parsedBody.start as { date?: null }).date === null) {
           delete next.start.date;
