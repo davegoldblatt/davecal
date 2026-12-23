@@ -36,7 +36,11 @@ export function LoginForm({ nextPath }: { nextPath: string }) {
   return (
     <form onSubmit={handleSubmit} className="mt-5 space-y-4">
       <div>
-        <label htmlFor="owner-secret" className="block text-xs font-medium text-gray-300">
+        <label
+          htmlFor="owner-secret"
+          style={{ color: "var(--dc-panel-ink)" }}
+          className="block text-xs font-medium"
+        >
           Owner Secret
         </label>
         <input
@@ -49,12 +53,20 @@ export function LoginForm({ nextPath }: { nextPath: string }) {
           value={secret}
           onChange={(e) => setSecret(e.target.value)}
           placeholder="Enter DAVECAL_OWNER_SECRET"
-          className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/40 px-3 py-2 text-sm text-gray-100 placeholder-gray-500 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+          style={{
+            backgroundColor: "var(--dc-input-bg)",
+            color: "var(--dc-input-ink)",
+            borderColor: "var(--dc-input-border)",
+          }}
+          className="dc-themed-input mt-1.5 w-full rounded-lg border px-3 py-2 text-sm outline-none"
         />
       </div>
 
       {error ? (
-        <p role="alert" className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+        <p
+          role="alert"
+          className="rounded-md border border-rose-500/40 bg-rose-950/90 px-3 py-2 text-xs text-rose-100"
+        >
           {error}
         </p>
       ) : null}
@@ -62,7 +74,11 @@ export function LoginForm({ nextPath }: { nextPath: string }) {
       <button
         type="submit"
         disabled={submitting || secret.length === 0}
-        className="w-full rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+        style={{
+          backgroundColor: "var(--dc-cta-bg)",
+          color: "var(--dc-cta-ink)",
+        }}
+        className="dc-focusable w-full rounded-lg px-4 py-2 text-sm font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
       >
         {submitting ? "Signing in..." : "Unlock davecal"}
       </button>

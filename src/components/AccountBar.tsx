@@ -15,6 +15,12 @@ import {
   sortAccountsDeterministically,
 } from "../client/accounts/visibility";
 import { useCalendarCache } from "../client/cache/useCalendarCache";
+import {
+  BASELINE_VARIANT,
+  resolveAccountChordFromColorHex,
+  resolveAccountIndicatorColors,
+  type VariantSpec,
+} from "../client/theme/variants";
 
 export interface AccountBarProps {
   accounts?: AccountRecord[];
@@ -23,6 +29,9 @@ export interface AccountBarProps {
   isSyncing?: boolean;
   lastSyncedAt?: string | null;
   syncError?: string | null;
+  variantSpec?: VariantSpec;
+  dismissSeq?: number;
+  onOpenAccountChange?: (open: boolean) => void;
   onToggleAccount?: (accountId: string) => void;
   onSoloAccount?: (accountId: string) => void;
   onShowAllAccounts?: () => void;
@@ -76,6 +85,9 @@ export function AccountBar({
   isSyncing: isSyncingProp,
   lastSyncedAt: lastSyncedAtProp,
   syncError: syncErrorProp,
+  variantSpec = BASELINE_VARIANT,
+  dismissSeq = 0,
+  onOpenAccountChange,
   onToggleAccount,
   onSoloAccount,
   onShowAllAccounts,
@@ -136,6 +148,27 @@ export function AccountBar({
   const [calendarsExpanded, setCalendarsExpanded] = useState<boolean>(true);
   const [popoverError, setPopoverError] = useState<string | null>(null);
   const [popoverLeftPx, setPopoverLeftPx] = useState<number>(12);
+
+  const onOpenAccountChangeRef = useRef(onOpenAccountChange);
+  onOpenAccountChangeRef.current = onOpenAccountChange;
+  const prevDismissSeqRef = useRef(dismissSeq);
+
+  useEffect(() => {
+    if (prevDismissSeqRef.current !== dismissSeq) {
+      prevDismissSeqRef.current = dismissSeq;
+      setOpenAccountId(null);
+    }
+  }, [dismissSeq]);
+
+  useEffect(() => {
+    onOpenAccountChangeRef.current?.(openAccountId !== null);
+  }, [openAccountId]);
+
+  useEffect(() => {
+    return () => {
+      onOpenAccountChangeRef.current?.(false);
+    };
+  }, []);
 
   const headerRef = useRef<HTMLElement | null>(null);
   const rowRef = useRef<HTMLDivElement | null>(null);
@@ -296,7 +329,7 @@ export function AccountBar({
     <header
       ref={headerRef}
       aria-label="Connected Google Accounts"
-      className={`relative z-30 flex flex-col gap-1.5 border-b border-white/10 bg-[#10131a]/95 px-3 py-2 text-xs text-gray-200 backdrop-blur ${className}`}
+      className={`relative z-30 flex flex-col gap-1.5 border-b border-[var(--dc-header-border)] bg-[var(--dc-acct-bg)] px-3 py-2 text-xs text-[var(--dc-acct-ink)] backdrop-blur ${className}`}
     >
       <div className="flex items-center justify-between gap-3">
         <div
@@ -304,7 +337,7 @@ export function AccountBar({
           className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
         >
           {orderedAccounts.length === 0 ? (
-            <span className="px-2 py-1 text-gray-400">
+            <span className="px-2 py-1 text-[var(--dc-acct-muted)]">
               No Google accounts connected yet
             </span>
           ) : (
@@ -312,6 +345,11 @@ export function AccountBar({
               const visible = isAccountVisible(account, effectiveSoloId);
               const isSoloed = effectiveSoloId === account.id;
               const colorHex = sanitizeColorHex(account.colorHex);
+              const indicator = resolveAccountIndicatorColors(
+                variantSpec,
+                colorHex,
+                variantSpec.canvas.accountBarBg,
+              );
               const label =
                 account.shortLabel || account.displayName || account.email;
               const shortcutIndex = index < 9 ? index + 1 : null;
@@ -338,15 +376,15 @@ export function AccountBar({
                     className={`inline-flex items-center rounded-md border transition-colors ${
                       hasAccountError
                         ? visible
-                          ? "border-rose-500/45 bg-rose-500/[0.08] text-gray-100"
-                          : "border-rose-500/30 bg-rose-500/[0.04] text-gray-400 opacity-75"
+                          ? "border-rose-500/45 bg-rose-500/[0.08] text-[var(--dc-acct-ink)]"
+                          : "border-rose-500/30 bg-rose-500/[0.04] text-[var(--dc-acct-muted)] opacity-75"
                         : visible
-                          ? "border-white/15 bg-white/[0.06] text-gray-100"
-                          : "border-white/5 bg-white/[0.02] text-gray-500 opacity-65"
+                          ? "border-[var(--dc-acct-ctrl-border)] bg-[var(--dc-acct-ctrl-bg)] text-[var(--dc-acct-ink)]"
+                          : "border-[var(--dc-acct-ctrl-border)] bg-transparent text-[var(--dc-acct-muted)] opacity-65"
                     }`}
                     style={
                       isSoloed
-                        ? { boxShadow: `0 0 0 1px ${colorHex}` }
+                        ? { boxShadow: `0 0 0 1.5px ${indicator.ringColor}` }
                         : undefined
                     }
                   >
@@ -367,26 +405,29 @@ export function AccountBar({
                           ? `${baseTooltip} · Sync error: ${account.syncError}`
                           : baseTooltip
                       }
-                      className="inline-flex items-center gap-1.5 rounded-l-md px-2 py-1 text-left font-medium hover:bg-white/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                      className="dc-header-focusable inline-flex items-center gap-1.5 rounded-l-md px-2 py-1 text-left font-medium hover:bg-[var(--dc-acct-ctrl-hover-bg)]"
                     >
                       <span
                         aria-hidden="true"
-                        className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/20"
+                        className="h-2.5 w-2.5 shrink-0 rounded-full border"
                         style={{
-                          backgroundColor: visible ? colorHex : "transparent",
-                          borderColor: colorHex,
+                          backgroundColor: visible ? indicator.coreBg : "transparent",
+                          borderColor: indicator.ringColor,
                         }}
                       />
                       {shortcutIndex !== null && (
-                        <span className="font-mono text-[10px] text-gray-400">
+                        <span className="font-mono text-[10px] text-[var(--dc-acct-muted)]">
                           {shortcutIndex}
                         </span>
                       )}
                       <span className="max-w-[140px] truncate">{label}</span>
                       {isSoloed && (
                         <span
-                          className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white"
-                          style={{ backgroundColor: colorHex }}
+                          className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
+                          style={{
+                            backgroundColor: indicator.badgeBg,
+                            color: indicator.badgeInk,
+                          }}
                         >
                           Solo
                         </span>
@@ -406,7 +447,7 @@ export function AccountBar({
                       aria-expanded={isOpen}
                       aria-haspopup="dialog"
                       onClick={() => openPopoverFor(account)}
-                      className="inline-flex items-center justify-center rounded-r-md border-l border-white/10 px-1.5 py-1 text-gray-400 hover:bg-white/[0.06] hover:text-gray-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                      className="dc-header-focusable inline-flex items-center justify-center rounded-r-md border-l border-[var(--dc-acct-ctrl-border)] px-1.5 py-1 text-[var(--dc-acct-muted)] hover:bg-[var(--dc-acct-ctrl-hover-bg)] hover:text-[var(--dc-acct-ink)]"
                     >
                       <svg
                         viewBox="0 0 16 16"
@@ -435,7 +476,7 @@ export function AccountBar({
             <button
               type="button"
               onClick={() => void handleShowAll()}
-              className="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[11px] font-medium text-gray-100 hover:bg-white/15"
+              className="dc-header-focusable rounded-md border border-[var(--dc-acct-ctrl-border)] bg-[var(--dc-acct-ctrl-bg)] px-2 py-1 text-[11px] font-medium text-[var(--dc-acct-ink)] hover:bg-[var(--dc-acct-ctrl-hover-bg)]"
               title="Show all accounts (Cmd+0)"
             >
               Show All (⌘0)
@@ -446,7 +487,7 @@ export function AccountBar({
             <span
               role="status"
               title={effectiveError}
-              className="max-w-[160px] truncate rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300"
+              className="max-w-[160px] truncate rounded border border-rose-500/40 bg-rose-950/85 px-2 py-0.5 text-[11px] text-rose-200"
             >
               {effectiveError}
             </span>
@@ -463,7 +504,7 @@ export function AccountBar({
                   ? `Last synced ${lastSyncedAt}`
                   : "Sync all connected accounts"
             }
-            className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/[0.05] px-2.5 py-1 font-medium text-gray-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"
+            className="dc-header-focusable inline-flex items-center gap-1.5 rounded-md border border-[var(--dc-acct-ctrl-border)] bg-[var(--dc-acct-ctrl-bg)] px-2.5 py-1 font-medium text-[var(--dc-acct-ink)] hover:bg-[var(--dc-acct-ctrl-hover-bg)] disabled:cursor-not-allowed disabled:opacity-60"
           >
             <span
               aria-hidden="true"
@@ -482,14 +523,14 @@ export function AccountBar({
             <button
               type="button"
               onClick={onAddAccount}
-              className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
+              className="dc-header-focusable rounded-md border border-[var(--dc-acct-ctrl-border)] bg-[var(--dc-acct-ctrl-bg)] px-2.5 py-1 font-medium text-[var(--dc-acct-ink)] hover:bg-[var(--dc-acct-ctrl-hover-bg)]"
             >
               + Add Account
             </button>
           ) : (
             <a
               href={addAccountHref}
-              className="rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 py-1 font-medium text-blue-200 hover:bg-blue-600/30"
+              className="dc-header-focusable rounded-md border border-[var(--dc-acct-ctrl-border)] bg-[var(--dc-acct-ctrl-bg)] px-2.5 py-1 font-medium text-[var(--dc-acct-ink)] hover:bg-[var(--dc-acct-ctrl-hover-bg)]"
             >
               + Add Account
             </a>
@@ -501,7 +542,7 @@ export function AccountBar({
         <div
           role="alert"
           data-testid="account-sync-error-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-100"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/45 bg-rose-950/90 px-2.5 py-1.5 text-[11px] text-rose-100"
         >
           <div className="flex min-w-0 items-center gap-2">
             <span
@@ -572,15 +613,16 @@ export function AccountBar({
           aria-modal="false"
           aria-label={`${openAccountLabel} settings`}
           data-davecal-modal="true"
+          data-keyboard-modal="true"
           style={{ left: `${popoverLeftPx}px` }}
-          className="absolute top-full z-50 mt-1.5 w-72 rounded-lg border border-white/15 bg-[#151924] p-3 text-xs text-gray-200 shadow-2xl"
+          className="absolute top-full z-50 mt-1.5 w-72 rounded-lg border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] p-3 text-xs text-[var(--dc-panel-ink)] shadow-2xl"
         >
-          <div className="mb-2.5 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
+          <div className="mb-2.5 flex items-start justify-between gap-2 border-b border-[var(--dc-subtle-border)] pb-2">
             <div className="min-w-0">
-              <div className="truncate font-semibold text-gray-100">
+              <div className="truncate font-semibold text-[var(--dc-panel-ink)]">
                 {openAccount.displayName || openAccountLabel}
               </div>
-              <div className="truncate text-[11px] text-gray-400">
+              <div className="truncate text-[11px] text-[var(--dc-panel-muted)]">
                 {openAccount.email}
               </div>
             </div>
@@ -588,7 +630,7 @@ export function AccountBar({
               type="button"
               onClick={() => setOpenAccountId(null)}
               aria-label="Close account settings"
-              className="rounded px-1.5 py-0.5 text-gray-400 hover:bg-white/10 hover:text-gray-100"
+              className="dc-focusable rounded px-1.5 py-0.5 text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
             >
               ✕
             </button>
@@ -597,7 +639,7 @@ export function AccountBar({
           {openAccount.syncError && (
             <div
               role="alert"
-              className="mb-3 rounded-md border border-rose-500/40 bg-rose-500/10 p-2 text-[11px] text-rose-100"
+              className="mb-3 rounded-md border border-rose-500/45 bg-rose-950/90 p-2 text-[11px] text-rose-100"
             >
               <div className="font-semibold text-rose-50">Sync paused</div>
               <div className="mt-0.5 break-words text-rose-200/90">
@@ -634,7 +676,7 @@ export function AccountBar({
           >
             <label
               htmlFor={`account-label-${openAccount.id}`}
-              className="mb-1 block text-[11px] font-medium text-gray-400"
+              className="mb-1 block text-[11px] font-medium text-[var(--dc-panel-muted)]"
             >
               Short Label
             </label>
@@ -646,11 +688,11 @@ export function AccountBar({
                 maxLength={24}
                 onChange={(event) => setDraftLabel(event.target.value)}
                 onBlur={() => commitLabel(openAccount)}
-                className="w-full rounded border border-white/15 bg-[#0b0d12] px-2 py-1 text-xs text-gray-100 focus:border-white/35 focus:outline-none"
+                className="dc-themed-input w-full rounded border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-2 py-1 text-xs text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
               />
               <button
                 type="submit"
-                className="shrink-0 rounded border border-white/15 bg-white/10 px-2 py-1 text-[11px] font-medium text-gray-100 hover:bg-white/15"
+                className="dc-focusable shrink-0 rounded border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-1 text-[11px] font-medium text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
               >
                 Save
               </button>
@@ -658,40 +700,75 @@ export function AccountBar({
           </form>
 
           <div className="mb-3">
-            <div className="mb-1.5 text-[11px] font-medium text-gray-400">
+            <div className="mb-1.5 text-[11px] font-medium text-[var(--dc-panel-muted)]">
               Account Color
             </div>
             <div className="grid grid-cols-8 gap-1.5">
               {ACCOUNT_COLOR_PALETTE.map((hex) => {
                 const selected =
                   openAccountColorHex.toUpperCase() === hex.toUpperCase();
+                const chord = resolveAccountChordFromColorHex(variantSpec, hex);
+                const isClassic = variantSpec.id === "baseline";
                 return (
                   <button
                     key={hex}
                     type="button"
-                    aria-label={`Select color ${hex}`}
+                    aria-label={
+                      isClassic
+                        ? `Select color ${hex}`
+                        : `Select color ${hex} (${chord.name})`
+                    }
+                    title={isClassic ? hex : `${chord.name} (${hex})`}
                     aria-pressed={selected}
                     onClick={() =>
                       void applyPatch(openAccount.id, { colorHex: hex })
                     }
-                    className={`h-6 w-6 rounded-full border transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-white ${
-                      selected
-                        ? "border-white ring-2 ring-white/40"
-                        : "border-white/20"
-                    }`}
-                    style={{ backgroundColor: hex }}
-                  />
+                    className="dc-focusable relative flex h-6 w-6 items-center justify-center rounded-full border transition-transform hover:scale-105"
+                    style={
+                      isClassic
+                        ? {
+                            backgroundColor: hex,
+                            borderColor: selected
+                              ? "var(--dc-panel-ink)"
+                              : "rgba(255,255,255,0.22)",
+                            boxShadow: selected
+                              ? "0 0 0 1.5px var(--dc-panel-bg), 0 0 0 3px var(--dc-focus-ring)"
+                              : undefined,
+                          }
+                        : {
+                            backgroundColor: chord.fill,
+                            borderColor: chord.perimeter,
+                            boxShadow: selected
+                              ? "0 0 0 1.5px var(--dc-panel-bg), 0 0 0 3px var(--dc-focus-ring)"
+                              : undefined,
+                          }
+                    }
+                  >
+                    {!isClassic && (
+                      <span
+                        aria-hidden="true"
+                        className="h-2.5 w-2.5 rounded-full border"
+                        style={{
+                          backgroundColor: chord.edge,
+                          borderColor:
+                            chord.lining !== chord.edge
+                              ? chord.lining
+                              : chord.ink,
+                        }}
+                      />
+                    )}
+                  </button>
                 );
               })}
             </div>
           </div>
 
-          <div className="border-t border-white/10 pt-2">
+          <div className="border-t border-[var(--dc-subtle-border)] pt-2">
             <button
               type="button"
               aria-expanded={calendarsExpanded}
               onClick={() => setCalendarsExpanded((prev) => !prev)}
-              className="flex w-full items-center justify-between py-1 text-left text-[11px] font-medium text-gray-300 hover:text-white"
+              className="dc-focusable flex w-full items-center justify-between rounded py-1 text-left text-[11px] font-medium text-[var(--dc-panel-ink)]"
             >
               <span>Calendars ({openAccountCalendars.length})</span>
               <span>{calendarsExpanded ? "▾" : "▸"}</span>
@@ -700,27 +777,27 @@ export function AccountBar({
             {calendarsExpanded && (
               <div className="mt-1.5 max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
                 {openAccountCalendars.length === 0 ? (
-                  <div className="text-[11px] text-gray-500">
+                  <div className="text-[11px] text-[var(--dc-panel-muted)]">
                     No sub-calendars synced yet
                   </div>
                 ) : (
                   openAccountCalendars.map((cal) => (
                     <div
                       key={cal.id}
-                      className="flex items-center justify-between gap-2 rounded bg-white/[0.03] px-2 py-1"
+                      className="flex items-center justify-between gap-2 rounded border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-1"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[11px] text-gray-200">
+                        <div className="truncate text-[11px] text-[var(--dc-panel-ink)]">
                           {cal.summary}
                         </div>
                         {cal.primary && (
-                          <span className="text-[10px] text-gray-400">
+                          <span className="text-[10px] text-[var(--dc-panel-muted)]">
                             Primary
                           </span>
                         )}
                       </div>
                       <div className="flex shrink-0 items-center gap-2 text-[11px]">
-                        <label className="inline-flex cursor-pointer items-center gap-1 text-gray-300">
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-[var(--dc-panel-ink)]">
                           <input
                             type="checkbox"
                             checked={cal.visible}
@@ -734,11 +811,11 @@ export function AccountBar({
                                 ],
                               })
                             }
-                            className="rounded border-white/20 bg-[#0b0d12]"
+                            className="rounded border-[var(--dc-input-border)] bg-[var(--dc-input-bg)]"
                           />
                           <span>Visible</span>
                         </label>
-                        <label className="inline-flex cursor-pointer items-center gap-1 text-gray-400">
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-[var(--dc-panel-muted)]">
                           <input
                             type="checkbox"
                             checked={cal.muted}
@@ -749,7 +826,7 @@ export function AccountBar({
                                 ],
                               })
                             }
-                            className="rounded border-white/20 bg-[#0b0d12]"
+                            className="rounded border-[var(--dc-input-border)] bg-[var(--dc-input-bg)]"
                           />
                           <span>Muted</span>
                         </label>
@@ -764,7 +841,7 @@ export function AccountBar({
           {popoverError && (
             <div
               role="alert"
-              className="mt-2 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
+              className="mt-2 rounded border border-rose-500/45 bg-rose-950/90 px-2 py-1 text-[11px] text-rose-200"
             >
               {popoverError}
             </div>

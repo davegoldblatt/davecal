@@ -17,6 +17,7 @@ import {
   canDragMergedEventCard,
   clampPointerYToVisibleTimeline,
   computeAllDayBannerLayout,
+  computeDayScheduleSemantics,
   computeTimedEventGrabContext,
   computeTimedEventLayout,
   createTrailingClickShield,
@@ -30,11 +31,20 @@ import {
   resolveDayShiftEventDrop,
   resolveTimedEventDrop,
 } from "../../client/layout";
-import { EventCard } from "./EventCard";
+import {
+  BASELINE_VARIANT,
+  resolveAccountChord,
+  type HourBandSpec,
+  type VariantSpec,
+} from "../../client/theme/variants";
+import { EventCard, formatVariantEventTime } from "./EventCard";
 
 export interface TimeGridProps {
   range: DateHorizonRange;
   events: readonly MergedCalendarEvent[];
+  rawEventsForSemantics?: readonly MergedCalendarEvent[];
+  variantSpec?: VariantSpec;
+  accountColorById?: ReadonlyMap<string, string>;
   hourHeightPx?: number;
   secondaryTimeZones?: readonly string[];
   timezoneGutterSlot?: React.ReactNode;
@@ -70,7 +80,6 @@ export interface TimeGridProps {
 
 export const DEFAULT_FALLBACK_SCROLL_HOUR = 8;
 export const CURRENT_TIME_VIEWPORT_ANCHOR_RATIO = 0.38;
-const DEFAULT_STICKY_DAY_HEADER_HEIGHT_PX = 40;
 
 export interface ScrollCurrentTimeRequest {
   seq: number;
@@ -96,9 +105,6 @@ export interface CurrentTimeVisibilityInput {
   edgePaddingPx?: number;
 }
 
-/**
- * Resolves today's column index and the current-time indicator Y offset inside the 24-hour body.
- */
 export function resolveCurrentTimeTopPx(
   range: Pick<DateHorizonRange, "days" | "timeZone">,
   nowMs: number,
@@ -120,10 +126,6 @@ export function resolveCurrentTimeTopPx(
   };
 }
 
-/**
- * Computes the target `scrollTop` that places the current-time red line comfortably inside
- * the unobscured calendar body (below the sticky day/all-day header), clamped to valid scroll bounds.
- */
 export function computeCurrentTimeScrollTop(metrics: TimeGridScrollMetrics): number {
   const safeHeaderPx = Math.max(
     0,
@@ -151,10 +153,6 @@ export function computeCurrentTimeScrollTop(metrics: TimeGridScrollMetrics): num
   return Math.max(0, Math.min(maxScrollTop, Math.round(rawScrollTop)));
 }
 
-/**
- * Returns true when the current-time red line is comfortably visible below the sticky header
- * and above the bottom edge of the scroll viewport (allowing edge-flush positions near 00:00 and 24:00).
- */
 export function isCurrentTimeLineInView(input: CurrentTimeVisibilityInput): boolean {
   const safeHeaderPx = Math.max(
     0,
@@ -287,11 +285,34 @@ const AUTO_SCROLL_MAX_STEP_PX = 14;
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-function formatHourLabel(hour: number): string {
+function formatHourLabel(hour: number, use24Hour = false): string {
   if (hour === 0) return "";
+  if (use24Hour) {
+    return `${String(hour).padStart(2, "0")}:00`;
+  }
   if (hour < 12) return `${hour} AM`;
   if (hour === 12) return "12 PM";
   return `${hour - 12} PM`;
+}
+
+function formatDurationBadge(minutes: number): string {
+  const rounded = Math.round(minutes);
+  const h = Math.floor(rounded / 60);
+  const m = rounded % 60;
+  if (h > 0 && m > 0) return `${h}h ${m}m open`;
+  if (h > 0) return `${h}h open`;
+  return `${m}m open`;
+}
+
+function findHourBand(
+  hourBands: readonly HourBandSpec[] | undefined,
+  hour: number
+): HourBandSpec | null {
+  if (!hourBands) return null;
+  for (const hb of hourBands) {
+    if (hour >= hb.startHour && hour < hb.endHour) return hb;
+  }
+  return null;
 }
 
 function snapMinute(rawMinute: number, stepMinutes: number): number {
@@ -309,10 +330,6 @@ export interface TimeGridGestureInput {
   defaultSlotDurationMinutes: number;
 }
 
-/**
- * Resolves a TimeGrid pointer release into either a drag range or single-slot click.
- * Resolves both boundaries in `timeZone` so DST spring-forward/fall-back drags match the visual highlight.
- */
 export function resolveTimeGridGesture(
   input: TimeGridGestureInput
 ): { kind: "range" | "click"; slot: TimeSlotRange } {
@@ -336,10 +353,15 @@ export function resolveTimeGridGesture(
 
 /**
  * High-density Vimcal-inspired 24-hour time grid for Day, N-Day (2-7), and Week views.
+ * Consumes `--dc-*` CSS custom properties for zero-FOUC first paint and suppresses live
+ * wall-clock timestamps during SSR unless `nowIso` is explicitly supplied.
  */
 export function TimeGrid({
   range,
   events,
+  rawEventsForSemantics,
+  variantSpec,
+  accountColorById,
   hourHeightPx = DEFAULT_HOUR_HEIGHT_PX,
   secondaryTimeZones = [],
   timezoneGutterSlot,
@@ -366,6 +388,9 @@ export function TimeGrid({
   scrollToHour,
   scrollCurrentTimeRequest,
 }: TimeGridProps) {
+  const spec = variantSpec ?? BASELINE_VARIANT;
+  const isClassic = spec.renderMode === "classic-translucent";
+
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const columnsWrapperRef = useRef<HTMLDivElement>(null);
   const allDayStripRef = useRef<HTMLDivElement>(null);
@@ -390,8 +415,9 @@ export function TimeGrid({
   const cancelEventDragRef = useRef<() => void>(() => {});
 
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const [isClientMounted, setIsClientMounted] = useState<boolean>(false);
   const [liveNowMs, setLiveNowMs] = useState<number>(() =>
-    nowIso ? Date.parse(nowIso) : Date.now()
+    nowIso ? Date.parse(nowIso) : Number.NaN
   );
   const [activeDrag, setActiveDrag] = useState<ActiveSlotDrag | null>(null);
   const [eventDragPreview, setEventDragPreview] =
@@ -404,10 +430,16 @@ export function TimeGrid({
 
   const isAllDayExpanded = controlledAllDayExpanded ?? uncontrolledExpanded;
   const totalGridHeightPx = 24 * hourHeightPx;
-  const effectiveNowMs = nowIso ? Date.parse(nowIso) : liveNowMs;
+  const effectiveNowMs = nowIso
+    ? Date.parse(nowIso)
+    : isClientMounted
+      ? liveNowMs
+      : Number.NaN;
 
   useEffect(() => {
+    setIsClientMounted(true);
     if (nowIso) return;
+    setLiveNowMs(Date.now());
     const timer = setInterval(() => setLiveNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [nowIso]);
@@ -465,6 +497,19 @@ export function TimeGrid({
     [events, hourHeightPx, range.days, range.timeZone]
   );
 
+  const semanticsEvents = rawEventsForSemantics ?? events;
+  const needsSemantics =
+    spec.availability.freeChamberThresholdMinutes > 0 ||
+    spec.availability.showRileyDayRail ||
+    spec.availability.showConflictRail ||
+    spec.availability.showHeader24hSpectrum;
+  const daySemantics = useMemo(() => {
+    if (!needsSemantics) return null;
+    return range.days.map((day) =>
+      computeDayScheduleSemantics(semanticsEvents, day, range.timeZone)
+    );
+  }, [needsSemantics, range.days, range.timeZone, semanticsEvents]);
+
   const shouldCollapseBanners =
     bannerLayout.trackCount > ALL_DAY_COLLAPSE_THRESHOLD && !isAllDayExpanded;
   const visibleTrackLimit = shouldCollapseBanners
@@ -496,7 +541,8 @@ export function TimeGrid({
         8 +
         (bannerLayout.trackCount > ALL_DAY_COLLAPSE_THRESHOLD ? 22 : 0)
       : 0;
-  const fallbackStickyHeaderPx = DEFAULT_STICKY_DAY_HEADER_HEIGHT_PX + bannerStripHeightPx;
+  const stickyDayRowHeightPx = spec.typography.stickyHeaderHeightPx;
+  const fallbackStickyHeaderPx = stickyDayRowHeightPx + bannerStripHeightPx;
 
   const latestScrollContextRef = useRef({
     currentTimeTopPx,
@@ -513,8 +559,6 @@ export function TimeGrid({
     scrollToHour,
   };
 
-  // Automatic initial scroll to current time (including post-SSR timezone hydration)
-  // and passive follow when all-day banners hydrate or the live clock advances past the viewport edge.
   useEffect(() => {
     if (scrollToHour !== undefined) return;
     const el = scrollContainerRef.current;
@@ -574,7 +618,11 @@ export function TimeGrid({
       return;
     }
 
-    if (!hasAutoScrolledToNowRef.current && !hasAppliedFallbackScrollRef.current) {
+    if (
+      isClientMounted &&
+      !hasAutoScrolledToNowRef.current &&
+      !hasAppliedFallbackScrollRef.current
+    ) {
       hasAppliedFallbackScrollRef.current = true;
       const fallbackTop = Math.max(0, (DEFAULT_FALLBACK_SCROLL_HOUR - 0.5) * hourHeightPx);
       applyProgrammaticScroll(el, fallbackTop);
@@ -585,12 +633,12 @@ export function TimeGrid({
     currentTimeTopPx,
     fallbackStickyHeaderPx,
     hourHeightPx,
+    isClientMounted,
     isEventDragging,
     scrollToHour,
     totalGridHeightPx,
   ]);
 
-  // Re-align when the scroll container finishes initial layout (clientHeight 0 -> >0) or resizes smaller.
   useEffect(() => {
     if (scrollToHour !== undefined) return;
     const el = scrollContainerRef.current;
@@ -650,8 +698,6 @@ export function TimeGrid({
     return () => observer.disconnect();
   }, [scrollToHour]);
 
-  // Respond to explicit Today / app-open / tab-visible / window-focus scroll requests,
-  // refreshing `liveNowMs` immediately so background-throttled timers never use a stale clock.
   useEffect(() => {
     if (isEventDragging || isDraggingEventRef.current) return;
     if (!scrollCurrentTimeRequest || scrollToHour !== undefined) return;
@@ -1032,7 +1078,6 @@ export function TimeGrid({
     }
   }, [interactionMode]);
 
-  // Cancel any in-progress gesture synchronously during DOM commit if the visible horizon or timezone changes mid-drag.
   useIsomorphicLayoutEffect(() => {
     cancelEventDragRef.current();
   }, [range.mode, range.rangeStartKey, range.rangeEndKey, range.timeZone]);
@@ -1134,7 +1179,6 @@ export function TimeGrid({
           return;
         }
 
-        // Arm capture-phase click/dblclick suppression immediately through pointer release.
         getTrailingClickShield().armForPointer(current.pointerId);
         try {
           window.getSelection?.()?.removeAllRanges?.();
@@ -1230,7 +1274,6 @@ export function TimeGrid({
       const ctx = latestDragCallbacksRef.current;
       ctx.onEventDragActiveChange?.(false);
 
-      // Recompute final destination freshly against the latest scroll position and DOM rects.
       if (current.kind === "timed") {
         const finalPos = resolveTimedPointerPosition(ev.clientX, ev.clientY);
         if (!finalPos) return;
@@ -1438,18 +1481,43 @@ export function TimeGrid({
     setActiveDrag(null);
   };
 
+  const use24HourLabels = spec.typography.use24HourLabels;
+  const nowTimestampLabel = useMemo(() => {
+    if (!spec.currentTime.showGutterTimestampPill || !Number.isFinite(effectiveNowMs)) {
+      return null;
+    }
+    return formatVariantEventTime(
+      new Date(effectiveNowMs).toISOString(),
+      range.timeZone,
+      use24HourLabels
+    );
+  }, [effectiveNowMs, range.timeZone, spec.currentTime.showGutterTimestampPill, use24HourLabels]);
+
   const renderGutterHeaders = () => {
     if (timezoneGutterSlot) {
       return (
-        <div className="flex flex-1 items-center justify-end px-2 py-2 text-[10px] font-medium uppercase tracking-wider text-gray-400">
+        <div
+          style={{
+            color: "var(--dc-dayhdr-muted)",
+            minHeight: "var(--dc-dayhdr-min-h)",
+          }}
+          className="flex flex-1 items-center justify-end px-2 py-1.5 text-[10px] font-medium uppercase tracking-wider"
+        >
           {timezoneGutterHeaderSlot ?? primaryTzLabel}
         </div>
       );
     }
     return (
-      <div className="flex flex-1 items-end pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+      <div
+        style={{
+          color: "var(--dc-dayhdr-muted)",
+          minHeight: "var(--dc-dayhdr-min-h)",
+          fontFamily: "var(--dc-font-mono)",
+        }}
+        className="flex flex-1 items-end pb-2 text-[10px] font-semibold uppercase tracking-wider"
+      >
         {secondaryTimeZones.map((tz) => (
-          <div key={tz} className="w-11 shrink-0 truncate px-1 text-right text-gray-500">
+          <div key={tz} className="w-11 shrink-0 truncate px-1 text-right opacity-85">
             {getTimeZoneShortName(tz, range.rangeStartMs)}
           </div>
         ))}
@@ -1461,40 +1529,160 @@ export function TimeGrid({
   const renderGutterRuler = () => {
     if (timezoneGutterSlot) {
       return (
-        <div className="shrink-0 border-r border-white/10" style={{ height: `${totalGridHeightPx}px` }}>
+        <div
+          className="relative shrink-0 border-r"
+          style={{
+            height: `${totalGridHeightPx}px`,
+            borderColor: "var(--dc-gutter-border)",
+          }}
+        >
           {timezoneGutterSlot}
+          {spec.currentTime.showGutterTimestampPill &&
+          currentTimeTopPx !== null &&
+          nowTimestampLabel ? (
+            <div
+              data-now-gutter-pill="true"
+              style={{
+                top: `${currentTimeTopPx}px`,
+                backgroundColor: spec.currentTime.endpointBg,
+                color: spec.currentTime.endpointInk,
+                fontFamily: "var(--dc-font-mono)",
+              }}
+              className="pointer-events-none absolute right-1 z-30 -translate-y-1/2 rounded px-1 py-[1px] text-[9.5px] font-bold leading-tight shadow-sm"
+            >
+              {nowTimestampLabel}
+            </div>
+          ) : null}
         </div>
       );
     }
+
+    const hourBands = spec.canvas.hourBands;
+    const showQuarterTicks = spec.geometry.showQuarterHourTicks;
+
     return (
       <div
-        className="relative flex shrink-0 select-none border-r border-white/10 bg-[#0b0d12]"
-        style={{ height: `${totalGridHeightPx}px` }}
+        className="relative flex shrink-0 select-none border-r"
+        style={{
+          height: `${totalGridHeightPx}px`,
+          backgroundColor: "var(--dc-gutter-bg)",
+          borderColor: "var(--dc-gutter-border)",
+        }}
       >
-        {secondaryTimeZones.map((tz) => (
-          <div key={tz} className="relative w-11 shrink-0 border-r border-white/5">
-            {HOURS.map((hour) => (
+        {hourBands ? (
+          <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+            {hourBands.map((hb) => (
               <div
-                key={hour}
-                style={{ top: `${hour * hourHeightPx}px` }}
-                className="absolute right-1.5 -translate-y-1/2 font-mono text-[10px] text-gray-500/80"
-              >
-                {formatSecondaryHour(hour, tz)}
-              </div>
+                key={`ghb-${hb.startHour}`}
+                style={{
+                  top: `${hb.startHour * hourHeightPx}px`,
+                  height: `${(hb.endHour - hb.startHour) * hourHeightPx}px`,
+                  backgroundColor: hb.gutterBg,
+                }}
+                className="absolute inset-x-0"
+              />
             ))}
           </div>
+        ) : null}
+
+        {secondaryTimeZones.map((tz) => (
+          <div
+            key={tz}
+            className="relative z-10 w-11 shrink-0 border-r"
+            style={{
+              borderColor: "var(--dc-seam)",
+            }}
+          >
+            {HOURS.map((hour) => {
+              const band = findHourBand(hourBands, hour);
+              return (
+                <div
+                  key={hour}
+                  style={{
+                    top: `${hour * hourHeightPx}px`,
+                    color: band ? band.gutterMuted : "var(--dc-gutter-muted)",
+                    fontFamily: "var(--dc-font-mono)",
+                  }}
+                  className="absolute right-1.5 -translate-y-1/2 font-mono text-[10px]"
+                >
+                  {formatSecondaryHour(hour, tz)}
+                </div>
+              );
+            })}
+          </div>
         ))}
-        <div className="relative w-14 shrink-0">
-          {HOURS.map((hour) => (
-            <div
-              key={hour}
-              style={{ top: `${hour * hourHeightPx}px` }}
-              className="absolute right-2 -translate-y-1/2 font-mono text-[10px] font-medium text-gray-400"
-            >
-              {formatHourLabel(hour)}
-            </div>
-          ))}
+        <div className="relative z-10 w-14 shrink-0">
+          {HOURS.map((hour) => {
+            const band = findHourBand(hourBands, hour);
+            const hideForNowPill =
+              spec.currentTime.showGutterTimestampPill &&
+              currentTimeTopPx !== null &&
+              Math.abs(hour * hourHeightPx - currentTimeTopPx) < 11;
+            return (
+              <React.Fragment key={hour}>
+                {!hideForNowPill ? (
+                  <div
+                    style={{
+                      top: `${hour * hourHeightPx}px`,
+                      color: band ? band.gutterInk : "var(--dc-gutter-ink)",
+                      fontFamily: "var(--dc-font-mono)",
+                    }}
+                    className={`absolute right-2 -translate-y-1/2 font-mono text-[10px] ${
+                      isClassic ? "font-medium" : "font-semibold"
+                    }`}
+                  >
+                    {formatHourLabel(hour, use24HourLabels)}
+                  </div>
+                ) : null}
+                {showQuarterTicks ? (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        top: `${(hour + 0.25) * hourHeightPx}px`,
+                        backgroundColor: spec.geometry.quarterTickColor,
+                      }}
+                      className="pointer-events-none absolute right-0 h-[1px] w-1.5 opacity-70"
+                    />
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        top: `${(hour + 0.5) * hourHeightPx}px`,
+                        backgroundColor: spec.geometry.quarterTickColor,
+                      }}
+                      className="pointer-events-none absolute right-0 h-[1.5px] w-2.5"
+                    />
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        top: `${(hour + 0.75) * hourHeightPx}px`,
+                        backgroundColor: spec.geometry.quarterTickColor,
+                      }}
+                      className="pointer-events-none absolute right-0 h-[1px] w-1.5 opacity-70"
+                    />
+                  </>
+                ) : null}
+              </React.Fragment>
+            );
+          })}
         </div>
+
+        {spec.currentTime.showGutterTimestampPill &&
+        currentTimeTopPx !== null &&
+        nowTimestampLabel ? (
+          <div
+            data-now-gutter-pill="true"
+            style={{
+              top: `${currentTimeTopPx}px`,
+              backgroundColor: spec.currentTime.endpointBg,
+              color: spec.currentTime.endpointInk,
+              fontFamily: "var(--dc-font-mono)",
+            }}
+            className="pointer-events-none absolute right-1 z-30 -translate-y-1/2 rounded-[3px] px-1 py-[1px] text-[9.5px] font-bold leading-tight shadow-sm"
+          >
+            {nowTimestampLabel}
+          </div>
+        ) : null}
       </div>
     );
   };
@@ -1504,23 +1692,38 @@ export function TimeGrid({
       data-view-mode={range.mode}
       ref={scrollContainerRef}
       onScroll={handleScroll}
-      className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-[#0b0d12] text-gray-100"
+      style={{
+        backgroundColor: "var(--dc-grid-bg)",
+        color: "var(--dc-app-ink)",
+      }}
+      className="h-full min-h-0 overflow-y-auto overflow-x-hidden"
     >
-      {/* Shared 2-column CSS Grid guarantees pixel-aligned columns across sticky headers, all-day strip, and 24h body */}
       <div
         className="grid min-h-full"
         style={{ gridTemplateColumns: "auto minmax(0, 1fr)" }}
       >
         {/* Row 1, Col 1: Sticky Left Gutter Header + All-day Label */}
-        <div className="sticky top-0 z-40 flex flex-col border-r border-b border-white/10 bg-[#0d1017]/95 backdrop-blur-sm">
+        <div
+          style={{
+            backgroundColor: "var(--dc-dayhdr-bg)",
+            borderColor: "var(--dc-header-border)",
+          }}
+          className="sticky top-0 z-40 flex flex-col border-r border-b"
+        >
           {renderGutterHeaders()}
           {bannerLayout.trackCount > 0 ? (
             <div
-              className="flex items-start justify-end border-t border-white/10 pt-1.5"
-              style={{ height: `${bannerStripHeightPx}px` }}
+              className="flex items-start justify-end border-t pt-1.5"
+              style={{
+                height: `${bannerStripHeightPx}px`,
+                borderColor: "var(--dc-header-border)",
+              }}
             >
               {!timezoneGutterSlot ? (
-                <div className="w-14 shrink-0 pr-2 text-right text-[10px] font-medium uppercase tracking-wide text-gray-500">
+                <div
+                  style={{ color: "var(--dc-dayhdr-muted)" }}
+                  className="w-14 shrink-0 pr-2 text-right text-[10px] font-medium uppercase tracking-wide"
+                >
                   All-day
                 </div>
               ) : null}
@@ -1529,40 +1732,148 @@ export function TimeGrid({
         </div>
 
         {/* Row 1, Col 2: Sticky Day Headers + Collapsible All-Day Strip */}
-        <div className="sticky top-0 z-30 min-w-0 border-b border-white/10 bg-[#0d1017]/95 backdrop-blur-sm">
+        <div
+          style={{
+            backgroundColor: "var(--dc-dayhdr-bg)",
+            borderColor: "var(--dc-header-border)",
+          }}
+          className="sticky top-0 z-30 min-w-0 border-b"
+        >
           <div
             className="grid min-w-0"
-            style={{ gridTemplateColumns: `repeat(${range.days.length}, minmax(0, 1fr))` }}
+            style={{
+              gridTemplateColumns: `repeat(${range.days.length}, minmax(0, 1fr))`,
+              minHeight: "var(--dc-dayhdr-min-h)",
+            }}
           >
-            {range.days.map((day) => (
-              <div
-                key={day.dateKey}
-                data-day-header={day.dateKey}
-                className="flex items-center justify-center gap-1.5 border-l border-white/10 py-2 first:border-l-0"
-              >
-                <span
-                  className={`text-[11px] font-medium uppercase tracking-wider ${
-                    day.isToday ? "text-blue-400" : "text-gray-400"
-                  }`}
+            {range.days.map((day, dayIdx) => {
+              const sem = daySemantics?.[dayIdx] ?? null;
+              const nowRatio =
+                day.isToday && Number.isFinite(effectiveNowMs)
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        1,
+                        (effectiveNowMs - day.dayStartMs) /
+                          Math.max(60_000, day.nextDayStartMs - day.dayStartMs)
+                      )
+                    )
+                  : null;
+
+              return (
+                <div
+                  key={day.dateKey}
+                  data-day-header={day.dateKey}
+                  style={{
+                    minHeight: "var(--dc-dayhdr-min-h)",
+                    borderColor: "var(--dc-header-border)",
+                    backgroundColor: day.isToday
+                      ? "var(--dc-today-hdr-bg)"
+                      : undefined,
+                    color: day.isToday
+                      ? "var(--dc-today-hdr-ink)"
+                      : "var(--dc-dayhdr-ink)",
+                    fontFamily: "var(--dc-font-dayhdr)",
+                  }}
+                  className="relative flex flex-col justify-between overflow-hidden border-l px-2 py-1.5 first:border-l-0"
                 >
-                  {day.weekdayShort}
-                </span>
-                <span
-                  className={`flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-xs font-semibold ${
-                    day.isToday ? "bg-blue-600 text-white" : "text-gray-200"
-                  }`}
-                >
-                  {day.dayNumber}
-                </span>
-              </div>
-            ))}
+                  <div className="flex min-w-0 flex-1 items-center justify-center gap-1.5">
+                    <span
+                      className="uppercase"
+                      style={{
+                        fontSize: "var(--dc-weekday-size)",
+                        fontWeight: "var(--dc-weekday-weight)",
+                        letterSpacing: "var(--dc-weekday-tracking)",
+                        fontStyle: "var(--dc-weekday-style)",
+                        color: day.isToday
+                          ? "var(--dc-today-weekday-ink)"
+                          : "var(--dc-dayhdr-muted)",
+                      }}
+                    >
+                      {day.weekdayShort}
+                    </span>
+                    <span
+                      className="inline-flex items-center justify-center leading-none"
+                      style={{
+                        fontSize: "var(--dc-daynum-size)",
+                        fontWeight: "var(--dc-daynum-weight)",
+                        letterSpacing: "var(--dc-daynum-tracking)",
+                        ...(day.isToday
+                          ? {
+                              backgroundColor: "var(--dc-today-num-bg)",
+                              color: "var(--dc-today-num-ink)",
+                              borderRadius: "var(--dc-today-num-radius)",
+                              padding: "var(--dc-today-num-pad)",
+                              boxShadow: "var(--dc-today-num-shadow)",
+                            }
+                          : undefined),
+                      }}
+                    >
+                      {day.dayNumber}
+                    </span>
+                  </div>
+
+                  {/* V10 & V★: Secondary 24-Hour Horizon Aperture Spectrum Strip */}
+                  {spec.availability.showHeader24hSpectrum && sem ? (
+                    <div
+                      aria-hidden="true"
+                      data-day-horizon-spectrum={day.dateKey}
+                      className="relative h-[5px] w-full shrink-0 overflow-hidden rounded-[2px]"
+                      style={{
+                        backgroundColor: spec.isLightCanvas
+                          ? "rgba(255,255,255,0.16)"
+                          : "rgba(92, 225, 230, 0.22)",
+                      }}
+                    >
+                      {sem.fullDaySegments.map((seg, sIdx) => {
+                        if (seg.kind === "free") return null;
+                        const segColor =
+                          seg.kind === "conflict"
+                            ? spec.availability.conflictPrimaryColor
+                            : seg.primaryAccountId || seg.primaryColorHex
+                              ? resolveAccountChord(spec, {
+                                  accountId: seg.primaryAccountId,
+                                  fallbackColorHex: seg.primaryColorHex,
+                                  accountColorById,
+                                }).edge
+                              : spec.availability.rileyOccupiedColor;
+                        return (
+                          <span
+                            key={sIdx}
+                            style={{
+                              left: `${seg.startRatio * 100}%`,
+                              width: `${Math.max(1.5, (seg.endRatio - seg.startRatio) * 100)}%`,
+                              backgroundColor: segColor,
+                            }}
+                            className="absolute top-0 bottom-0"
+                          />
+                        );
+                      })}
+                      {nowRatio !== null ? (
+                        <span
+                          style={{
+                            left: `${nowRatio * 100}%`,
+                            backgroundColor: spec.currentTime.endpointBg,
+                          }}
+                          className="absolute -top-[1px] -bottom-[1px] w-[2px]"
+                        />
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
 
           {bannerLayout.trackCount > 0 ? (
             <div
               ref={allDayStripRef}
-              className="relative min-w-0 overflow-hidden border-t border-white/10 bg-[#0b0d12]/80"
-              style={{ height: `${bannerStripHeightPx}px` }}
+              className="relative min-w-0 overflow-hidden border-t"
+              style={{
+                height: `${bannerStripHeightPx}px`,
+                backgroundColor: "var(--dc-grid-bg)",
+                borderColor: "var(--dc-header-border)",
+              }}
               data-allday-strip="true"
             >
               <div
@@ -1578,9 +1889,13 @@ export function TimeGrid({
                     <div
                       key={day.dateKey}
                       data-allday-drop-highlight={isBannerDropDay ? "true" : undefined}
-                      className={`border-l border-white/5 first:border-l-0 ${
-                        isBannerDropDay ? "bg-blue-500/15" : ""
-                      }`}
+                      style={{
+                        borderColor: "var(--dc-subseam)",
+                        backgroundColor: isBannerDropDay
+                          ? hexToRgba(spec.canvas.focusRing, 0.16)
+                          : undefined,
+                      }}
+                      className="border-l first:border-l-0"
                     />
                   );
                 })}
@@ -1608,6 +1923,8 @@ export function TimeGrid({
                       event={banner.event}
                       timeZone={range.timeZone}
                       variant="banner"
+                      variantSpec={spec}
+                      accountColorById={accountColorById}
                       continuesBefore={banner.continuesBefore}
                       continuesAfter={banner.continuesAfter}
                       isDraggable={isBannerDraggable}
@@ -1657,23 +1974,44 @@ export function TimeGrid({
                   }}
                 >
                   <div
-                    style={{
-                      backgroundColor: hexToRgba(
-                        normalizeHexColor(bannerPreviewItem.event.primaryColorHex),
-                        0.36
-                      ),
-                      borderColor: normalizeHexColor(
-                        bannerPreviewItem.event.primaryColorHex
-                      ),
-                      borderLeftWidth: "3px",
-                    }}
-                    className="flex h-[22px] w-full items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-1.5 text-[11px] font-semibold text-white shadow-2xl shadow-black/80 ring-2 ring-white/90"
+                    style={
+                      isClassic
+                        ? {
+                            backgroundColor: hexToRgba(
+                              normalizeHexColor(bannerPreviewItem.event.primaryColorHex),
+                              0.36
+                            ),
+                            borderColor: normalizeHexColor(
+                              bannerPreviewItem.event.primaryColorHex
+                            ),
+                            borderLeftWidth: "3px",
+                          }
+                        : {
+                            backgroundColor: spec.palette.dragPreview.fill,
+                            color: spec.palette.dragPreview.ink,
+                            borderColor: spec.palette.dragPreview.border,
+                            borderLeftWidth: "3px",
+                            borderRadius: `${spec.geometry.radiusPx}px`,
+                          }
+                    }
+                    className={`flex h-[22px] w-full items-center justify-between gap-1.5 overflow-hidden border px-1.5 text-[11px] font-semibold shadow-2xl ${
+                      isClassic
+                        ? "rounded-[5px] text-white shadow-black/80 ring-2 ring-white/90"
+                        : ""
+                    }`}
                   >
                     <span className="truncate">
                       {bannerPreviewItem.continuesBefore ? "◀ " : ""}
                       {bannerPreviewItem.event.title || "(No title)"}
                     </span>
-                    <span className="shrink-0 font-mono text-[10px] text-white/90">
+                    <span
+                      className="shrink-0 font-mono text-[10px]"
+                      style={{
+                        color: isClassic
+                          ? "rgba(255,255,255,0.9)"
+                          : spec.palette.dragPreview.metaInk,
+                      }}
+                    >
                       {eventDragPreview.previewLabel}
                       {bannerPreviewItem.continuesAfter ? " ▶" : ""}
                     </span>
@@ -1686,7 +2024,11 @@ export function TimeGrid({
                   type="button"
                   data-allday-toggle="true"
                   onClick={toggleAllDay}
-                  className="absolute bottom-1 left-2 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-300 hover:bg-white/10"
+                  style={{
+                    color: isClassic ? "#93C5FD" : "var(--dc-app-ink)",
+                    backgroundColor: isClassic ? "transparent" : "var(--dc-subtle-bg)",
+                  }}
+                  className="dc-focusable absolute bottom-1 left-2 rounded px-1.5 py-0.5 text-[10px] font-semibold hover:opacity-85"
                 >
                   {isAllDayExpanded ? "Show less" : `+${hiddenBannerCount} more`}
                 </button>
@@ -1707,48 +2049,138 @@ export function TimeGrid({
             gridTemplateColumns: `repeat(${range.days.length}, minmax(0, 1fr))`,
           }}
         >
+          {/* Displayed-Hour Canvas Fields (V7 Daylight, V8 Riso Halftone, V9 Limestone, V10 Turrell, V★) */}
+          {spec.canvas.hourBands ? (
+            <div className="pointer-events-none absolute inset-0 z-0" aria-hidden="true">
+              {spec.canvas.hourBands.map((hb) => (
+                <div
+                  key={`hb-${hb.startHour}`}
+                  data-hour-band={hb.label}
+                  style={{
+                    top: `${hb.startHour * hourHeightPx}px`,
+                    height: `${(hb.endHour - hb.startHour) * hourHeightPx}px`,
+                    backgroundColor: hb.bg,
+                    backgroundImage: hb.halftoneDot
+                      ? `radial-gradient(circle, ${hb.halftoneDot} 1.2px, transparent 1.3px)`
+                      : undefined,
+                    backgroundSize: hb.halftoneDot ? "8px 8px" : undefined,
+                  }}
+                  className="absolute inset-x-0"
+                />
+              ))}
+            </div>
+          ) : null}
+
           {/* Full-width Hour & Half-Hour Gridlines */}
-          <div className="pointer-events-none absolute inset-0">
-            {HOURS.map((hour) => (
-              <React.Fragment key={hour}>
-                <div
-                  style={{ top: `${hour * hourHeightPx}px` }}
-                  className="absolute right-0 left-0 border-t border-white/[0.07]"
-                />
-                <div
-                  style={{ top: `${(hour + 0.5) * hourHeightPx}px` }}
-                  className="absolute right-0 left-0 border-t border-dashed border-white/[0.03]"
-                />
-              </React.Fragment>
-            ))}
+          <div className="pointer-events-none absolute inset-0 z-[4]">
+            {HOURS.map((hour) => {
+              const band = findHourBand(spec.canvas.hourBands, hour);
+              return (
+                <React.Fragment key={hour}>
+                  <div
+                    style={{
+                      top: `${hour * hourHeightPx}px`,
+                      borderColor: band ? band.seamColor : "var(--dc-seam)",
+                    }}
+                    className="absolute right-0 left-0 border-t"
+                  />
+                  <div
+                    style={{
+                      top: `${(hour + 0.5) * hourHeightPx}px`,
+                      borderColor: band ? band.subSeamColor : "var(--dc-subseam)",
+                    }}
+                    className="absolute right-0 left-0 border-t border-dashed"
+                  />
+                </React.Fragment>
+              );
+            })}
           </div>
 
-          {/* Live Current-Time Red Line */}
+          {/* Live Current-Time Line */}
           {currentTimeTopPx !== null ? (
-            <div
-              data-current-time-line="true"
-              style={{ top: `${currentTimeTopPx}px` }}
-              className="pointer-events-none absolute right-0 left-0 z-30"
-            >
-              <div className="h-[1px] w-full bg-red-500/35" />
-              {todayColIndex >= 0 ? (
+            <>
+              <div
+                data-current-time-line="true"
+                style={{ top: `${currentTimeTopPx}px` }}
+                className={`pointer-events-none absolute right-0 left-0 ${
+                  isClassic ? "z-30" : "z-[6]"
+                }`}
+              >
                 <div
+                  className="h-[1px] w-full"
                   style={{
-                    left: `${(todayColIndex / range.days.length) * 100}%`,
-                    width: `${(1 / range.days.length) * 100}%`,
+                    backgroundColor: hexToRgba(spec.currentTime.lineColor, 0.4),
                   }}
-                  className="absolute -top-[1px] flex items-center"
+                />
+                {todayColIndex >= 0 ? (
+                  <div
+                    style={{
+                      left: `${(todayColIndex / range.days.length) * 100}%`,
+                      width: `${(1 / range.days.length) * 100}%`,
+                    }}
+                    className="absolute -top-[1px] flex items-center"
+                  >
+                    {isClassic ? (
+                      <span className="-ml-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-red-500 shadow shadow-red-500/50" />
+                    ) : null}
+                    <div
+                      className="h-[2px] flex-1"
+                      style={{ backgroundColor: spec.currentTime.lineColor }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+
+              {!isClassic && todayColIndex >= 0 ? (
+                <div
+                  data-current-time-endpoint="true"
+                  style={{
+                    top: `${currentTimeTopPx}px`,
+                    left: `${(todayColIndex / range.days.length) * 100}%`,
+                  }}
+                  className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-1/2"
                 >
-                  <span className="-ml-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-red-500 shadow shadow-red-500/50" />
-                  <div className="h-[2px] flex-1 bg-red-500" />
+                  {spec.currentTime.endpointStyle === "riso-crosshair" ? (
+                    <span
+                      className="flex h-3.5 w-3.5 items-center justify-center rounded-full border-[1.5px]"
+                      style={{
+                        borderColor: spec.currentTime.endpointBg,
+                        backgroundColor: spec.canvas.appBg,
+                      }}
+                    >
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: spec.currentTime.endpointBg }}
+                      />
+                    </span>
+                  ) : spec.currentTime.endpointStyle === "stendig-square" ? (
+                    <span
+                      className="block h-2.5 w-2.5"
+                      style={{ backgroundColor: spec.currentTime.endpointBg }}
+                    />
+                  ) : spec.currentTime.endpointStyle === "turrell-beacon" ? (
+                    <span
+                      className="block h-3 w-3 rounded-full"
+                      style={{
+                        backgroundColor: spec.currentTime.endpointBg,
+                        boxShadow: `0 0 10px 2px ${spec.currentTime.endpointBg}`,
+                      }}
+                    />
+                  ) : (
+                    <span
+                      className="block h-2.5 w-2.5 rounded-full"
+                      style={{ backgroundColor: spec.currentTime.endpointBg }}
+                    />
+                  )}
                 </div>
               ) : null}
-            </div>
+            </>
           ) : null}
 
           {/* Day Columns */}
           {range.days.map((day, dayIndex) => {
             const items = timedLayoutsByDay[dayIndex] ?? [];
+            const sem = daySemantics?.[dayIndex] ?? null;
             const previewSlices = timedPreviewSlicesByDay?.[dayIndex] ?? [];
             const isTimedDropColumn =
               eventDragPreview?.kind === "timed" &&
@@ -1760,6 +2192,14 @@ export function TimeGrid({
             const dragEndMin = isDraggingThisDay
               ? Math.max(activeDrag.anchorMinute, activeDrag.currentMinute) + slotStepMinutes
               : 0;
+            const isWeekend = day.dayOfWeek === 0 || day.dayOfWeek === 6;
+            const hasHourBands = Boolean(spec.canvas.hourBands);
+            const freeOpenings =
+              spec.availability.freeChamberThresholdMinutes === 90
+                ? sem?.freeOpenings90m ?? []
+                : spec.availability.freeChamberThresholdMinutes === 60
+                  ? sem?.freeOpenings60m ?? []
+                  : [];
 
             return (
               <div
@@ -1770,26 +2210,129 @@ export function TimeGrid({
                 onPointerMove={handleColumnPointerMove}
                 onPointerUp={handleColumnPointerUp}
                 onPointerCancel={handleColumnPointerCancel}
-                className={`relative border-l border-white/[0.07] first:border-l-0 ${
-                  isTimedDropColumn
-                    ? "bg-blue-500/[0.06]"
-                    : day.isToday
-                      ? "bg-blue-500/[0.025]"
-                      : ""
-                }`}
+                style={{
+                  borderColor: "var(--dc-col-border)",
+                  backgroundColor: isTimedDropColumn
+                    ? hexToRgba(spec.canvas.focusRing, 0.12)
+                    : day.isToday && !hasHourBands
+                      ? "var(--dc-today-col-bg)"
+                      : isWeekend && !hasHourBands
+                        ? "var(--dc-weekend-col-bg)"
+                        : day.isToday && hasHourBands
+                          ? "var(--dc-today-col-bg)"
+                          : undefined,
+                }}
+                className="relative border-l first:border-l-0"
               >
+                {/* V9: Continuous Bridget Riley Occupied/Free Rhythm Rail (Wall-Clock DST-Exact!)
+                    Paint free segments first, then busy, then conflict so repeated Fall-Back hours never overpaint busy blocks. */}
+                {spec.availability.showRileyDayRail && sem ? (
+                  <div
+                    aria-hidden="true"
+                    data-riley-day-rail={day.dateKey}
+                    className="pointer-events-none absolute top-0 bottom-0 left-0 z-[5] w-[3px] overflow-hidden"
+                  >
+                    {[...sem.fullDaySegments]
+                      .sort((a, b) => {
+                        const rank = (k: typeof a.kind) =>
+                          k === "conflict" ? 2 : k === "busy" ? 1 : 0;
+                        return rank(a.kind) - rank(b.kind);
+                      })
+                      .map((seg, sIdx) => {
+                        const topPx = (seg.wallTopMinutes / 60) * hourHeightPx;
+                        const heightPx = Math.max(
+                          1,
+                          ((seg.wallBottomMinutes - seg.wallTopMinutes) / 60) * hourHeightPx
+                        );
+                        return (
+                          <span
+                            key={sIdx}
+                            data-riley-segment-kind={seg.kind}
+                            style={{
+                              top: `${topPx}px`,
+                              height: `${heightPx}px`,
+                              backgroundColor:
+                                seg.kind === "conflict"
+                                  ? spec.availability.conflictPrimaryColor
+                                  : seg.kind === "busy"
+                                    ? spec.availability.rileyOccupiedColor
+                                    : spec.availability.rileyFreeColor,
+                            }}
+                            className="absolute inset-x-0"
+                          />
+                        );
+                      })}
+                  </div>
+                ) : null}
+
+                {/* V9, V10 & V★: Uninterrupted Free-Time Resting Chambers / Turrell Apertures */}
+                {freeOpenings.length > 0 ? (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 z-[3]"
+                  >
+                    {freeOpenings.map((opening, oIdx) => {
+                      const topPx = (opening.topMinutes / 60) * hourHeightPx + 1;
+                      const heightPx = Math.max(
+                        12,
+                        (opening.durationMinutes / 60) * hourHeightPx - 2
+                      );
+                      const isGradient = spec.availability.freeChamberBg.startsWith(
+                        "linear-gradient"
+                      );
+                      return (
+                        <div
+                          key={`free-${oIdx}`}
+                          data-free-chamber="true"
+                          style={{
+                            top: `${topPx}px`,
+                            height: `${heightPx}px`,
+                            backgroundColor: isGradient
+                              ? undefined
+                              : spec.availability.freeChamberBg,
+                            backgroundImage: isGradient
+                              ? spec.availability.freeChamberBg
+                              : undefined,
+                            borderColor: spec.availability.freeChamberBorder,
+                            borderRadius: `${spec.geometry.radiusPx}px`,
+                          }}
+                          className="absolute right-1.5 left-1.5 flex items-end justify-end overflow-hidden border border-dashed px-1.5 py-1"
+                        >
+                          {spec.availability.showFreeChamberLabel && heightPx >= 38 ? (
+                            <span
+                              style={{
+                                color: spec.availability.freeChamberInk,
+                                fontFamily: "var(--dc-font-mono)",
+                              }}
+                              className="text-[9.5px] font-semibold tracking-tight"
+                            >
+                              {formatDurationBadge(opening.elapsedMinutes)}
+                            </span>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {/* Empty-slot click/drag range selection preview */}
                 {isDraggingThisDay ? (
                   <div
                     data-slot-selection="true"
                     style={{
                       top: `${(dragStartMin / 60) * hourHeightPx}px`,
                       height: `${((dragEndMin - dragStartMin) / 60) * hourHeightPx}px`,
+                      backgroundColor: spec.palette.dragPreview.fill,
+                      color: spec.palette.dragPreview.ink,
+                      borderColor: spec.palette.dragPreview.border,
+                      borderRadius: `${spec.geometry.radiusPx}px`,
                     }}
-                    className="pointer-events-none absolute right-1 left-1 z-10 rounded border border-blue-400/70 bg-blue-500/20 px-1.5 py-0.5 text-[10px] font-medium text-blue-200"
+                    className="pointer-events-none absolute right-1 left-1 z-10 border px-1.5 py-0.5 text-[10px] font-semibold opacity-90 shadow-md"
                   >
-                    {formatCompactTime(
+                    {formatVariantEventTime(
                       gridSlotToIso(day.dateKey, dragStartMin, range.timeZone),
-                      range.timeZone
+                      range.timeZone,
+                      use24HourLabels
                     )}
                   </div>
                 ) : null}
@@ -1805,6 +2348,8 @@ export function TimeGrid({
                       event={item.event}
                       timeZone={range.timeZone}
                       variant="timed"
+                      variantSpec={spec}
+                      accountColorById={accountColorById}
                       heightPx={item.heightPx}
                       continuesBefore={item.continuesBefore}
                       continuesAfter={item.continuesAfter}
@@ -1834,40 +2379,102 @@ export function TimeGrid({
                   );
                 })}
 
+                {/* V8, V9, V10 & V★: True Timestamp Conflict Interference Rail */}
+                {spec.availability.showConflictRail && sem && sem.conflicts.length > 0 ? (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 right-0 bottom-0 z-[25] w-[4px]"
+                  >
+                    {sem.conflicts.map((conf, cIdx) => (
+                      <div
+                        key={`conf-${cIdx}`}
+                        data-conflict-rail="true"
+                        style={{
+                          top: `${(conf.topMinutes / 60) * hourHeightPx}px`,
+                          height: `${Math.max(6, (conf.durationMinutes / 60) * hourHeightPx)}px`,
+                          backgroundImage: `repeating-linear-gradient(-45deg, ${spec.availability.conflictPrimaryColor}, ${spec.availability.conflictPrimaryColor} 3px, ${spec.availability.conflictSecondaryColor} 3px, ${spec.availability.conflictSecondaryColor} 6px)`,
+                        }}
+                        className="absolute inset-x-0 rounded-l-[1px]"
+                      />
+                    ))}
+                  </div>
+                ) : null}
+
                 {eventDragPreview?.kind === "timed"
                   ? previewSlices.map((previewSlice) => {
                       const primaryHex = normalizeHexColor(
                         previewSlice.event.primaryColorHex
                       );
+                      const isMicroPreview = previewSlice.heightPx < 20;
                       const isCompactPreview = previewSlice.heightPx < 36;
                       return (
                         <div
                           key={`drag-preview-${previewSlice.sliceKey}`}
                           data-event-drag-preview="true"
                           data-preview-time-range={eventDragPreview.timeRangeLabel}
-                          style={{
-                            top: `${previewSlice.topPx}px`,
-                            height: `${previewSlice.heightPx}px`,
-                            left: "2px",
-                            right: "2px",
-                            backgroundColor: hexToRgba(primaryHex, 0.36),
-                            borderColor: primaryHex,
-                            borderLeftWidth: "3px",
-                          }}
-                          className="pointer-events-none absolute z-40 flex flex-col justify-start overflow-hidden rounded-[5px] border px-1.5 py-0.5 text-left text-white shadow-2xl shadow-black/80 ring-2 ring-white/90"
+                          style={
+                            isClassic
+                              ? {
+                                  top: `${previewSlice.topPx}px`,
+                                  height: `${previewSlice.heightPx}px`,
+                                  left: "2px",
+                                  right: "2px",
+                                  backgroundColor: hexToRgba(primaryHex, 0.36),
+                                  borderColor: primaryHex,
+                                  borderLeftWidth: "3px",
+                                }
+                              : {
+                                  top: `${previewSlice.topPx}px`,
+                                  height: `${previewSlice.heightPx}px`,
+                                  left: "2px",
+                                  right: "2px",
+                                  backgroundColor: spec.palette.dragPreview.fill,
+                                  color: spec.palette.dragPreview.ink,
+                                  borderColor: spec.palette.dragPreview.border,
+                                  borderLeftWidth: "3px",
+                                  borderRadius: `${spec.geometry.radiusPx}px`,
+                                }
+                          }
+                          className={`pointer-events-none absolute z-40 flex overflow-hidden border px-1 text-left shadow-2xl ${
+                            isMicroPreview
+                              ? "items-center justify-between py-0 leading-none"
+                              : "flex-col justify-start px-1.5 py-0.5"
+                          } ${
+                            isClassic
+                              ? "rounded-[5px] text-white shadow-black/80 ring-2 ring-white/90"
+                              : ""
+                          }`}
                         >
                           <div className="flex w-full min-w-0 items-center justify-between gap-1">
-                            <span className="truncate text-[11px] font-semibold leading-tight">
+                            <span
+                              className={`truncate font-semibold ${
+                                isMicroPreview ? "text-[10.5px] leading-none" : "text-[11px] leading-tight"
+                              }`}
+                            >
                               {previewSlice.event.title || "(No title)"}
                             </span>
                             {isCompactPreview ? (
-                              <span className="shrink-0 font-mono text-[10px] font-semibold text-white/95">
+                              <span
+                                className="shrink-0 font-mono text-[10px] font-semibold"
+                                style={{
+                                  color: isClassic
+                                    ? "rgba(255,255,255,0.95)"
+                                    : spec.palette.dragPreview.metaInk,
+                                }}
+                              >
                                 {eventDragPreview.timeRangeLabel}
                               </span>
                             ) : null}
                           </div>
                           {!isCompactPreview ? (
-                            <span className="mt-0.5 truncate font-mono text-[10px] font-semibold leading-tight text-white/95">
+                            <span
+                              className="mt-0.5 truncate font-mono text-[10px] font-semibold leading-tight"
+                              style={{
+                                color: isClassic
+                                  ? "rgba(255,255,255,0.95)"
+                                  : spec.palette.dragPreview.metaInk,
+                              }}
+                            >
                               {eventDragPreview.timeRangeLabel}
                             </span>
                           ) : null}

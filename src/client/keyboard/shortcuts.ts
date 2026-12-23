@@ -50,6 +50,12 @@ export const SHORTCUT_CATALOG: readonly ShortcutDefinition[] = [
     description: "Jump to Today",
   },
   {
+    id: "nav-theme-gallery",
+    category: "Navigation",
+    keys: ["Shift+T"],
+    description: "Open Theme Gallery (12 chromatic editions)",
+  },
+  {
     id: "nav-view-day",
     category: "Navigation",
     keys: ["d"],

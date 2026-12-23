@@ -17,6 +17,10 @@ import {
   buildDateRange,
   getDefaultTimeZone,
 } from "../../client/layout";
+import {
+  buildAccountColorMap,
+  type VariantSpec,
+} from "../../client/theme/variants";
 import { MonthGrid } from "./MonthGrid";
 import { type ScrollCurrentTimeRequest, TimeGrid } from "./TimeGrid";
 
@@ -24,7 +28,9 @@ export interface CalendarGridProps {
   viewMode: CalendarViewMode;
   anchorDate: Date | string;
   events: readonly MergedCalendarEvent[];
+  rawEventsForSemantics?: readonly MergedCalendarEvent[];
   accounts?: readonly AccountRecord[];
+  variantSpec?: VariantSpec;
   nDays?: number;
   weekStartsOn?: 0 | 1;
   timeZone?: string;
@@ -53,6 +59,8 @@ export interface CalendarGridProps {
   onSlotClick?: (slot: TimeSlotRange) => void;
   onSlotRangeSelect?: (slot: TimeSlotRange) => void;
   onDayOverflowClick?: (dateKey: string, events: readonly MergedCalendarEvent[]) => void;
+  onMonthOverflowOpenChange?: (open: boolean) => void;
+  dismissOverflowSeq?: number;
   interactionMode?: "default" | "slots" | "disabled";
   slotStepMinutes?: number;
   defaultSlotDurationMinutes?: number;
@@ -69,11 +77,15 @@ export interface CalendarGridProps {
 
 /**
  * Unified calendar grid orchestrating Day, N-Day (2-7), Week, and Month views across merged Google accounts.
+ * Consumes root CSS custom properties (`--dc-*`) on initial paint so saved light/dark editions never flash.
  */
 export function CalendarGrid({
   viewMode,
   anchorDate,
   events,
+  rawEventsForSemantics,
+  accounts,
+  variantSpec,
   nDays = 4,
   weekStartsOn = 0,
   timeZone,
@@ -96,6 +108,8 @@ export function CalendarGrid({
   onSlotClick,
   onSlotRangeSelect,
   onDayOverflowClick,
+  onMonthOverflowOpenChange,
+  dismissOverflowSeq,
   interactionMode = "default",
   slotStepMinutes = 15,
   defaultSlotDurationMinutes = 30,
@@ -109,7 +123,6 @@ export function CalendarGrid({
   range: externalRange,
   onRangeChange,
 }: CalendarGridProps) {
-  // Keep initial SSR + first client hydration deterministic in UTC unless caller passes timeZone explicitly.
   const [hydratedTimeZone, setHydratedTimeZone] = useState<string>("UTC");
   useEffect(() => {
     if (!timeZone && !externalRange) {
@@ -118,6 +131,7 @@ export function CalendarGrid({
   }, [externalRange, timeZone]);
 
   const effectiveTimeZone = timeZone ?? externalRange?.timeZone ?? hydratedTimeZone;
+  const accountColorById = useMemo(() => buildAccountColorMap(accounts), [accounts]);
 
   const range = useMemo(
     () =>
@@ -140,12 +154,21 @@ export function CalendarGrid({
   return (
     <section
       aria-label="Unified calendar grid"
-      className={`flex h-full min-h-0 w-full flex-col overflow-hidden bg-[#0b0d12] ${className}`}
+      data-davecal-variant={variantSpec?.id}
+      style={{
+        backgroundColor: "var(--dc-grid-bg)",
+        color: "var(--dc-app-ink)",
+        fontFamily: "var(--dc-font-sans)",
+      }}
+      className={`flex h-full min-h-0 w-full flex-col overflow-hidden ${className}`}
     >
       {viewMode === "month" ? (
         <MonthGrid
           range={range}
           events={events}
+          rawEventsForSemantics={rawEventsForSemantics}
+          variantSpec={variantSpec}
+          accountColorById={accountColorById}
           selectedEventKey={selectedEventKey}
           focusedEventKey={focusedEventKey}
           onSelectEvent={onSelectEvent}
@@ -158,6 +181,8 @@ export function CalendarGrid({
           registerCancelEventDrag={registerCancelEventDrag}
           onDayClick={onSlotClick}
           onDayOverflowClick={onDayOverflowClick}
+          onOverflowOpenChange={onMonthOverflowOpenChange}
+          dismissOverflowSeq={dismissOverflowSeq}
           interactionMode={interactionMode}
           maxEventsPerCell={maxMonthEventsPerCell}
         />
@@ -165,6 +190,9 @@ export function CalendarGrid({
         <TimeGrid
           range={range}
           events={events}
+          rawEventsForSemantics={rawEventsForSemantics}
+          variantSpec={variantSpec}
+          accountColorById={accountColorById}
           hourHeightPx={hourHeightPx}
           secondaryTimeZones={secondaryTimeZones}
           timezoneGutterSlot={timezoneGutterSlot}

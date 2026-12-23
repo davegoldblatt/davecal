@@ -11,19 +11,30 @@ import {
   addMinutesToIso,
   canDragMergedEventCard,
   compareDateKeys,
+  computeDayScheduleSemantics,
   computeMonthGridLayout,
   createTrailingClickShield,
   gridSlotToIso,
   hasExceededDragThreshold,
   hexToRgba,
+  isBannerEvent,
   normalizeHexColor,
   resolveDayShiftEventDrop,
 } from "../../client/layout";
+import { handleDialogTabTrap } from "../../client/keyboard/focusTrap";
+import {
+  BASELINE_VARIANT,
+  resolveAccountChord,
+  type VariantSpec,
+} from "../../client/theme/variants";
 import { EventCard } from "./EventCard";
 
 export interface MonthGridProps {
   range: DateHorizonRange;
   events: readonly MergedCalendarEvent[];
+  rawEventsForSemantics?: readonly MergedCalendarEvent[];
+  variantSpec?: VariantSpec;
+  accountColorById?: ReadonlyMap<string, string>;
   selectedEventKey?: string | null;
   focusedEventKey?: string | null;
   onSelectEvent?: (event: MergedCalendarEvent, anchorEl: HTMLElement) => void;
@@ -42,6 +53,8 @@ export interface MonthGridProps {
   registerCancelEventDrag?: (cancelFn: (() => void) | null) => void;
   onDayClick?: (slot: TimeSlotRange) => void;
   onDayOverflowClick?: (dateKey: string, events: readonly MergedCalendarEvent[]) => void;
+  onOverflowOpenChange?: (open: boolean) => void;
+  dismissOverflowSeq?: number;
   interactionMode?: "default" | "slots" | "disabled";
   maxEventsPerCell?: number;
 }
@@ -80,11 +93,15 @@ interface MonthEventDragPreview {
 }
 
 /**
- * Multi-week Month view grid with multi-day spanning bars and accessible per-day overflow popovers.
+ * Multi-week Month view grid with multi-day spanning bars, dynamic row-height overflow budgeting,
+ * accessible keyboard-trapped overflow drawer, and edition-specific schedule summaries.
  */
 export function MonthGrid({
   range,
   events,
+  rawEventsForSemantics,
+  variantSpec,
+  accountColorById,
   selectedEventKey,
   focusedEventKey,
   onSelectEvent,
@@ -97,11 +114,17 @@ export function MonthGrid({
   registerCancelEventDrag,
   onDayClick,
   onDayOverflowClick,
+  onOverflowOpenChange,
+  dismissOverflowSeq = 0,
   interactionMode = "default",
   maxEventsPerCell = 4,
 }: MonthGridProps) {
+  const spec = variantSpec ?? BASELINE_VARIANT;
+  const isClassic = spec.renderMode === "classic-translucent";
+
   const [overflowDateKey, setOverflowDateKey] = useState<string | null>(null);
   const [dragPreview, setDragPreview] = useState<MonthEventDragPreview | null>(null);
+  const [measuredRowHeightPx, setMeasuredRowHeightPx] = useState<number | null>(null);
   const overflowTriggerRef = useRef<HTMLElement | null>(null);
   const overflowDialogRef = useRef<HTMLDivElement>(null);
   const monthRowsRef = useRef<HTMLDivElement>(null);
@@ -113,15 +136,80 @@ export function MonthGrid({
     null
   );
   const cancelMonthDragRef = useRef<() => void>(() => {});
+  const onOverflowOpenChangeRef = useRef(onOverflowOpenChange);
+  onOverflowOpenChangeRef.current = onOverflowOpenChange;
+  const prevDismissOverflowSeqRef = useRef(dismissOverflowSeq);
 
-  const eventDragEnabled = Boolean(
-    interactionMode === "default" && !overflowDateKey && canStartEventDrag && onEventDrop
-  );
+  useEffect(() => {
+    if (prevDismissOverflowSeqRef.current !== dismissOverflowSeq) {
+      prevDismissOverflowSeqRef.current = dismissOverflowSeq;
+      setOverflowDateKey(null);
+    }
+  }, [dismissOverflowSeq]);
+
+  useEffect(() => {
+    return () => {
+      onOverflowOpenChangeRef.current?.(false);
+    };
+  }, []);
 
   const weekRows = useMemo(
     () => computeMonthGridLayout(events, range.weeks, range.timeZone),
     [events, range.weeks, range.timeZone]
   );
+
+  const overflowDayEvents = useMemo(() => {
+    if (!overflowDateKey) return null;
+    for (const row of weekRows) {
+      const bucket = row.cellsByDateKey[overflowDateKey];
+      if (bucket) return bucket.allEvents;
+    }
+    return null;
+  }, [overflowDateKey, weekRows]);
+
+  const isOverflowDrawerOpen = Boolean(overflowDateKey && overflowDayEvents);
+
+  useEffect(() => {
+    if (overflowDateKey !== null && overflowDayEvents === null) {
+      setOverflowDateKey(null);
+    }
+  }, [overflowDateKey, overflowDayEvents]);
+
+  useEffect(() => {
+    onOverflowOpenChangeRef.current?.(isOverflowDrawerOpen);
+  }, [isOverflowDrawerOpen]);
+
+  const eventDragEnabled = Boolean(
+    interactionMode === "default" && !isOverflowDrawerOpen && canStartEventDrag && onEventDrop
+  );
+
+  const semanticsEvents = rawEventsForSemantics ?? events;
+  const summaryMode = spec.availability.monthDaySummary;
+  const semanticsByDateKey = useMemo(() => {
+    if (summaryMode !== "riley-proportions" && summaryMode !== "turrell-24h-spectrum") {
+      return null;
+    }
+    const map = new Map<string, ReturnType<typeof computeDayScheduleSemantics>>();
+    for (const day of range.days) {
+      map.set(day.dateKey, computeDayScheduleSemantics(semanticsEvents, day, range.timeZone));
+    }
+    return map;
+  }, [range.days, range.timeZone, semanticsEvents, summaryMode]);
+
+  useEffect(() => {
+    const el = monthRowsRef.current;
+    if (!el || typeof ResizeObserver === "undefined" || weekRows.length === 0) return;
+    const update = () => {
+      const h = el.getBoundingClientRect().height;
+      if (h > 0) {
+        setMeasuredRowHeightPx(h / weekRows.length);
+      }
+    };
+    update();
+    const obs = new ResizeObserver(update);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [weekRows.length]);
 
   const weekdayHeaders = range.weeks[0]?.map((day) => day.weekdayShort) ?? [];
 
@@ -409,6 +497,14 @@ export function MonthGrid({
     }
   }, [interactionMode, overflowDateKey]);
 
+  const closeOverflowAndRestoreFocus = () => {
+    setOverflowDateKey(null);
+    const trigger = overflowTriggerRef.current;
+    if (trigger && trigger.isConnected) {
+      requestAnimationFrame(() => trigger.focus());
+    }
+  };
+
   useEffect(() => {
     if (!overflowDateKey) return;
     if (overflowDialogRef.current && typeof overflowDialogRef.current.focus === "function") {
@@ -416,16 +512,13 @@ export function MonthGrid({
     }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
-        setOverflowDateKey(null);
-        const trigger = overflowTriggerRef.current;
-        if (trigger && trigger.isConnected) {
-          requestAnimationFrame(() => trigger.focus());
-        }
+        closeOverflowAndRestoreFocus();
       }
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
+    return () => window.removeEventListener("keydown", handleKeyDown, { capture: true });
   }, [overflowDateKey]);
 
   const handleEmptyDayClick = (dateKey: string) => {
@@ -435,26 +528,32 @@ export function MonthGrid({
     onDayClick?.({ startIso, endIso });
   };
 
-  const overflowDayEvents = useMemo(() => {
-    if (!overflowDateKey) return null;
-    for (const row of weekRows) {
-      const bucket = row.cellsByDateKey[overflowDateKey];
-      if (bucket) return bucket.allEvents;
-    }
-    return null;
-  }, [overflowDateKey, weekRows]);
-
   return (
     <div
       data-view-mode="month"
-      className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[#0b0d12] text-gray-100"
+      style={{
+        backgroundColor: "var(--dc-grid-bg)",
+        color: "var(--dc-app-ink)",
+      }}
+      className="relative flex h-full min-h-0 flex-col overflow-hidden"
     >
       {/* Weekday Header */}
-      <div className="grid shrink-0 grid-cols-7 border-b border-white/10 bg-[#0d1017]">
+      <div
+        style={{
+          backgroundColor: "var(--dc-dayhdr-bg)",
+          borderColor: "var(--dc-header-border)",
+        }}
+        className="grid shrink-0 grid-cols-7 border-b"
+      >
         {weekdayHeaders.map((label) => (
           <div
             key={label}
-            className="border-l border-white/10 py-2 text-center text-[11px] font-semibold uppercase tracking-wider text-gray-400 first:border-l-0"
+            style={{
+              borderColor: "var(--dc-header-border)",
+              color: "var(--dc-dayhdr-muted)",
+              fontFamily: "var(--dc-font-dayhdr)",
+            }}
+            className="border-l py-2 text-center text-[11px] font-semibold uppercase tracking-wider first:border-l-0"
           >
             {label}
           </div>
@@ -468,19 +567,32 @@ export function MonthGrid({
         style={{ gridTemplateRows: `repeat(${weekRows.length}, minmax(0, 1fr))` }}
       >
         {weekRows.map((row) => {
-          const visibleBanners = row.banners.filter((b) => b.trackIndex < MAX_WEEK_BANNER_TRACKS);
-          const visibleBannerTracks = Math.min(row.bannerTrackCount, MAX_WEEK_BANNER_TRACKS);
+          const hasSummaryBar =
+            summaryMode === "riley-proportions" || summaryMode === "turrell-24h-spectrum";
+          const headerOffsetPx = hasSummaryBar ? 38 : 28;
+          const summaryExtraPx = hasSummaryBar ? 10 : 0;
+
+          const dynamicBannerCap =
+            measuredRowHeightPx !== null && measuredRowHeightPx < 92
+              ? 1
+              : MAX_WEEK_BANNER_TRACKS;
+          const visibleBanners = row.banners.filter((b) => b.trackIndex < dynamicBannerCap);
+          const visibleBannerTracks = Math.min(row.bannerTrackCount, dynamicBannerCap);
           const bannerAreaPx = visibleBannerTracks * BANNER_HEIGHT_PX;
 
           return (
             <div
               key={row.weekIndex}
               data-month-week={row.weekIndex}
-              className="relative grid grid-cols-7 border-b border-white/10 last:border-b-0"
+              style={{ borderColor: "var(--dc-col-border)" }}
+              className="relative grid grid-cols-7 border-b last:border-b-0"
             >
               {/* Spanning All-Day / Multi-Day Banners */}
               {visibleBannerTracks > 0 ? (
-                <div className="pointer-events-none absolute right-0 left-0 top-[26px] z-10">
+                <div
+                  className="pointer-events-none absolute right-0 left-0 z-10"
+                  style={{ top: `${headerOffsetPx}px` }}
+                >
                   {visibleBanners.map((banner) => {
                     const leftPct = (banner.startCol / 7) * 100;
                     const widthPct = (banner.spanCols / 7) * 100;
@@ -506,6 +618,8 @@ export function MonthGrid({
                           event={banner.event}
                           timeZone={range.timeZone}
                           variant="banner"
+                          variantSpec={spec}
+                          accountColorById={accountColorById}
                           continuesBefore={banner.continuesBefore}
                           continuesAfter={banner.continuesAfter}
                           isDraggable={isBannerDraggable}
@@ -532,21 +646,41 @@ export function MonthGrid({
               {/* 7 Day Cells */}
               {row.days.map((day, colIdx) => {
                 const bucket = row.cellsByDateKey[day.dateKey];
+                const daySem = semanticsByDateKey?.get(day.dateKey) ?? null;
                 const visibleBannersInCell = visibleBanners.filter(
                   (b) => colIdx >= b.startCol && colIdx < b.startCol + b.spanCols
                 ).length;
                 const hiddenBannersInCell = row.banners.filter(
                   (b) =>
-                    b.trackIndex >= MAX_WEEK_BANNER_TRACKS &&
+                    b.trackIndex >= dynamicBannerCap &&
                     colIdx >= b.startCol &&
                     colIdx < b.startCol + b.spanCols
                 ).length;
 
-                const remainingSlots = Math.max(0, maxEventsPerCell - visibleBannersInCell);
                 const timedEvents = bucket?.timedEvents ?? [];
-                const visibleTimed = timedEvents.slice(0, remainingSlots);
+                const chipPitchPx = 22;
+                const usedTopPx = 36 + summaryExtraPx + bannerAreaPx;
+                const availableForChipsPx =
+                  measuredRowHeightPx !== null ? Math.max(0, measuredRowHeightPx - usedTopPx) : null;
+                const heightChipCap =
+                  availableForChipsPx !== null
+                    ? Math.max(0, Math.floor(availableForChipsPx / chipPitchPx))
+                    : maxEventsPerCell;
+
+                const logicalCap = Math.max(0, maxEventsPerCell - visibleBannersInCell);
+                const effectiveTimedSlots = Math.min(logicalCap, heightChipCap);
+
+                const visibleTimed = timedEvents.slice(0, effectiveTimedSlots);
                 const hiddenTimedCount = Math.max(0, timedEvents.length - visibleTimed.length);
                 const hiddenTotal = hiddenBannersInCell + hiddenTimedCount;
+
+                const remainingBelowChipsPx =
+                  availableForChipsPx !== null
+                    ? availableForChipsPx - visibleTimed.length * chipPitchPx
+                    : 24;
+                const putOverflowInHeader =
+                  hiddenTotal > 0 && measuredRowHeightPx !== null && remainingBelowChipsPx < 18;
+
                 const isDropTargetDay = Boolean(
                   dragPreview &&
                     compareDateKeys(day.dateKey, dragPreview.targetStartDateKey) >= 0 &&
@@ -554,6 +688,46 @@ export function MonthGrid({
                 );
                 const isDropPrimaryStartDay =
                   dragPreview?.targetStartDateKey === day.dateKey;
+                const isWeekend = day.dayOfWeek === 0 || day.dayOfWeek === 6;
+
+                const cellBg = isDropTargetDay
+                  ? hexToRgba(spec.canvas.focusRing, 0.14)
+                  : !day.isCurrentMonth
+                    ? "var(--dc-offmonth-bg)"
+                    : day.isToday
+                      ? "var(--dc-today-col-bg)"
+                      : isWeekend
+                        ? "var(--dc-weekend-col-bg)"
+                        : "var(--dc-grid-bg)";
+
+                const renderOverflowButton = (compactHeader: boolean) => (
+                  <button
+                    type="button"
+                    data-month-overflow={day.dateKey}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (interactionMode === "disabled") return;
+                      if (onDayOverflowClick && bucket) {
+                        onDayOverflowClick(day.dateKey, bucket.allEvents);
+                      } else {
+                        overflowTriggerRef.current = e.currentTarget;
+                        setOverflowDateKey(day.dateKey);
+                      }
+                    }}
+                    style={{
+                      color: isClassic ? "#93C5FD" : "var(--dc-app-ink)",
+                      backgroundColor: isClassic
+                        ? "transparent"
+                        : "var(--dc-subtle-bg)",
+                      fontFamily: "var(--dc-font-mono)",
+                    }}
+                    className={`dc-focusable ${
+                      compactHeader ? "px-1 py-[1px] text-[9.5px]" : "mt-0.5 w-fit px-1 py-0.5 text-[10px]"
+                    } shrink-0 rounded font-semibold hover:opacity-85`}
+                  >
+                    +{hiddenTotal} more
+                  </button>
+                );
 
                 return (
                   <div
@@ -561,25 +735,119 @@ export function MonthGrid({
                     data-month-day={day.dateKey}
                     data-month-drop-target={isDropTargetDay ? "true" : undefined}
                     onClick={() => handleEmptyDayClick(day.dateKey)}
-                    className={`relative flex min-h-0 flex-col border-l border-white/10 p-1.5 transition first:border-l-0 ${
-                      isDropTargetDay
-                        ? "bg-blue-500/10 ring-1 ring-inset ring-blue-400/60"
-                        : `hover:bg-white/[0.02] ${day.isCurrentMonth ? "" : "bg-black/25"}`
-                    }`}
+                    style={{
+                      borderColor: "var(--dc-col-border)",
+                      backgroundColor: cellBg,
+                      backgroundImage:
+                        !day.isCurrentMonth && spec.texture.offMonthHalftone
+                          ? "radial-gradient(circle, rgba(18,18,22,0.14) 1px, transparent 1.1px)"
+                          : undefined,
+                      backgroundSize:
+                        !day.isCurrentMonth && spec.texture.offMonthHalftone
+                          ? "6px 6px"
+                          : undefined,
+                    }}
+                    className="relative flex min-h-0 flex-col border-l p-1.5 transition first:border-l-0"
                   >
-                    <div className="mb-1 flex items-center justify-between">
+                    <div className="mb-1 flex shrink-0 items-center justify-between gap-1">
                       <span
-                        className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-[11px] font-semibold ${
-                          day.isToday
-                            ? "bg-blue-600 text-white"
-                            : day.isCurrentMonth
-                              ? "text-gray-200"
-                              : "text-gray-500"
+                        style={{
+                          fontFamily: "var(--dc-font-dayhdr)",
+                          ...(day.isToday
+                            ? {
+                                backgroundColor: "var(--dc-today-badge-bg)",
+                                color: "var(--dc-today-badge-ink)",
+                                borderRadius: "var(--dc-month-today-radius)",
+                                boxShadow: "var(--dc-month-today-shadow)",
+                              }
+                            : {
+                                color: day.isCurrentMonth
+                                  ? "var(--dc-app-ink)"
+                                  : "var(--dc-app-muted)",
+                              }),
+                        }}
+                        className={`inline-flex h-5 min-w-5 items-center justify-center px-1 ${
+                          spec.id === "v2"
+                            ? "text-[14px] font-black tracking-tight"
+                            : "rounded-full text-[11px] font-semibold"
                         }`}
                       >
                         {day.dayNumber === 1 ? `${day.monthShort} 1` : day.dayNumber}
                       </span>
+
+                      <div className="flex items-center gap-1">
+                        {summaryMode === "riley-proportions" && daySem?.hasConflict ? (
+                          <span
+                            title="Scheduling conflict"
+                            aria-label="Scheduling conflict"
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: spec.availability.conflictPrimaryColor,
+                            }}
+                          />
+                        ) : null}
+                        {putOverflowInHeader ? renderOverflowButton(true) : null}
+                      </div>
                     </div>
+
+                    {/* V9: Working-Day Occupied vs. Free Proportion Bar (Working-hours denominator!) */}
+                    {summaryMode === "riley-proportions" && daySem ? (
+                      <div
+                        aria-hidden="true"
+                        data-month-riley-bar={day.dateKey}
+                        className="mb-1 flex h-[4px] w-full shrink-0 overflow-hidden rounded-[1px]"
+                        style={{ backgroundColor: spec.availability.rileyFreeColor }}
+                      >
+                        <span
+                          style={{
+                            width: `${Math.round(daySem.workingOccupiedRatio * 100)}%`,
+                            backgroundColor: daySem.hasConflict
+                              ? spec.availability.conflictPrimaryColor
+                              : spec.availability.rileyOccupiedColor,
+                          }}
+                          className="h-full"
+                        />
+                      </div>
+                    ) : null}
+
+                    {/* V10 & V★: Chronological 24-Hour Horizon Aperture Spectrum Strip (Full-day elapsed ratio!) */}
+                    {summaryMode === "turrell-24h-spectrum" && daySem ? (
+                      <div
+                        aria-hidden="true"
+                        data-month-horizon-spectrum={day.dateKey}
+                        className="relative mb-1 h-[4px] w-full shrink-0 overflow-hidden rounded-[1px]"
+                        style={{
+                          backgroundColor: spec.isLightCanvas
+                            ? "rgba(22, 19, 32, 0.10)"
+                            : "rgba(92, 225, 230, 0.24)",
+                        }}
+                      >
+                        {daySem.fullDaySegments.map((seg, sIdx) => {
+                          if (seg.kind === "free") return null;
+                          const segColor =
+                            seg.kind === "conflict"
+                              ? spec.availability.conflictPrimaryColor
+                              : seg.primaryAccountId || seg.primaryColorHex
+                                ? resolveAccountChord(spec, {
+                                    accountId: seg.primaryAccountId,
+                                    fallbackColorHex: seg.primaryColorHex,
+                                    accountColorById,
+                                  }).edge
+                                : spec.availability.rileyOccupiedColor;
+                          return (
+                            <span
+                              key={sIdx}
+                              style={{
+                                left: `${seg.startRatio * 100}%`,
+                                width: `${Math.max(2, (seg.endRatio - seg.startRatio) * 100)}%`,
+                                backgroundColor: segColor,
+                              }}
+                              className="absolute top-0 bottom-0"
+                            />
+                          );
+                        })}
+                      </div>
+                    ) : null}
 
                     {bannerAreaPx > 0 ? (
                       <div style={{ height: `${bannerAreaPx}px` }} className="shrink-0" />
@@ -597,6 +865,8 @@ export function MonthGrid({
                             event={event}
                             timeZone={range.timeZone}
                             variant="month-chip"
+                            variantSpec={spec}
+                            accountColorById={accountColorById}
                             isDraggable={isChipDraggable}
                             isDraggingSource={isDraggingSource}
                             isSelected={selectedEventKey === event.mergeKey}
@@ -615,47 +885,50 @@ export function MonthGrid({
                         );
                       })}
 
-                      {hiddenTotal > 0 ? (
-                        <button
-                          type="button"
-                          data-month-overflow={day.dateKey}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (interactionMode === "disabled") return;
-                            if (onDayOverflowClick && bucket) {
-                              onDayOverflowClick(day.dateKey, bucket.allEvents);
-                            } else {
-                              overflowTriggerRef.current = e.currentTarget;
-                              setOverflowDateKey(day.dateKey);
-                            }
-                          }}
-                          className="mt-0.5 w-fit rounded px-1 py-0.5 text-[10px] font-medium text-blue-300 hover:bg-white/10"
-                        >
-                          +{hiddenTotal} more
-                        </button>
-                      ) : null}
+                      {hiddenTotal > 0 && !putOverflowInHeader ? renderOverflowButton(false) : null}
                     </div>
 
                     {isDropPrimaryStartDay && dragPreview ? (
                       <div
                         data-event-drag-preview="true"
                         data-preview-label={dragPreview.previewLabel}
-                        style={{
-                          backgroundColor: hexToRgba(
-                            normalizeHexColor(dragPreview.previewEvent.primaryColorHex),
-                            0.38
-                          ),
-                          borderColor: normalizeHexColor(
-                            dragPreview.previewEvent.primaryColorHex
-                          ),
-                          borderLeftWidth: "3px",
-                        }}
-                        className="pointer-events-none absolute right-1.5 bottom-1.5 left-1.5 z-30 flex items-center justify-between gap-1 overflow-hidden rounded-[4px] border px-1.5 py-1 text-[10px] font-semibold text-white shadow-2xl shadow-black/80 ring-2 ring-white/90"
+                        style={
+                          isClassic
+                            ? {
+                                backgroundColor: hexToRgba(
+                                  normalizeHexColor(dragPreview.previewEvent.primaryColorHex),
+                                  0.38
+                                ),
+                                borderColor: normalizeHexColor(
+                                  dragPreview.previewEvent.primaryColorHex
+                                ),
+                                borderLeftWidth: "3px",
+                              }
+                            : {
+                                backgroundColor: spec.palette.dragPreview.fill,
+                                color: spec.palette.dragPreview.ink,
+                                borderColor: spec.palette.dragPreview.border,
+                                borderLeftWidth: "3px",
+                                borderRadius: `${spec.geometry.radiusPx}px`,
+                              }
+                        }
+                        className={`pointer-events-none absolute right-1.5 bottom-1.5 left-1.5 z-30 flex items-center justify-between gap-1 overflow-hidden border px-1.5 py-1 text-[10px] font-semibold shadow-2xl ${
+                          isClassic
+                            ? "rounded-[4px] text-white shadow-black/80 ring-2 ring-white/90"
+                            : ""
+                        }`}
                       >
                         <span className="truncate">
                           {dragPreview.previewEvent.title || "(No title)"}
                         </span>
-                        <span className="shrink-0 font-mono text-[9px] text-white/90">
+                        <span
+                          className="shrink-0 font-mono text-[9px]"
+                          style={{
+                            color: isClassic
+                              ? "rgba(255,255,255,0.9)"
+                              : spec.palette.dragPreview.metaInk,
+                          }}
+                        >
                           {dragPreview.previewLabel}
                         </span>
                       </div>
@@ -673,30 +946,40 @@ export function MonthGrid({
         <div
           ref={overflowDialogRef}
           role="dialog"
+          aria-modal="true"
           aria-label={`Events for ${overflowDateKey}`}
           tabIndex={-1}
+          data-keyboard-modal="true"
           data-month-overflow-dialog={overflowDateKey}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.key === "Process" || e.keyCode === 229) {
+              return;
+            }
+            handleDialogTabTrap(e, overflowDialogRef.current);
+          }}
           className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 p-4 outline-none backdrop-blur-xs"
-          onClick={() => setOverflowDateKey(null)}
+          onClick={closeOverflowAndRestoreFocus}
         >
           <div
-            className="w-full max-w-sm rounded-xl border border-white/15 bg-[#131722] p-3 shadow-2xl"
+            style={{
+              backgroundColor: "var(--dc-panel-bg)",
+              color: "var(--dc-panel-ink)",
+              borderColor: "var(--dc-panel-border)",
+            }}
+            className="w-full max-w-sm rounded-xl border p-3 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-200">
+            <div
+              style={{ borderColor: "var(--dc-subtle-border)" }}
+              className="mb-2 flex items-center justify-between border-b pb-2"
+            >
+              <h3 className="text-xs font-semibold uppercase tracking-wider">
                 {overflowDateKey} ({overflowDayEvents.length})
               </h3>
               <button
                 type="button"
-                onClick={() => {
-                  setOverflowDateKey(null);
-                  const trigger = overflowTriggerRef.current;
-                  if (trigger && trigger.isConnected) {
-                    requestAnimationFrame(() => trigger.focus());
-                  }
-                }}
-                className="rounded px-1.5 py-0.5 text-xs text-gray-400 hover:bg-white/10 hover:text-white"
+                onClick={closeOverflowAndRestoreFocus}
+                className="dc-focusable rounded px-1.5 py-0.5 text-xs opacity-80 hover:opacity-100"
               >
                 Close
               </button>
@@ -707,11 +990,12 @@ export function MonthGrid({
                   key={`${event.mergeKey}::${event.primaryEventId}::overflow`}
                   event={event}
                   timeZone={range.timeZone}
-                  variant={event.isAllDay ? "banner" : "month-chip"}
+                  variant={isBannerEvent(event) ? "banner" : "month-chip"}
+                  variantSpec={spec}
+                  accountColorById={accountColorById}
                   isSelected={selectedEventKey === event.mergeKey}
                   isFocused={focusedEventKey === event.mergeKey}
                   onClick={(ev, el) => {
-                    // Keep the visible "+N more" button as the focus return target once this drawer unmounts.
                     const returnTarget =
                       overflowTriggerRef.current && overflowTriggerRef.current.isConnected
                         ? overflowTriggerRef.current

@@ -95,9 +95,17 @@ import {
   TimezoneGutterBody,
   TimezoneGutterHeader,
 } from "./TimezoneGutter";
+import { ThemeGalleryModal } from "./ThemeGalleryModal";
+import {
+  getVariantSpec,
+  resolveAccountIndicatorColors,
+  useThemePreference,
+} from "../client/theme";
 
 interface DavecalDesktopBridge {
   syncState?: (payload: unknown) => void;
+  setTheme?: (themeId: string) => void;
+  getInitialThemeId?: () => string;
   openExternalMeeting?: (url: string) => Promise<{ ok?: boolean; error?: string } | unknown>;
   startGoogleOAuth?: (startPath: string) => Promise<{ ok?: boolean; error?: string } | unknown>;
   onFocusEvent?: (callback: (eventId: string) => void) => () => void;
@@ -125,6 +133,7 @@ function runAtomicUiCommit<T>(fn: () => T): T {
 }
 
 export function DavecalWorkspace() {
+  const theme = useThemePreference();
   const cache = useCalendarCache({ autoInit: true });
   const [toast, setToast] = useState<{ message: string; priority: "normal" | "error" } | null>(null);
 
@@ -307,6 +316,12 @@ export function DavecalWorkspace() {
   const [commandCenterOpen, setCommandCenterOpen] = useState<boolean>(false);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [shortcutHudOpen, setShortcutHudOpen] = useState<boolean>(false);
+  const [themeGalleryOpen, setThemeGalleryOpen] = useState<boolean>(false);
+  const [galleryReturnFocusEl, setGalleryReturnFocusEl] = useState<HTMLElement | null>(null);
+  const [accountSettingsOpen, setAccountSettingsOpen] = useState<boolean>(false);
+  const [monthOverflowOpen, setMonthOverflowOpen] = useState<boolean>(false);
+  const [dismissPopoversSeq, setDismissPopoversSeq] = useState<number>(0);
+  const themeButtonRef = useRef<HTMLButtonElement | null>(null);
   const [quickCreateOpen, setQuickCreateOpen] = useState<boolean>(false);
   const [quickCreateSlot, setQuickCreateSlot] = useState<TimeSlotRange | null>(null);
   const [quickCreateAccountId, setQuickCreateAccountId] = useState<string | null>(null);
@@ -337,6 +352,9 @@ export function DavecalWorkspace() {
     commandCenterOpen ||
     searchOpen ||
     shortcutHudOpen ||
+    themeGalleryOpen ||
+    accountSettingsOpen ||
+    monthOverflowOpen ||
     slotsActive ||
     tzPickerOpen ||
     isEventDragActive;
@@ -505,18 +523,50 @@ export function DavecalWorkspace() {
     setQuickCreateSubCalId(null);
   }, []);
 
-  const closeTransientDialogs = useCallback(
-    (options?: { keepQuickCreate?: boolean }) => {
+  const cancelThemePreviewAction = theme.cancelPreview;
+
+  const closeThemeGalleryWithRevert = useCallback(() => {
+    cancelThemePreviewAction();
+    setThemeGalleryOpen(false);
+  }, [cancelThemePreviewAction]);
+
+  const openThemeGallery = useCallback(
+    (returnFocus?: HTMLElement | null) => {
       setCommandCenterOpen(false);
       setSearchOpen(false);
       setShortcutHudOpen(false);
       setPopoverOpen(false);
       setTzPickerOpen(false);
+      setDismissPopoversSeq((s) => s + 1);
+      closeQuickCreate();
+      setGalleryReturnFocusEl(
+        returnFocus ??
+          (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : themeButtonRef.current),
+      );
+      setThemeGalleryOpen(true);
+    },
+    [closeQuickCreate],
+  );
+
+  const closeTransientDialogs = useCallback(
+    (options?: { keepQuickCreate?: boolean; keepThemeGallery?: boolean }) => {
+      setCommandCenterOpen(false);
+      setSearchOpen(false);
+      setShortcutHudOpen(false);
+      setPopoverOpen(false);
+      setTzPickerOpen(false);
+      setDismissPopoversSeq((s) => s + 1);
+      if (!options?.keepThemeGallery) {
+        cancelThemePreviewAction();
+        setThemeGalleryOpen(false);
+      }
       if (!options?.keepQuickCreate) {
         closeQuickCreate();
       }
     },
-    [closeQuickCreate],
+    [cancelThemePreviewAction, closeQuickCreate],
   );
 
   const mergedEvents = useMemo(
@@ -691,10 +741,13 @@ export function DavecalWorkspace() {
       setCommandCenterOpen(false);
       setSearchOpen(false);
       setShortcutHudOpen(false);
+      setDismissPopoversSeq((s) => s + 1);
+      cancelThemePreviewAction();
+      setThemeGalleryOpen(false);
       closeQuickCreate();
       setPopoverOpen(true);
     },
-    [closeQuickCreate],
+    [cancelThemePreviewAction, closeQuickCreate],
   );
 
   useEffect(() => {
@@ -1900,8 +1953,11 @@ export function DavecalWorkspace() {
 
   // Active overlay priority for Vimcal keyboard controller
   const activeOverlay: ActiveOverlay = useMemo(() => {
-    if (editModal || tzPickerOpen) return "external-modal";
+    if (editModal || tzPickerOpen || accountSettingsOpen || monthOverflowOpen) {
+      return "external-modal";
+    }
     if (commandCenterOpen) return "command-center";
+    if (themeGalleryOpen) return "theme-gallery";
     if (searchOpen) return "search";
     if (shortcutHudOpen) return "shortcut-hud";
     if (quickCreateOpen) return "quick-create";
@@ -1909,14 +1965,17 @@ export function DavecalWorkspace() {
     if (slotsActive) return "slots";
     return "none";
   }, [
+    accountSettingsOpen,
     commandCenterOpen,
     editModal,
+    monthOverflowOpen,
     popoverOpen,
     quickCreateOpen,
     searchOpen,
     selectedEvent,
     shortcutHudOpen,
     slotsActive,
+    themeGalleryOpen,
     tzPickerOpen,
   ]);
 
@@ -2056,9 +2115,12 @@ export function DavecalWorkspace() {
     preferredRsvpEventId: activeParticipation?.eventId ?? null,
     preferredRsvpSubCalendarId: activeParticipation?.subCalendarId ?? null,
     activeOverlay,
-    isModalOpen: Boolean(editModal || tzPickerOpen),
+    isModalOpen: Boolean(
+      editModal || tzPickerOpen || accountSettingsOpen || monthOverflowOpen,
+    ),
     isSlotsActive: slotsActive,
     isEventDragActive,
+    isPointerGestureActive: () => isGridPointerDownRef.current,
     onCancelEventDrag: handleCancelEventDrag,
     onStepPeriod: (nextDate) => setAnchorDate(nextDate),
     onFocusEvent: (ev) => {
@@ -2130,6 +2192,18 @@ export function DavecalWorkspace() {
       setShortcutHudOpen(next);
     },
     onCloseShortcutHud: () => setShortcutHudOpen(false),
+    onToggleThemeGallery: () => {
+      if (themeGalleryOpen) {
+        closeThemeGalleryWithRevert();
+      } else {
+        openThemeGallery(
+          typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : themeButtonRef.current,
+        );
+      }
+    },
+    onCloseThemeGallery: closeThemeGalleryWithRevert,
     onToggleCommandCenter: () => {
       const next = !commandCenterOpen;
       closeTransientDialogs();
@@ -2177,16 +2251,29 @@ export function DavecalWorkspace() {
     [activeZonesForSlots, referenceDateYmd, timezoneGutterOpen],
   );
 
+  const editAccountColorHex = editModal
+    ? controls.orderedAccounts.find((a) => a.id === editModal.participation.accountId)
+        ?.colorHex ?? editModal.participation.colorHex
+    : null;
+  const editAccountIndicator =
+    editModal && editAccountColorHex
+      ? resolveAccountIndicatorColors(
+          theme.activeSpec,
+          editAccountColorHex,
+          theme.activeSpec.canvas.panelBg,
+        )
+      : null;
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0b0d12] text-gray-100">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--dc-app-bg)] text-[var(--dc-app-ink)]">
       {/* Top Toolbar: macOS traffic-light safe inset + Horizon Nav + Quick Actions */}
-      <header className="flex shrink-0 flex-col border-b border-white/10 bg-[#0e1118]">
-        <div className="app-drag-region flex items-center justify-between gap-3 px-4 pt-2.5 pb-2 pl-20">
-          <div className="flex items-center gap-2.5">
-            <span className="text-sm font-semibold tracking-tight text-white">
+      <header className="flex shrink-0 flex-col border-b border-[var(--dc-header-border)] bg-[var(--dc-header-bg)] text-[var(--dc-header-ink)]">
+        <div className="app-drag-region flex items-center justify-between gap-2 px-4 pt-2.5 pb-2 pl-20">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="hidden shrink-0 text-sm font-semibold tracking-tight text-[var(--dc-header-ink)] lg:inline">
               davecal
             </span>
-            <div className="app-no-drag flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5">
+            <div className="app-no-drag flex shrink-0 items-center rounded-lg border border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] p-0.5">
               <button
                 type="button"
                 onClick={() =>
@@ -2195,7 +2282,7 @@ export function DavecalWorkspace() {
                   )
                 }
                 title="Previous period (h)"
-                className="rounded px-2 py-1 text-xs text-gray-300 hover:bg-white/10 hover:text-white"
+                className="dc-header-focusable rounded px-2 py-1 text-xs text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)]"
               >
                 ←
               </button>
@@ -2203,7 +2290,7 @@ export function DavecalWorkspace() {
                 type="button"
                 onClick={handleJumpToToday}
                 title="Jump to Today (t)"
-                className="rounded px-2.5 py-1 text-xs font-medium text-gray-200 hover:bg-white/10 hover:text-white"
+                className="dc-header-focusable rounded px-2.5 py-1 text-xs font-medium text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)]"
               >
                 Today
               </button>
@@ -2215,19 +2302,22 @@ export function DavecalWorkspace() {
                   )
                 }
                 title="Next period (l)"
-                className="rounded px-2 py-1 text-xs text-gray-300 hover:bg-white/10 hover:text-white"
+                className="dc-header-focusable rounded px-2 py-1 text-xs text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)]"
               >
                 →
               </button>
             </div>
-            <h1 className="text-sm font-semibold text-gray-100">
+            <h1
+              title={activeRangeLabel}
+              className="min-w-0 truncate text-sm font-semibold text-[var(--dc-header-ink)]"
+            >
               {activeRangeLabel}
             </h1>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="app-no-drag flex shrink-0 items-center gap-1 whitespace-nowrap xl:gap-2">
             {/* View Switcher */}
-            <div className="app-no-drag flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5 text-xs">
+            <div className="flex items-center rounded-lg border border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] p-0.5 text-xs">
               {(
                 [
                   { label: "Day", mode: "day", keyHint: "D" },
@@ -2243,10 +2333,10 @@ export function DavecalWorkspace() {
                     type="button"
                     onClick={() => setViewMode(item.mode)}
                     title={`${item.label} view (${item.keyHint})`}
-                    className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    className={`dc-header-focusable rounded-md px-2 py-1 font-medium transition xl:px-2.5 ${
                       active
-                        ? "bg-blue-600 text-white shadow-sm"
-                        : "text-gray-300 hover:bg-white/10 hover:text-white"
+                        ? "bg-[var(--dc-tab-active-bg)] text-[var(--dc-tab-active-ink)] shadow-sm"
+                        : "text-[var(--dc-header-ink)] opacity-85 hover:bg-[var(--dc-header-ctrl-hover-bg)] hover:opacity-100"
                     }`}
                   >
                     {item.label}
@@ -2259,10 +2349,10 @@ export function DavecalWorkspace() {
               type="button"
               onClick={() => openQuickCreate(null)}
               title="Quick create event (c)"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-blue-500"
+              className="dc-header-focusable inline-flex items-center gap-1 rounded-lg bg-[var(--dc-cta-bg)] px-2.5 py-1 text-xs font-semibold text-[var(--dc-cta-ink)] transition hover:opacity-90"
             >
               <span>+ Event</span>
-              <kbd className="rounded bg-black/25 px-1 font-mono text-[10px] text-blue-100">
+              <kbd className="hidden rounded bg-black/20 px-1 font-mono text-[10px] opacity-90 xl:inline">
                 C
               </kbd>
             </button>
@@ -2275,41 +2365,95 @@ export function DavecalWorkspace() {
                 setSlotsActive((s) => !s);
               }}
               title="Drag-to-copy availability Slots (a)"
-              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+              className={`dc-header-focusable inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition xl:px-2.5 ${
                 slotsActive
-                  ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
-                  : "border-white/10 bg-white/[0.04] text-gray-300 hover:bg-white/10"
+                  ? "border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] text-[var(--dc-slot-ink)]"
+                  : "border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)]"
               }`}
             >
               <span>Slots</span>
-              <kbd className="font-mono text-[10px] opacity-75">A</kbd>
+              <kbd className="hidden font-mono text-[10px] opacity-75 xl:inline">A</kbd>
             </button>
 
             <button
               type="button"
               onClick={handleToggleTimezoneGutter}
               title="Toggle multi-timezone gutter (z)"
-              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+              className={`dc-header-focusable inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition xl:px-2.5 ${
                 timezoneGutterOpen
-                  ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
-                  : "border-white/10 bg-white/[0.04] text-gray-300 hover:bg-white/10"
+                  ? "border-[var(--dc-header-ctrl-border)] bg-[var(--dc-tab-active-bg)] text-[var(--dc-tab-active-ink)]"
+                  : "border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)]"
               }`}
             >
               <span>TZ</span>
-              <kbd className="font-mono text-[10px] opacity-75">Z</kbd>
+              <kbd className="hidden font-mono text-[10px] opacity-75 xl:inline">Z</kbd>
             </button>
 
             <button
               type="button"
+              aria-label="Search events"
               onClick={() => {
                 closeTransientDialogs();
                 setSearchOpen(true);
               }}
               title="Instant search (s or /)"
-              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-gray-300 hover:bg-white/10"
+              className="dc-header-focusable inline-flex items-center gap-1 rounded-lg border border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] px-2 py-1 text-xs font-medium text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)] xl:px-2.5"
             >
-              <span>Search</span>
-              <kbd className="font-mono text-[10px] opacity-75">S</kbd>
+              <svg
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                className="h-3.5 w-3.5 shrink-0"
+                aria-hidden="true"
+              >
+                <circle cx="7" cy="7" r="4.5" />
+                <path d="M10.5 10.5L14 14" strokeLinecap="round" />
+              </svg>
+              <span className="hidden lg:inline">Search</span>
+              <kbd className="hidden font-mono text-[10px] opacity-75 xl:inline">S</kbd>
+            </button>
+
+            <button
+              ref={themeButtonRef}
+              type="button"
+              data-testid="theme-gallery-trigger"
+              aria-label={
+                theme.isHydrated
+                  ? `Color edition (${theme.activeSpec.code} · ${theme.activeSpec.name})`
+                  : "Color edition gallery"
+              }
+              aria-haspopup="dialog"
+              aria-expanded={themeGalleryOpen}
+              onClick={(e) => {
+                if (e.altKey) {
+                  const swapped = theme.swapPinnedTheme();
+                  const nextSpec = getVariantSpec(swapped.nextActive);
+                  showToast(`Switched to ${nextSpec.code} · ${nextSpec.name}`);
+                  return;
+                }
+                if (themeGalleryOpen) {
+                  closeThemeGalleryWithRevert();
+                } else {
+                  openThemeGallery(e.currentTarget);
+                }
+              }}
+              title={
+                theme.isHydrated
+                  ? `Theme Gallery: ${theme.activeSpec.code} · ${theme.activeSpec.name} (⇧T) · Option-click to swap with ${theme.pinnedSpec.code}`
+                  : "Theme Gallery (⇧T) · Option-click to swap pinned theme"
+              }
+              className="dc-header-focusable inline-flex items-center gap-1.5 rounded-lg border border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] px-2 py-1 text-xs font-semibold text-[var(--dc-header-ink)] transition hover:bg-[var(--dc-header-ctrl-hover-bg)]"
+            >
+              <span
+                aria-hidden="true"
+                className="h-2.5 w-2.5 shrink-0 rounded-full border"
+                style={{
+                  backgroundColor: "var(--dc-theme-swatch-core)",
+                  borderColor: "var(--dc-theme-swatch-ring)",
+                }}
+              />
+              <span className="dc-theme-code-label font-mono text-[11px] leading-none" />
             </button>
 
             <button
@@ -2319,7 +2463,7 @@ export function DavecalWorkspace() {
                 setCommandCenterOpen(true);
               }}
               title="Command Center (⌘K)"
-              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-gray-300 hover:bg-white/10"
+              className="dc-header-focusable inline-flex items-center gap-1 rounded-lg border border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] px-2 py-1 text-xs font-medium text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)] xl:px-2.5"
             >
               <span>⌘K</span>
             </button>
@@ -2331,7 +2475,7 @@ export function DavecalWorkspace() {
                 setShortcutHudOpen(true);
               }}
               title="Keyboard shortcuts cheat sheet (F)"
-              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-xs font-medium text-gray-300 hover:bg-white/10"
+              className="dc-header-focusable inline-flex items-center gap-1 rounded-lg border border-[var(--dc-header-ctrl-border)] bg-[var(--dc-header-ctrl-bg)] px-2 py-1 text-xs font-medium text-[var(--dc-header-ink)] hover:bg-[var(--dc-header-ctrl-hover-bg)]"
             >
               <kbd className="font-mono text-[11px]">F</kbd>
             </button>
@@ -2346,6 +2490,9 @@ export function DavecalWorkspace() {
           isSyncing={cache.isSyncing}
           lastSyncedAt={cache.lastSyncedAt}
           syncError={cache.syncError ?? controls.actionError}
+          variantSpec={theme.activeSpec}
+          dismissSeq={dismissPopoversSeq}
+          onOpenAccountChange={setAccountSettingsOpen}
           onToggleAccount={controls.toggleAccount}
           onSoloAccount={controls.soloAccount}
           onShowAllAccounts={() => void controls.showAllAccounts()}
@@ -2354,7 +2501,7 @@ export function DavecalWorkspace() {
           onAddAccount={handleAddAccount}
           onReconnectAccount={handleReconnectAccount}
           enableGlobalShortcuts={false}
-          className="border-t border-white/5 px-4 py-1.5"
+          className="border-t border-[var(--dc-header-border)] px-4 py-1.5"
         />
       </header>
 
@@ -2367,14 +2514,14 @@ export function DavecalWorkspace() {
       >
         {cache.isHydrated && cache.accounts.length === 0 ? (
           <div className="pointer-events-none absolute inset-x-0 top-6 z-20 flex justify-center">
-            <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-blue-400/30 bg-[#131826]/95 px-4 py-2.5 shadow-xl backdrop-blur-md">
-              <span className="text-xs text-gray-200">
+            <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] px-4 py-2.5 text-[var(--dc-panel-ink)] shadow-xl backdrop-blur-md">
+              <span className="text-xs">
                 No Google Calendar accounts connected yet. Connect your personal Gmail and Workspace accounts to see them unified here.
               </span>
               <button
                 type="button"
                 onClick={handleAddAccount}
-                className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-500"
+                className="dc-focusable rounded-lg bg-[var(--dc-cta-bg)] px-3 py-1 text-xs font-semibold text-[var(--dc-cta-ink)] hover:opacity-90"
               >
                 + Connect Google Account
               </button>
@@ -2388,7 +2535,9 @@ export function DavecalWorkspace() {
           anchorDate={anchorDate}
           range={activeRange}
           events={gridEvents}
+          rawEventsForSemantics={horizonVisibleEvents}
           accounts={controls.orderedAccounts}
+          variantSpec={theme.activeSpec}
           timeZone={primaryTimeZone}
           hourHeightPx={DEFAULT_HOUR_HEIGHT_PX}
           scrollCurrentTimeRequest={scrollCurrentTimeRequest}
@@ -2396,6 +2545,8 @@ export function DavecalWorkspace() {
           focusedEventKey={focusedMergeKey}
           allDayExpanded={allDayExpanded}
           onToggleAllDayExpanded={setAllDayExpanded}
+          onMonthOverflowOpenChange={setMonthOverflowOpen}
+          dismissOverflowSeq={dismissPopoversSeq}
           interactionMode={quickCreateOpen ? "disabled" : slotsActive ? "slots" : "default"}
           timezoneGutterHeaderSlot={
             timezoneGutterOpen && viewMode !== "month" ? (
@@ -2478,6 +2629,7 @@ export function DavecalWorkspace() {
         event={selectedEvent}
         accounts={controls.orderedAccounts}
         subCalendars={cache.calendars}
+        variantSpec={theme.activeSpec}
         timeZone={primaryTimeZone}
         isOpen={popoverOpen && Boolean(selectedEvent)}
         initialSelectedParticipationKey={pinnedParticipationKey}
@@ -2507,6 +2659,7 @@ export function DavecalWorkspace() {
         isActiveOverlay={activeOverlay === "quick-create"}
         accounts={controls.orderedAccounts}
         subCalendars={cache.calendars}
+        variantSpec={theme.activeSpec}
         selectedAccountId={defaultTargetAccountId}
         selectedSubCalendarId={quickCreateSubCalId}
         onTargetAccountChange={(accId, subCalId) => {
@@ -2532,6 +2685,7 @@ export function DavecalWorkspace() {
         nDays={nDays}
         referenceDate={anchorDate}
         timeZone={primaryTimeZone}
+        activeThemeId={theme.committedId}
         onJumpToDate={(date) => {
           setAnchorDate(date);
           requestScrollToCurrentTime("if-out-of-view");
@@ -2557,6 +2711,12 @@ export function DavecalWorkspace() {
           closeTransientDialogs();
           setShortcutHudOpen(true);
         }}
+        onOpenThemeGallery={(returnFocusEl) => openThemeGallery(returnFocusEl)}
+        onSelectTheme={(themeId) => {
+          const nextId = theme.commitTheme(themeId);
+          const spec = getVariantSpec(nextId);
+          showToast(`Applied ${spec.code} · ${spec.name}`);
+        }}
         onJoinMeeting={() => {
           const focusTarget =
             horizonVisibleEvents.find(
@@ -2578,6 +2738,9 @@ export function DavecalWorkspace() {
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
         events={allMergedEvents}
+        accounts={controls.orderedAccounts}
+        subCalendars={cache.calendars}
+        variantSpec={theme.activeSpec}
         timeZone={primaryTimeZone}
         onSelectEvent={(ev) => {
           setSearchOpen(false);
@@ -2606,6 +2769,33 @@ export function DavecalWorkspace() {
         onClose={() => setShortcutHudOpen(false)}
       />
 
+      {/* Live Chromatic Theme Gallery (`Shift+T` or Toolbar Swatch) */}
+      <ThemeGalleryModal
+        open={themeGalleryOpen}
+        committedThemeId={theme.committedId}
+        pinnedThemeId={theme.pinnedId}
+        previewThemeId={theme.previewId}
+        returnFocusElement={galleryReturnFocusEl}
+        onPreviewTheme={theme.setPreviewTheme}
+        onApplyTheme={(themeId) => {
+          const nextId = theme.commitTheme(themeId);
+          setThemeGalleryOpen(false);
+          const spec = getVariantSpec(nextId);
+          showToast(`Applied ${spec.code} · ${spec.name}`);
+        }}
+        onCancel={closeThemeGalleryWithRevert}
+        onPinTheme={(themeId) => {
+          const pinned = theme.pinTheme(themeId);
+          const spec = getVariantSpec(pinned);
+          showToast(`Pinned ${spec.code} · ${spec.name} for A↔B swap`);
+        }}
+        onSwapPinnedTheme={() => {
+          const swapped = theme.swapPinnedTheme();
+          const spec = getVariantSpec(swapped.nextActive);
+          showToast(`Swapped to ${spec.code} · ${spec.name}`);
+        }}
+      />
+
       {/* Inline Event Edit Modal (`e` or Double-Click) */}
       {editModal ? (
         <div
@@ -2622,26 +2812,31 @@ export function DavecalWorkspace() {
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setEditModal(null);
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
         >
           <form
             onSubmit={(e) => void handleSaveEdit(e)}
-            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-white/15 bg-[#121621] p-5 shadow-2xl"
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] p-5 text-[var(--dc-panel-ink)] shadow-2xl"
           >
-            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-3">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--dc-subtle-border)] pb-3">
               <div className="flex items-center gap-2">
                 <span
-                  className="inline-block h-3 w-3 rounded-full"
-                  style={{ backgroundColor: editModal.participation.colorHex }}
+                  className="inline-block h-3 w-3 rounded-full border"
+                  style={{
+                    backgroundColor:
+                      editAccountIndicator?.coreBg ?? editModal.participation.colorHex,
+                    borderColor:
+                      editAccountIndicator?.ringColor ?? editModal.participation.colorHex,
+                  }}
                 />
-                <h2 className="text-sm font-semibold text-white">
+                <h2 className="text-sm font-semibold text-[var(--dc-panel-ink)]">
                   Edit Event ({editModal.participation.shortLabel})
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={() => setEditModal(null)}
-                className="rounded px-2 py-0.5 text-xs text-gray-400 hover:bg-white/10 hover:text-white"
+                className="dc-focusable rounded px-2 py-0.5 text-xs text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
               >
                 Esc
               </button>
@@ -2649,7 +2844,7 @@ export function DavecalWorkspace() {
 
             <div className="mt-4 space-y-3">
               <div>
-                <label className="block text-xs font-medium text-gray-400">
+                <label className="block text-xs font-medium text-[var(--dc-panel-muted)]">
                   Title
                 </label>
                 <input
@@ -2668,11 +2863,11 @@ export function DavecalWorkspace() {
                         : m,
                     )
                   }
-                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-3 py-1.5 text-sm text-white focus:border-blue-400 focus:outline-none"
+                  className="dc-themed-input mt-1 w-full rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-3 py-1.5 text-sm text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
                 />
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-gray-300">
+              <label className="flex items-center gap-2 text-xs text-[var(--dc-panel-ink)]">
                 <input
                   type="checkbox"
                   checked={editModal.isAllDay}
@@ -2688,7 +2883,7 @@ export function DavecalWorkspace() {
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-gray-400">
+                  <label className="block text-xs font-medium text-[var(--dc-panel-muted)]">
                     Start
                   </label>
                   <input
@@ -2701,11 +2896,11 @@ export function DavecalWorkspace() {
                         m ? updateEditFormStartLocal(m, nextStart, primaryTimeZone) : m,
                       );
                     }}
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                    className="dc-themed-input mt-1 w-full rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-2.5 py-1.5 text-xs text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-gray-400">
+                  <label className="block text-xs font-medium text-[var(--dc-panel-muted)]">
                     End
                   </label>
                   <input
@@ -2719,37 +2914,37 @@ export function DavecalWorkspace() {
                         m ? updateEditFormEndLocal(m, nextEnd, primaryTimeZone) : m,
                       );
                     }}
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                    className="dc-themed-input mt-1 w-full rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-2.5 py-1.5 text-xs text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
                   />
                 </div>
               </div>
 
               <div>
                 <div className="flex items-center justify-between">
-                  <label className="block text-xs font-medium text-gray-400">
+                  <label className="block text-xs font-medium text-[var(--dc-panel-muted)]">
                     Attendees
                   </label>
                   {editModal.guestEmails.length > 0 ? (
-                    <span className="text-[11px] text-gray-500">
+                    <span className="text-[11px] text-[var(--dc-panel-muted)]">
                       {editModal.guestEmails.length}{" "}
                       {editModal.guestEmails.length === 1 ? "guest" : "guests"}
                     </span>
                   ) : null}
                 </div>
-                <div className="mt-1 rounded-lg border border-white/15 bg-black/40 p-2 focus-within:border-blue-400">
+                <div className="mt-1 rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] p-2 focus-within:border-[var(--dc-focus-ring)]">
                   <div className="flex flex-wrap items-center gap-1.5">
                     {editModal.organizerEmail &&
                     (editModal.guestEmails.length > 0 ||
                       editModal.initialGuestEmails.length > 0) ? (
                       <span
                         title={`Organizer (${editModal.organizerEmail})`}
-                        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[11px] text-gray-300"
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-0.5 text-[11px] text-[var(--dc-panel-ink)]"
                       >
-                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
                         <span className="truncate">
                           {editModal.organizerDisplayName || editModal.organizerEmail}
                         </span>
-                        <span className="rounded bg-white/10 px-1 py-0.2 text-[10px] text-gray-400">
+                        <span className="rounded border border-current/20 px-1 py-0.2 text-[10px] text-[var(--dc-panel-muted)]">
                           org
                         </span>
                       </span>
@@ -2760,11 +2955,11 @@ export function DavecalWorkspace() {
                       const status = meta?.responseStatus ?? "needsAction";
                       const dotClass =
                         status === "accepted"
-                          ? "bg-emerald-400"
+                          ? "bg-emerald-500"
                           : status === "tentative"
-                            ? "bg-amber-400"
+                            ? "bg-amber-500"
                             : status === "declined"
-                              ? "bg-rose-400"
+                              ? "bg-rose-500"
                               : "bg-gray-400";
                       const chipText = meta?.displayName
                         ? `${meta.displayName} <${email}>`
@@ -2773,7 +2968,7 @@ export function DavecalWorkspace() {
                         <span
                           key={email}
                           title={`${email} (${status})`}
-                          className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-100"
+                          className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-0.5 text-[11px] text-[var(--dc-panel-ink)]"
                         >
                           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
                           <span className="truncate">{chipText}</span>
@@ -2785,7 +2980,7 @@ export function DavecalWorkspace() {
                                 m ? removeEditFormAttendee(m, email) : m,
                               )
                             }
-                            className="ml-0.5 text-violet-300 hover:text-white"
+                            className="ml-0.5 text-[var(--dc-panel-muted)] hover:text-[var(--dc-panel-ink)]"
                           >
                             ×
                           </button>
@@ -2892,7 +3087,7 @@ export function DavecalWorkspace() {
                             );
                           }
                         }}
-                        className="w-full bg-transparent px-1 py-0.5 text-xs text-white placeholder-gray-500 focus:outline-none"
+                        className="dc-themed-input w-full bg-transparent px-1 py-0.5 text-xs text-[var(--dc-input-ink)] focus:outline-none"
                       />
                       {editModal.attendeeInput.trim() ? (
                         <button
@@ -2909,7 +3104,7 @@ export function DavecalWorkspace() {
                               );
                             }
                           }}
-                          className="shrink-0 rounded bg-blue-600/30 px-2 py-0.5 text-[11px] font-medium text-blue-200 hover:bg-blue-600/50"
+                          className="dc-focusable shrink-0 rounded bg-[var(--dc-cta-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--dc-cta-ink)]"
                         >
                           Add
                         </button>
@@ -2922,7 +3117,7 @@ export function DavecalWorkspace() {
                   <div
                     role="listbox"
                     aria-label="Edit attendee suggestions"
-                    className="mt-1.5 max-h-36 overflow-y-auto rounded-lg border border-white/10 bg-[#0d1018] p-1 shadow-xl"
+                    className="mt-1.5 max-h-36 overflow-y-auto rounded-lg border border-[var(--dc-panel-border)] bg-[var(--dc-input-bg)] p-1 text-[var(--dc-input-ink)] shadow-xl"
                   >
                     {editAttendeeSuggestions.map((suggestion, idx) => (
                       <button
@@ -2937,21 +3132,21 @@ export function DavecalWorkspace() {
                         }
                         className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
                           idx === editAttendeeHighlight
-                            ? "bg-white/10 text-white"
-                            : "text-gray-300 hover:bg-white/5"
+                            ? "bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                            : "text-[var(--dc-input-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
                         }`}
                       >
                         <span className="truncate">
                           {suggestion.displayName ? (
                             <>
                               <span className="font-medium">{suggestion.displayName}</span>{" "}
-                              <span className="text-gray-400">&lt;{suggestion.email}&gt;</span>
+                              <span className="opacity-75">&lt;{suggestion.email}&gt;</span>
                             </>
                           ) : (
                             suggestion.email
                           )}
                         </span>
-                        <span className="ml-2 shrink-0 text-[10px] text-gray-500">
+                        <span className="ml-2 shrink-0 text-[10px] opacity-75">
                           Enter / Tab
                         </span>
                       </button>
@@ -2961,7 +3156,7 @@ export function DavecalWorkspace() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-gray-400">
+                <label className="block text-xs font-medium text-[var(--dc-panel-muted)]">
                   Location
                 </label>
                 <input
@@ -2978,12 +3173,12 @@ export function DavecalWorkspace() {
                         : m,
                     )
                   }
-                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-3 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                  className="dc-themed-input mt-1 w-full rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-3 py-1.5 text-xs text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-gray-400">
+                <label className="block text-xs font-medium text-[var(--dc-panel-muted)]">
                   Description
                 </label>
                 <textarea
@@ -3000,13 +3195,13 @@ export function DavecalWorkspace() {
                         : m,
                     )
                   }
-                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/40 px-3 py-1.5 text-xs text-white focus:border-blue-400 focus:outline-none"
+                  className="dc-themed-input mt-1 w-full rounded-lg border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-3 py-1.5 text-xs text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
                 />
               </div>
 
               {editModal.event.recurringEventId ? (
-                <div className="flex items-center gap-4 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-gray-300">
-                  <span className="font-medium text-gray-400">Apply to:</span>
+                <div className="flex items-center gap-4 rounded-lg border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-3 py-2 text-xs text-[var(--dc-panel-ink)]">
+                  <span className="font-medium text-[var(--dc-panel-muted)]">Apply to:</span>
                   <label className="flex items-center gap-1.5">
                     <input
                       type="radio"
@@ -3053,14 +3248,14 @@ export function DavecalWorkspace() {
               <button
                 type="button"
                 onClick={() => setEditModal(null)}
-                className="rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-gray-300 hover:bg-white/10"
+                className="dc-focusable rounded-lg border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-3 py-1.5 text-xs font-medium text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={editSubmitting}
-                className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                className="dc-focusable rounded-lg bg-[var(--dc-cta-bg)] px-3.5 py-1.5 text-xs font-semibold text-[var(--dc-cta-ink)] hover:opacity-90 disabled:opacity-50"
               >
                 {editSubmitting ? "Saving..." : "Save Changes"}
               </button>
@@ -3075,8 +3270,8 @@ export function DavecalWorkspace() {
           role={toast.priority === "error" ? "alert" : "status"}
           className={`pointer-events-none fixed bottom-4 left-4 z-50 rounded-xl border px-3.5 py-2 text-xs font-medium shadow-xl backdrop-blur-md ${
             toast.priority === "error"
-              ? "border-rose-500/40 bg-rose-950/90 text-rose-100"
-              : "border-white/15 bg-[#151a28]/95 text-gray-100"
+              ? "border-rose-500/45 bg-rose-950/95 text-rose-100"
+              : "border-[var(--dc-toast-border)] bg-[var(--dc-toast-bg)] text-[var(--dc-toast-ink)]"
           }`}
         >
           {toast.message}

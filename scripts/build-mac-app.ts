@@ -795,6 +795,7 @@ export function verifyCompiledElectronEntries(outDir: string): void {
   const embeddedServerUrl = pathToFileURL(path.join(outDir, "embedded-server.mjs")).href;
   const standaloneConfigUrl = pathToFileURL(path.join(outDir, "standalone-config.mjs")).href;
   const onboardingUrl = pathToFileURL(path.join(outDir, "onboarding.mjs")).href;
+  const themeCatalogUrl = pathToFileURL(path.join(outDir, "theme-catalog.mjs")).href;
 
   const probeScript = `
     import * as bo from ${JSON.stringify(bundledOAuthUrl)};
@@ -803,9 +804,10 @@ export function verifyCompiledElectronEntries(outDir: string): void {
     import * as srv from ${JSON.stringify(embeddedServerUrl)};
     import * as sc from ${JSON.stringify(standaloneConfigUrl)};
     import * as ob from ${JSON.stringify(onboardingUrl)};
+    import * as tc from ${JSON.stringify(themeCatalogUrl)};
     const requiredBo = ["resolveBundledGoogleOAuth", "validateBundledGoogleOAuthPair", "resolveEffectiveLocalOAuth"];
     const requiredCreds = ["resolveDesktopCredentials", "exchangeOwnerSession", "validateAppUrl"];
-    const requiredMb = ["DesktopCalendarStore", "resolveMenuBarSnapshot", "validateConferenceUrl", "resolveJoinTarget"];
+    const requiredMb = ["DesktopCalendarStore", "resolveMenuBarSnapshot", "validateConferenceUrl", "resolveJoinTarget", "getOriginThemeFilename", "parseOriginThemePreference", "evaluateDesktopSetThemeRequest"];
     const requiredSrv = [
       "createEmbeddedServerSupervisor",
       "buildEmbeddedServerEnv",
@@ -827,6 +829,13 @@ export function verifyCompiledElectronEntries(outDir: string): void {
       "strictExchangeOwnerSession",
       "resolveGoogleOAuthLaunchUrl",
     ];
+    const requiredTc = [
+      "getVariantSpec",
+      "isValidThemeId",
+      "buildDesktopHudTheme",
+      "buildDesktopOnboardingThemeTokens",
+      "resolveAccountIndicatorColors",
+    ];
     for (const k of requiredBo) {
       if (typeof bo[k] !== "function") throw new Error("Missing bundled-oauth export: " + k);
     }
@@ -844,6 +853,9 @@ export function verifyCompiledElectronEntries(outDir: string): void {
     }
     for (const k of requiredOb) {
       if (typeof ob[k] !== "function") throw new Error("Missing onboarding export: " + k);
+    }
+    for (const k of requiredTc) {
+      if (typeof tc[k] !== "function") throw new Error("Missing theme-catalog export: " + k);
     }
   `;
 
@@ -922,6 +934,7 @@ export function verifyBuiltAppBundle(
     "dist-electron/menubar.mjs",
     "dist-electron/onboarding.mjs",
     "dist-electron/standalone-config.mjs",
+    "dist-electron/theme-catalog.mjs",
   ];
   for (const required of requiredFiles) {
     if (!entrySet.has(required)) {

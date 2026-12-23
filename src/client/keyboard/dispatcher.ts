@@ -17,6 +17,7 @@ export type ActiveOverlay =
   | "command-center"
   | "search"
   | "shortcut-hud"
+  | "theme-gallery"
   | "quick-create"
   | "event-popover"
   | "slots"
@@ -53,6 +54,7 @@ export interface KeyboardDispatchContext {
   isModalOpen?: boolean;
   isSlotsActive?: boolean;
   isEventDragActive?: boolean;
+  isPointerGestureActive?: boolean;
   now?: Date;
 }
 
@@ -87,6 +89,8 @@ export type VimcalKeyboardAction =
   | { type: "delete-event"; event: MergedCalendarEvent }
   | { type: "toggle-shortcut-hud" }
   | { type: "close-shortcut-hud" }
+  | { type: "toggle-theme-gallery" }
+  | { type: "close-theme-gallery" }
   | { type: "toggle-command-center" }
   | { type: "close-command-center" }
   | { type: "clear-selection" }
@@ -249,6 +253,7 @@ export function dispatchKeyboardAction(
   const isBlockingExternalModal =
     Boolean(context.isModalOpen) ||
     context.activeOverlay === "quick-create" ||
+    context.activeOverlay === "theme-gallery" ||
     context.activeOverlay === "external-modal";
 
   // Cmd+K toggles Command Center globally unless a blocking form modal owns keyboard focus.
@@ -275,6 +280,9 @@ export function dispatchKeyboardAction(
     if (context.activeOverlay === "shortcut-hud") {
       return { type: "close-shortcut-hud" };
     }
+    if (context.activeOverlay === "theme-gallery") {
+      return { type: "close-theme-gallery" };
+    }
     if (isBlockingExternalModal || context.isEditableTarget) {
       return null;
     }
@@ -295,6 +303,14 @@ export function dispatchKeyboardAction(
   if (context.activeOverlay === "shortcut-hud") {
     if (!hasAnyMod && keyLower === "f") {
       return { type: "toggle-shortcut-hud" };
+    }
+    return null;
+  }
+
+  // When Theme Gallery is open, Shift+T toggles it closed (reverting preview) and Esc (above) closes it.
+  if (context.activeOverlay === "theme-gallery") {
+    if (!hasAnyMod && event.shiftKey && (keyLower === "t" || event.code === "KeyT")) {
+      return { type: "toggle-theme-gallery" };
     }
     return null;
   }
@@ -355,6 +371,12 @@ export function dispatchKeyboardAction(
   // F / f toggles visual shortcut HUD.
   if (keyLower === "f") {
     return { type: "toggle-shortcut-hud" };
+  }
+
+  // Shift+T opens the 12-edition Theme Gallery unless an active pointer gesture owns the grid.
+  if (event.shiftKey && keyLower === "t") {
+    if (context.isPointerGestureActive) return null;
+    return { type: "toggle-theme-gallery" };
   }
 
   // Shift+M always switches to Month view even when an event is selected.

@@ -93,6 +93,46 @@ export function createSolidDotPng(hexColor, size = 12) {
   return encodeRgbaPng(size, size, rgba);
 }
 
+export function createThemedDotPng(coreHex, ringHex, size = 12) {
+  const normCore = typeof coreHex === "string" ? coreHex.trim().toUpperCase() : "";
+  const normRing = typeof ringHex === "string" ? ringHex.trim().toUpperCase() : "";
+  if (!normRing || normCore === normRing) {
+    return createSolidDotPng(coreHex, size);
+  }
+
+  const [cr, cg, cb] = parseHexRgb(coreHex);
+  const [rr, rg, rb] = parseHexRgb(ringHex);
+  const rgba = Buffer.alloc(size * size * 4);
+  const center = (size - 1) / 2;
+  const outerRadius = size / 2 - 0.8;
+  const innerRadius = Math.max(1.5, outerRadius - 1.65);
+
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dist = Math.hypot(x - center, y - center);
+      if (dist <= innerRadius - 0.35) {
+        setPixel(rgba, size, x, y, cr, cg, cb, 255);
+      } else if (dist < innerRadius + 0.35) {
+        const t = (dist - (innerRadius - 0.35)) / 0.7;
+        const r = Math.round(cr * (1 - t) + rr * t);
+        const g = Math.round(cg * (1 - t) + rg * t);
+        const b = Math.round(cb * (1 - t) + rb * t);
+        setPixel(rgba, size, x, y, r, g, b, 255);
+      } else if (dist <= outerRadius - 0.45) {
+        setPixel(rgba, size, x, y, rr, rg, rb, 255);
+      } else if (dist < outerRadius + 0.6) {
+        const alpha = Math.max(
+          0,
+          Math.min(255, Math.round(((outerRadius + 0.6 - dist) / 1.05) * 255)),
+        );
+        setPixel(rgba, size, x, y, rr, rg, rb, alpha);
+      }
+    }
+  }
+
+  return encodeRgbaPng(size, size, rgba);
+}
+
 export function createTrayCalendarTemplatePng(size = 18) {
   const rgba = Buffer.alloc(size * size * 4);
   const minX = 2;

@@ -34,6 +34,7 @@ export interface UseVimcalKeyboardOptions {
   isModalOpen?: boolean;
   isSlotsActive?: boolean;
   isEventDragActive?: boolean;
+  isPointerGestureActive?: boolean | (() => boolean);
   onCancelEventDrag?: () => void;
   onStepPeriod?: (nextAnchorDate: Date, direction: -1 | 1) => void;
   onFocusEvent?: (event: MergedCalendarEvent) => void;
@@ -63,6 +64,8 @@ export interface UseVimcalKeyboardOptions {
   onDeleteEvent?: (event: MergedCalendarEvent) => void;
   onToggleShortcutHud?: () => void;
   onCloseShortcutHud?: () => void;
+  onToggleThemeGallery?: () => void;
+  onCloseThemeGallery?: () => void;
   onToggleCommandCenter?: () => void;
   onCloseCommandCenter?: () => void;
   onClearSelection?: () => void;
@@ -156,6 +159,12 @@ function executeAction(
     case "close-shortcut-hud":
       opts.onCloseShortcutHud?.();
       break;
+    case "toggle-theme-gallery":
+      opts.onToggleThemeGallery?.();
+      break;
+    case "close-theme-gallery":
+      opts.onCloseThemeGallery?.();
+      break;
     case "toggle-command-center":
       opts.onToggleCommandCenter?.();
       break;
@@ -245,6 +254,10 @@ export function useVimcalKeyboard(options: UseVimcalKeyboardOptions): void {
         isModalOpen: opts.isModalOpen,
         isSlotsActive: opts.isSlotsActive,
         isEventDragActive: opts.isEventDragActive,
+        isPointerGestureActive:
+          typeof opts.isPointerGestureActive === "function"
+            ? opts.isPointerGestureActive()
+            : opts.isPointerGestureActive,
       });
 
       if (!action) return;

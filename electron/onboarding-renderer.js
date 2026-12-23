@@ -48,6 +48,98 @@
   let initializedDefaults = false;
   let copyResetTimer = null;
 
+  const THEME_VAR_NAMES = [
+    "--bg",
+    "--surface",
+    "--surface-2",
+    "--border",
+    "--border-strong",
+    "--text",
+    "--muted",
+    "--dim",
+    "--accent",
+    "--accent-hover",
+    "--accent-ink",
+    "--link",
+    "--ok-bg",
+    "--ok-border",
+    "--ok-ink",
+    "--warn-bg",
+    "--warn-border",
+    "--warn-ink",
+    "--err-bg",
+    "--err-border",
+    "--err-ink",
+    "--info-bg",
+    "--info-border",
+    "--info-ink",
+    "--danger-ink",
+    "--danger-border",
+  ];
+
+  function isSafeCssColor(val) {
+    return (
+      typeof val === "string" &&
+      (/^#[0-9A-Fa-f]{6}$/.test(val) ||
+        /^rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\)$/.test(val))
+    );
+  }
+
+  function applyOnboardingThemeTokens(tokens) {
+    const root = document.documentElement;
+    if (!root || !root.style) return;
+    if (!tokens || typeof tokens !== "object") {
+      root.style.removeProperty("color-scheme");
+      for (const name of THEME_VAR_NAMES) {
+        root.style.removeProperty(name);
+      }
+      return;
+    }
+    root.style.colorScheme = tokens.colorScheme === "light" ? "light" : "dark";
+    if (isSafeCssColor(tokens.bg)) root.style.setProperty("--bg", tokens.bg);
+    if (isSafeCssColor(tokens.surface)) root.style.setProperty("--surface", tokens.surface);
+    if (isSafeCssColor(tokens.surface2)) root.style.setProperty("--surface-2", tokens.surface2);
+    if (isSafeCssColor(tokens.border)) root.style.setProperty("--border", tokens.border);
+    if (isSafeCssColor(tokens.borderStrong)) {
+      root.style.setProperty("--border-strong", tokens.borderStrong);
+    }
+    if (isSafeCssColor(tokens.text)) root.style.setProperty("--text", tokens.text);
+    if (isSafeCssColor(tokens.muted)) {
+      root.style.setProperty("--muted", tokens.muted);
+      root.style.setProperty("--dim", tokens.muted);
+    }
+    if (isSafeCssColor(tokens.accent)) {
+      root.style.setProperty("--accent", tokens.accent);
+      root.style.setProperty("--accent-hover", tokens.accent);
+    }
+    if (isSafeCssColor(tokens.accentInk)) {
+      root.style.setProperty("--accent-ink", tokens.accentInk);
+    }
+    if (isSafeCssColor(tokens.linkInk)) root.style.setProperty("--link", tokens.linkInk);
+    if (isSafeCssColor(tokens.okBg)) root.style.setProperty("--ok-bg", tokens.okBg);
+    if (isSafeCssColor(tokens.okBorder)) root.style.setProperty("--ok-border", tokens.okBorder);
+    if (isSafeCssColor(tokens.okInk)) root.style.setProperty("--ok-ink", tokens.okInk);
+    if (isSafeCssColor(tokens.warnBg)) root.style.setProperty("--warn-bg", tokens.warnBg);
+    if (isSafeCssColor(tokens.warnBorder)) {
+      root.style.setProperty("--warn-border", tokens.warnBorder);
+    }
+    if (isSafeCssColor(tokens.warnInk)) root.style.setProperty("--warn-ink", tokens.warnInk);
+    if (isSafeCssColor(tokens.errBg)) root.style.setProperty("--err-bg", tokens.errBg);
+    if (isSafeCssColor(tokens.errBorder)) root.style.setProperty("--err-border", tokens.errBorder);
+    if (isSafeCssColor(tokens.errInk)) root.style.setProperty("--err-ink", tokens.errInk);
+    if (isSafeCssColor(tokens.infoBg)) root.style.setProperty("--info-bg", tokens.infoBg);
+    if (isSafeCssColor(tokens.infoBorder)) {
+      root.style.setProperty("--info-border", tokens.infoBorder);
+    }
+    if (isSafeCssColor(tokens.infoInk)) root.style.setProperty("--info-ink", tokens.infoInk);
+    if (isSafeCssColor(tokens.dangerGhostInk)) {
+      root.style.setProperty("--danger-ink", tokens.dangerGhostInk);
+    }
+    if (isSafeCssColor(tokens.dangerGhostBorder)) {
+      root.style.setProperty("--danger-border", tokens.dangerGhostBorder);
+    }
+  }
+
   function showBanner(kind, message) {
     if (!statusBanner) return;
     if (!message) {
@@ -133,6 +225,7 @@
   function applyState(state) {
     if (!state || typeof state !== "object") return;
     currentState = state;
+    applyOnboardingThemeTokens(state.themeTokens ?? null);
 
     if (cancelBtn) {
       cancelBtn.hidden = !state.canCancel;

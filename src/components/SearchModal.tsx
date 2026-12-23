@@ -1,7 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { MergedCalendarEvent } from "../types/calendar";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AccountRecord,
+  MergedCalendarEvent,
+  SubCalendarRecord,
+} from "../types/calendar";
 import {
   formatDateLabel,
   resolveDisplayTimeZone,
@@ -15,11 +19,21 @@ import {
   type EventSearchResult,
   type SearchEventHit,
 } from "../client/keyboard/search";
+import {
+  BASELINE_VARIANT,
+  buildAccountColorMap,
+  resolveAccountIndicatorColors,
+  type VariantSpec,
+} from "../client/theme/variants";
+import { getParticipationKey } from "./EventPopover";
 
 export interface SearchModalProps {
   open: boolean;
   onClose: () => void;
   events: readonly MergedCalendarEvent[];
+  accounts?: readonly AccountRecord[];
+  subCalendars?: readonly SubCalendarRecord[];
+  variantSpec?: VariantSpec;
   timeZone?: string;
   now?: Date;
   onSelectEvent: (
@@ -31,6 +45,13 @@ export interface SearchModalProps {
     query: string,
     signal: AbortSignal
   ) => Promise<MergedCalendarEvent[]>;
+}
+
+interface SearchAccountPillDescriptor {
+  key: string;
+  accountId: string;
+  shortLabel: string;
+  colorHex: string;
 }
 
 const TIME_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
@@ -91,9 +112,53 @@ function formatEventTimeRange(
   return `${datePart} · ${startLabel} – ${endLabel}`;
 }
 
+export function buildSearchAccountPills(
+  evt: MergedCalendarEvent,
+  accountColorById: ReadonlyMap<string, string>,
+  subCalendarSummaryById?: ReadonlyMap<string, string>,
+): SearchAccountPillDescriptor[] {
+  if (evt.participations.length > 0) {
+    const copiesPerAccount = new Map<string, number>();
+    for (const p of evt.participations) {
+      copiesPerAccount.set(p.accountId, (copiesPerAccount.get(p.accountId) ?? 0) + 1);
+    }
+    return evt.participations.map((p) => {
+      const hasMultipleSameAccount = (copiesPerAccount.get(p.accountId) ?? 0) > 1;
+      const subCalSummary = subCalendarSummaryById?.get(p.subCalendarId);
+      const disambiguator = hasMultipleSameAccount
+        ? subCalSummary || p.subCalendarId
+        : null;
+      return {
+        key: `${evt.mergeKey}:${getParticipationKey(p)}`,
+        accountId: p.accountId,
+        shortLabel: disambiguator ? `${p.shortLabel} · ${disambiguator}` : p.shortLabel,
+        colorHex: accountColorById.get(p.accountId) ?? p.colorHex,
+      };
+    });
+  }
+  return [
+    {
+      key: `${evt.mergeKey}:primary:${evt.primaryAccountId}:${evt.primaryEventId}`,
+      accountId: evt.primaryAccountId,
+      shortLabel: evt.primaryShortLabel,
+      colorHex: accountColorById.get(evt.primaryAccountId) ?? evt.primaryColorHex,
+    },
+  ];
+}
+
 export function SearchModal(props: SearchModalProps) {
-  const { open, onClose, events, timeZone, now, onSelectEvent, onSearchServer } =
-    props;
+  const {
+    open,
+    onClose,
+    events,
+    accounts,
+    subCalendars,
+    variantSpec = BASELINE_VARIANT,
+    timeZone,
+    now,
+    onSelectEvent,
+    onSearchServer,
+  } = props;
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -110,6 +175,18 @@ export function SearchModal(props: SearchModalProps) {
   const requestSeqRef = useRef(0);
 
   const resolvedTz = resolveDisplayTimeZone(timeZone);
+  const accountColorById = useMemo(() => buildAccountColorMap(accounts), [accounts]);
+  const subCalendarSummaryById = useMemo(() => {
+    const map = new Map<string, string>();
+    if (subCalendars) {
+      for (const cal of subCalendars) {
+        if (cal.summary) {
+          map.set(cal.id, cal.summary);
+        }
+      }
+    }
+    return map;
+  }, [subCalendars]);
 
   const searchIndex = useMemo(
     () => (open ? buildEventSearchIndex(events) : null),
@@ -152,6 +229,16 @@ export function SearchModal(props: SearchModalProps) {
       setActiveIndex(combinedHits.length - 1);
     }
   }, [activeIndex, combinedHits.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const activeHit = combinedHits[activeIndex];
+    if (!activeHit || typeof document === "undefined") return;
+    const el = document.getElementById(`search-hit-${activeHit.event.mergeKey}`);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, activeIndex, combinedHits]);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -265,10 +352,12 @@ export function SearchModal(props: SearchModalProps) {
     }
   };
 
+  const activeHit = combinedHits[activeIndex];
+
   return (
     <div
       ref={dialogRef}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[12vh] backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-4 pt-[12vh] backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label="Search Events"
@@ -285,9 +374,26 @@ export function SearchModal(props: SearchModalProps) {
         }
       }}
     >
-      <div className="w-full max-w-2xl overflow-hidden rounded-2xl border border-white/15 bg-[#121621]/95 shadow-2xl shadow-black/70">
-        <div className="flex items-center gap-3 border-b border-white/10 px-4 py-3.5">
-          <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-gray-300">
+      <div
+        style={{
+          backgroundColor: "var(--dc-panel-bg)",
+          color: "var(--dc-panel-ink)",
+          borderColor: "var(--dc-panel-border)",
+        }}
+        className="w-full max-w-2xl overflow-hidden rounded-2xl border shadow-2xl shadow-black/60"
+      >
+        <div
+          style={{ borderColor: "var(--dc-subtle-border)" }}
+          className="flex items-center gap-3 border-b px-4 py-3.5"
+        >
+          <span
+            style={{
+              backgroundColor: "var(--dc-subtle-bg)",
+              color: "var(--dc-panel-muted)",
+              borderColor: "var(--dc-subtle-border)",
+            }}
+            className="rounded border px-1.5 py-0.5 font-mono text-[11px]"
+          >
             /
           </span>
           <input
@@ -299,13 +405,18 @@ export function SearchModal(props: SearchModalProps) {
             placeholder="Search events by title, attendee, account, location, or notes..."
             aria-label="Search events"
             aria-activedescendant={
-              combinedHits[activeIndex]
-                ? `search-hit-${combinedHits[activeIndex].event.mergeKey}`
-                : undefined
+              activeHit ? `search-hit-${activeHit.event.mergeKey}` : undefined
             }
-            className="w-full bg-transparent text-sm text-gray-100 placeholder-gray-500 outline-none select-text"
+            style={{ color: "var(--dc-panel-ink)" }}
+            className="dc-themed-input w-full bg-transparent text-sm outline-none select-text"
           />
-          <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+          <span
+            style={{
+              backgroundColor: "var(--dc-subtle-bg)",
+              color: "var(--dc-panel-muted)",
+            }}
+            className="shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px]"
+          >
             {localResult.elapsedMs.toFixed(1)} ms
           </span>
         </div>
@@ -316,7 +427,10 @@ export function SearchModal(props: SearchModalProps) {
           className="max-h-[56vh] overflow-y-auto p-2"
         >
           {combinedHits.length === 0 ? (
-            <div className="px-4 py-8 text-center text-sm text-gray-400">
+            <div
+              style={{ color: "var(--dc-panel-muted)" }}
+              className="px-4 py-8 text-center text-sm"
+            >
               {query.trim().length === 0
                 ? "No cached events yet."
                 : `No cached events matched "${query}".`}
@@ -326,16 +440,21 @@ export function SearchModal(props: SearchModalProps) {
               const evt = hit.event;
               const isActive = idx === activeIndex;
               const hasMeeting = Boolean(extractMeetingUrl(evt));
-              const accountPills =
-                evt.participations.length > 0
-                  ? evt.participations
-                  : [
-                      {
-                        accountId: evt.primaryAccountId,
-                        shortLabel: evt.primaryShortLabel,
-                        colorHex: evt.primaryColorHex,
-                      },
-                    ];
+              const accountPills = buildSearchAccountPills(
+                evt,
+                accountColorById,
+                subCalendarSummaryById,
+              );
+              const surfaceHex = isActive
+                ? variantSpec.canvas.selectedRowBg
+                : variantSpec.canvas.panelBg;
+              const primaryHex =
+                accountColorById.get(evt.primaryAccountId) ?? evt.primaryColorHex;
+              const primaryInd = resolveAccountIndicatorColors(
+                variantSpec,
+                primaryHex,
+                surfaceHex
+              );
 
               return (
                 <button
@@ -346,37 +465,73 @@ export function SearchModal(props: SearchModalProps) {
                   aria-selected={isActive}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => selectHit(evt)}
-                  className={`flex w-full items-start justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${
+                  style={
                     isActive
-                      ? "bg-blue-500/20 text-white ring-1 ring-blue-400/40"
-                      : "text-gray-200 hover:bg-white/5"
-                  }`}
+                      ? {
+                          backgroundColor: "var(--dc-selected-row-bg)",
+                          color: "var(--dc-selected-row-ink)",
+                          boxShadow: "inset 0 0 0 1px var(--dc-selected-row-border)",
+                        }
+                      : {
+                          color: "var(--dc-panel-ink)",
+                        }
+                  }
+                  className="flex w-full items-start justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-colors"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span
                         className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: evt.primaryColorHex }}
+                        style={{
+                          backgroundColor: primaryInd.coreBg,
+                          boxShadow: `0 0 0 1.5px ${primaryInd.ringColor}`,
+                        }}
                       />
                       <span
                         className={`truncate text-sm font-medium ${
-                          evt.isDeclinedAll ? "line-through opacity-60" : ""
+                          evt.isDeclinedAll ? "line-through opacity-70" : ""
                         }`}
                       >
                         {evt.title}
                       </span>
                       {hasMeeting && (
-                        <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                        <span
+                          style={{
+                            backgroundColor: isActive
+                              ? "rgba(255,255,255,0.16)"
+                              : "var(--dc-subtle-bg)",
+                            color: isActive
+                              ? "var(--dc-selected-row-ink)"
+                              : "var(--dc-panel-ink)",
+                          }}
+                          className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                        >
                           Video
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 truncate pl-4 text-xs text-gray-400">
+                    <div
+                      style={{
+                        color: isActive
+                          ? "var(--dc-selected-row-ink)"
+                          : "var(--dc-panel-muted)",
+                        opacity: isActive ? 0.85 : 1,
+                      }}
+                      className="mt-0.5 truncate pl-4 text-xs"
+                    >
                       {formatEventTimeRange(evt, resolvedTz)}
                       {evt.location ? ` · ${evt.location}` : ""}
                     </div>
                     {evt.attendees.length > 0 && (
-                      <div className="mt-0.5 truncate pl-4 text-[11px] text-gray-500">
+                      <div
+                        style={{
+                          color: isActive
+                            ? "var(--dc-selected-row-ink)"
+                            : "var(--dc-panel-muted)",
+                          opacity: isActive ? 0.78 : 0.9,
+                        }}
+                        className="mt-0.5 truncate pl-4 text-[11px]"
+                      >
                         {evt.attendees
                           .slice(0, 3)
                           .map((a) => a.displayName || a.email)
@@ -389,18 +544,39 @@ export function SearchModal(props: SearchModalProps) {
                   </div>
 
                   <div className="flex shrink-0 flex-wrap justify-end gap-1 pt-0.5">
-                    {accountPills.map((acct) => (
-                      <span
-                        key={`${evt.mergeKey}-${acct.accountId}`}
-                        className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-gray-200"
-                      >
+                    {accountPills.map((acct) => {
+                      const pillInd = resolveAccountIndicatorColors(
+                        variantSpec,
+                        acct.colorHex,
+                        surfaceHex
+                      );
+                      return (
                         <span
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{ backgroundColor: acct.colorHex }}
-                        />
-                        {acct.shortLabel}
-                      </span>
-                    ))}
+                          key={acct.key}
+                          style={{
+                            backgroundColor: isActive
+                              ? "rgba(255,255,255,0.14)"
+                              : "var(--dc-subtle-bg)",
+                            borderColor: isActive
+                              ? "rgba(255,255,255,0.25)"
+                              : "var(--dc-subtle-border)",
+                            color: isActive
+                              ? "var(--dc-selected-row-ink)"
+                              : "var(--dc-panel-ink)",
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                        >
+                          <span
+                            className="h-2 w-2 rounded-full"
+                            style={{
+                              backgroundColor: pillInd.coreBg,
+                              boxShadow: `0 0 0 1px ${pillInd.ringColor}`,
+                            }}
+                          />
+                          {acct.shortLabel}
+                        </span>
+                      );
+                    })}
                   </div>
                 </button>
               );
@@ -408,7 +584,14 @@ export function SearchModal(props: SearchModalProps) {
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-3 border-t border-white/10 bg-black/20 px-4 py-2 text-[11px] text-gray-400">
+        <div
+          style={{
+            borderColor: "var(--dc-subtle-border)",
+            backgroundColor: "var(--dc-subtle-bg)",
+            color: "var(--dc-panel-muted)",
+          }}
+          className="flex items-center justify-between gap-3 border-t px-4 py-2 text-[11px]"
+        >
           <span>
             {localResult.totalMatches} match{localResult.totalMatches === 1 ? "" : "es"} ·
             ↑/↓ select · Enter jump
@@ -418,13 +601,18 @@ export function SearchModal(props: SearchModalProps) {
               type="button"
               onClick={() => void triggerServerSearch()}
               disabled={serverLoading}
-              className="rounded-md border border-white/15 bg-white/5 px-2 py-1 text-[11px] font-medium text-gray-200 hover:bg-white/10 disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--dc-panel-bg)",
+                borderColor: "var(--dc-subtle-border)",
+                color: "var(--dc-panel-ink)",
+              }}
+              className="dc-focusable rounded-md border px-2 py-1 text-[11px] font-medium disabled:opacity-50"
             >
               {serverLoading
                 ? "Searching cloud history..."
                 : serverError
-                ? `Retry cloud search (${serverError})`
-                : "Search full cloud history (Cmd+Enter)"}
+                  ? `Retry cloud search (${serverError})`
+                  : "Search full cloud history (Cmd+Enter)"}
             </button>
           )}
         </div>

@@ -8,6 +8,20 @@
     />
     <title>Upcoming Meeting</title>
     <style>
+      :root {
+        --hud-bg: #121621;
+        --hud-ink: #f3f4f6;
+        --hud-muted: #9ca3af;
+        --hud-meta: #93c5fd;
+        --hud-border: #2b3245;
+        --hud-dot-core: #2563eb;
+        --hud-dot-ring: #e5e7eb;
+        --hud-join-bg: #2563eb;
+        --hud-join-ink: #ffffff;
+        --hud-dismiss-bg: #222838;
+        --hud-dismiss-ink: #f3f4f6;
+        --hud-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      }
       * {
         box-sizing: border-box;
       }
@@ -18,9 +32,9 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #111520;
-        color: #f3f4f6;
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+        background: var(--hud-bg);
+        color: var(--hud-ink);
+        font-family: var(--hud-font);
         -webkit-font-smoothing: antialiased;
         user-select: none;
       }
@@ -30,7 +44,8 @@
         justify-content: space-between;
         height: 100%;
         padding: 12px 14px;
-        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: var(--hud-bg);
+        border: 1px solid var(--hud-border);
         border-radius: 12px;
       }
       .top {
@@ -43,12 +58,13 @@
         height: 10px;
         border-radius: 999px;
         flex: 0 0 auto;
-        background: #2563eb;
+        background: var(--hud-dot-core);
+        border: 1.5px solid var(--hud-dot-ring);
       }
       .meta {
         font-size: 11px;
         font-weight: 600;
-        color: #93c5fd;
+        color: var(--hud-meta);
         letter-spacing: 0.01em;
         white-space: nowrap;
         overflow: hidden;
@@ -57,7 +73,7 @@
       .title {
         font-size: 14px;
         font-weight: 600;
-        color: #f9fafb;
+        color: var(--hud-ink);
         margin-top: 4px;
         white-space: nowrap;
         overflow: hidden;
@@ -65,7 +81,7 @@
       }
       .time {
         font-size: 11px;
-        color: #9ca3af;
+        color: var(--hud-muted);
         margin-top: 2px;
       }
       .actions {
@@ -77,20 +93,22 @@
       }
       button {
         appearance: none;
-        border: none;
+        border: 1px solid transparent;
         border-radius: 7px;
         padding: 5px 10px;
         font-size: 12px;
         font-weight: 600;
+        font-family: inherit;
         cursor: pointer;
       }
       .btn-dismiss {
-        background: rgba(255, 255, 255, 0.09);
-        color: #d1d5db;
+        background: var(--hud-dismiss-bg);
+        color: var(--hud-dismiss-ink);
+        border-color: var(--hud-border);
       }
       .btn-join {
-        background: #2563eb;
-        color: #ffffff;
+        background: var(--hud-join-bg);
+        color: var(--hud-join-ink);
       }
       .btn-join:disabled {
         opacity: 0.45;

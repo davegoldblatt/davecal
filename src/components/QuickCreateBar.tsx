@@ -37,6 +37,12 @@ import type {
   SubCalendarRecord,
   TimeSlotRange,
 } from "@/types/calendar";
+import {
+  BASELINE_VARIANT,
+  resolveAccountChordFromColorHex,
+  resolveAccountIndicatorColors,
+  type VariantSpec,
+} from "@/client/theme/variants";
 
 export interface QuickCreateGhostDraft {
   title: string;
@@ -59,6 +65,7 @@ export interface QuickCreateBarProps {
   isActiveOverlay?: boolean;
   accounts: AccountRecord[];
   subCalendars?: SubCalendarRecord[];
+  variantSpec?: VariantSpec;
   selectedAccountId?: string | null;
   selectedSubCalendarId?: string | null;
   onTargetAccountChange?: (accountId: string, subCalendarId?: string) => void;
@@ -150,6 +157,7 @@ export function QuickCreateBar({
   isActiveOverlay = true,
   accounts,
   subCalendars,
+  variantSpec = BASELINE_VARIANT,
   selectedAccountId,
   selectedSubCalendarId,
   onTargetAccountChange,
@@ -1027,6 +1035,18 @@ export function QuickCreateBar({
     Boolean(activeSubCalendar) &&
     Boolean(activeOption) &&
     (!activeSubCalendar?.primary || (activeOption?.writableCalendars.length ?? 0) > 1);
+  const isClassic = variantSpec.id === "baseline";
+  const isLightPanel = variantSpec.isLightCanvas;
+  const activeAccountChord = activeOption
+    ? resolveAccountChordFromColorHex(variantSpec, activeOption.account.colorHex)
+    : null;
+  const activeAccountIndicator = activeOption
+    ? resolveAccountIndicatorColors(
+        variantSpec,
+        activeOption.account.colorHex,
+        activeAccountChord?.fill ?? variantSpec.canvas.panelBg,
+      )
+    : null;
 
   return (
     <div
@@ -1042,7 +1062,7 @@ export function QuickCreateBar({
           handleClose();
         }
       }}
-      className="app-no-drag fixed inset-0 z-50 flex items-end justify-center bg-black/15 px-4 pb-5"
+      className="app-no-drag fixed inset-0 z-50 flex items-end justify-center bg-black/20 px-4 pb-5"
     >
       <div
         ref={dialogRef}
@@ -1084,7 +1104,7 @@ export function QuickCreateBar({
             }
           }
         }}
-        className="relative w-full max-w-3xl rounded-2xl border border-white/15 bg-[#121621]/95 p-3 shadow-2xl shadow-black/60 backdrop-blur-xl outline-none"
+        className="relative w-full max-w-3xl rounded-2xl border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] p-3 text-[var(--dc-panel-ink)] shadow-2xl backdrop-blur-xl outline-none"
       >
         <div className="flex items-start gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -1118,26 +1138,51 @@ export function QuickCreateBar({
                     openAccountMenu();
                   }
                 }}
-                className="flex max-w-[min(100%,260px)] items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold tracking-tight transition focus:outline-none focus:ring-2 focus:ring-white/30"
+                className="dc-focusable flex max-w-[min(100%,260px)] items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold tracking-tight transition"
                 style={
-                  activeOption
-                    ? {
-                        borderColor: activeOption.account.colorHex,
-                        backgroundColor: `${activeOption.account.colorHex}26`,
-                        color: "#f9fafb",
-                      }
-                    : {
-                        borderColor: "#f59e0b",
-                        backgroundColor: "rgba(245, 158, 11, 0.16)",
-                        color: "#fde68a",
-                      }
+                  activeOption && activeAccountChord
+                    ? isClassic
+                      ? {
+                          borderColor: activeOption.account.colorHex,
+                          backgroundColor: `${activeOption.account.colorHex}26`,
+                          color: "#f9fafb",
+                        }
+                      : {
+                          borderColor: activeAccountChord.perimeter,
+                          backgroundColor: activeAccountChord.fill,
+                          color: activeAccountChord.ink,
+                        }
+                    : isLightPanel
+                      ? {
+                          borderColor: "#b45309",
+                          backgroundColor: "#fef3c7",
+                          color: "#78350f",
+                        }
+                      : {
+                          borderColor: "#f59e0b",
+                          backgroundColor: "rgba(245, 158, 11, 0.16)",
+                          color: "#fde68a",
+                        }
                 }
               >
                 <span
-                  className="h-2.5 w-2.5 shrink-0 rounded-full"
-                  style={{
-                    backgroundColor: activeOption ? activeOption.account.colorHex : "#f59e0b",
-                  }}
+                  className="h-2.5 w-2.5 shrink-0 rounded-full border"
+                  style={
+                    activeOption && activeAccountIndicator
+                      ? isClassic
+                        ? {
+                            backgroundColor: activeOption.account.colorHex,
+                            borderColor: activeOption.account.colorHex,
+                          }
+                        : {
+                            backgroundColor: activeAccountIndicator.coreBg,
+                            borderColor: activeAccountIndicator.ringColor,
+                          }
+                      : {
+                          backgroundColor: isLightPanel ? "#b45309" : "#f59e0b",
+                          borderColor: isLightPanel ? "#b45309" : "#f59e0b",
+                        }
+                  }
                 />
                 <span
                   className={`truncate ${
@@ -1147,7 +1192,20 @@ export function QuickCreateBar({
                   {activeOption ? activeOption.account.shortLabel : "Select target account"}
                 </span>
                 {showSubCalendarChip && activeSubCalendar ? (
-                  <span className="min-w-0 truncate rounded bg-black/30 px-1.5 py-0.5 text-[10px] font-medium text-gray-200">
+                  <span
+                    className="min-w-0 truncate rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={
+                      activeAccountChord && !isClassic
+                        ? {
+                            backgroundColor: activeAccountChord.badgeBg,
+                            color: activeAccountChord.badgeInk,
+                          }
+                        : {
+                            backgroundColor: "rgba(0, 0, 0, 0.3)",
+                            color: "#e5e7eb",
+                          }
+                    }
+                  >
                     {activeSubCalendar.summary}
                   </span>
                 ) : null}
@@ -1158,15 +1216,26 @@ export function QuickCreateBar({
                   role="listbox"
                   aria-label="Target Google account"
                   data-testid="target-account-menu"
-                  className="absolute bottom-full left-0 z-50 mb-1.5 max-h-[min(40vh,300px)] w-[min(calc(100vw-3.5rem),340px)] overflow-y-auto rounded-xl border border-white/15 bg-[#161b28] p-1.5 shadow-2xl"
+                  className="absolute bottom-full left-0 z-50 mb-1.5 max-h-[min(40vh,300px)] w-[min(calc(100vw-3.5rem),340px)] overflow-y-auto rounded-xl border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] p-1.5 text-[var(--dc-panel-ink)] shadow-2xl"
                 >
                   {targetOptions.length === 0 ? (
-                    <div className="px-2.5 py-2 text-xs text-amber-300">
+                    <div
+                      className={`px-2.5 py-2 text-xs ${
+                        isLightPanel ? "text-amber-900" : "text-amber-300"
+                      }`}
+                    >
                       No enabled writable Google calendars available.
                     </div>
                   ) : (
                     targetOptions.map((option, idx) => {
                       const selected = activeOption?.account.id === option.account.id;
+                      const optIndicator = resolveAccountIndicatorColors(
+                        variantSpec,
+                        option.account.colorHex,
+                        selected
+                          ? variantSpec.canvas.selectedRowBg
+                          : variantSpec.canvas.panelBg,
+                      );
                       return (
                         <div key={option.account.id} className="space-y-1">
                           <button
@@ -1175,28 +1244,35 @@ export function QuickCreateBar({
                             aria-selected={selected}
                             onClick={() => selectTargetOption(option)}
                             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                              selected ? "bg-white/10 text-white" : "text-gray-300 hover:bg-white/5"
+                              selected
+                                ? "bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                                : "text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
                             }`}
                           >
                             <span className="flex min-w-0 flex-1 items-center gap-2">
                               <span
-                                className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                style={{ backgroundColor: option.account.colorHex }}
+                                className="h-2.5 w-2.5 shrink-0 rounded-full border"
+                                style={{
+                                  backgroundColor: optIndicator.coreBg,
+                                  borderColor: optIndicator.ringColor,
+                                }}
                               />
-                              <span className="shrink-0 font-medium">{option.account.shortLabel}</span>
-                              <span className="min-w-0 truncate text-[11px] text-gray-400">
+                              <span className="shrink-0 font-medium">
+                                {option.account.shortLabel}
+                              </span>
+                              <span className="min-w-0 truncate text-[11px] opacity-75">
                                 {option.account.email}
                               </span>
                             </span>
                             {idx < 9 && (
-                              <kbd className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-gray-300">
+                              <kbd className="shrink-0 rounded border border-current/20 px-1.5 py-0.5 text-[10px] opacity-85">
                                 ⌘{idx + 1}
                               </kbd>
                             )}
                           </button>
 
                           {selected && option.writableCalendars.length > 1 && (
-                            <div className="ml-5 space-y-0.5 border-l border-white/10 pl-2">
+                            <div className="ml-5 space-y-0.5 border-l border-[var(--dc-subtle-border)] pl-2">
                               {option.writableCalendars.map((cal) => {
                                 const calSelected = activeSubCalendar?.id === cal.id;
                                 return (
@@ -1206,8 +1282,8 @@ export function QuickCreateBar({
                                     onClick={() => selectTargetOption(option, cal.id)}
                                     className={`block w-full truncate rounded px-2 py-1 text-left text-[11px] ${
                                       calSelected
-                                        ? "bg-white/10 font-medium text-white"
-                                        : "text-gray-400 hover:bg-white/5"
+                                        ? "bg-[var(--dc-selected-row-bg)] font-medium text-[var(--dc-selected-row-ink)]"
+                                        : "text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
                                     }`}
                                   >
                                     {cal.summary}
@@ -1251,7 +1327,7 @@ export function QuickCreateBar({
               onKeyDown={handleMainInputKeyDown}
               placeholder='Sync with alex@example.com Thu 2pm 45m at Zoom'
               aria-label="Event quick-create input"
-              className="min-w-[140px] flex-1 basis-[180px] bg-transparent px-1 py-1 text-sm text-white placeholder-gray-500 focus:outline-none"
+              className="dc-themed-input min-w-[140px] flex-1 basis-[180px] bg-transparent px-1 py-1 text-sm text-[var(--dc-panel-ink)] focus:outline-none"
             />
 
             <div className="flex shrink-0 items-center gap-1.5">
@@ -1261,10 +1337,10 @@ export function QuickCreateBar({
                 data-testid="quick-create-meet-toggle"
                 aria-pressed={createMeetLink}
                 onClick={() => setCreateMeetLink((prev) => !prev)}
-                className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                className={`dc-focusable rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
                   createMeetLink
-                    ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
-                    : "border-white/10 bg-white/5 text-gray-400 hover:text-gray-200"
+                    ? "border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] text-[var(--dc-slot-ink)]"
+                    : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-muted)] hover:text-[var(--dc-panel-ink)]"
                 }`}
               >
                 {createMeetLink ? "Meet ON" : "+ Meet"}
@@ -1282,7 +1358,7 @@ export function QuickCreateBar({
                   !effectiveDraft.title.trim()
                 }
                 onClick={() => void handleSubmit()}
-                className="rounded-lg bg-white px-3 py-1 text-xs font-semibold text-gray-950 transition hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-40"
+                className="dc-focusable rounded-lg bg-[var(--dc-cta-bg)] px-3 py-1 text-xs font-semibold text-[var(--dc-cta-ink)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {busy ? "Saving…" : "Create"}
               </button>
@@ -1295,7 +1371,7 @@ export function QuickCreateBar({
             aria-label="Close quick create"
             title="Close (Esc)"
             onClick={handleClose}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-base leading-none text-gray-400 transition hover:bg-white/10 hover:text-white focus:outline-none focus:ring-2 focus:ring-white/30"
+            className="dc-focusable flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-base leading-none text-[var(--dc-panel-muted)] transition hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
           >
             ×
           </button>
@@ -1313,7 +1389,7 @@ export function QuickCreateBar({
               left: `${timeMenuOffset.left}px`,
               bottom: `${timeMenuOffset.bottom}px`,
             }}
-            className="absolute z-50 max-h-56 w-44 overflow-y-auto rounded-xl border border-white/15 bg-[#161b28] p-1 shadow-2xl shadow-black/70"
+            className="absolute z-50 max-h-56 w-44 overflow-y-auto rounded-xl border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] p-1 text-[var(--dc-panel-ink)] shadow-2xl"
           >
             {quarterHourOptions.map((option) => {
               const isExact = exactTimeOptionKey === option.key;
@@ -1333,14 +1409,14 @@ export function QuickCreateBar({
                   onClick={() => handleSelectTimeOption(option)}
                   className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                     isExact
-                      ? "bg-blue-600/30 font-semibold text-white ring-1 ring-inset ring-blue-400/50"
+                      ? "bg-[var(--dc-selected-row-bg)] font-semibold text-[var(--dc-selected-row-ink)]"
                       : isNearest
-                        ? "bg-white/10 text-gray-100"
-                        : "text-gray-300 hover:bg-white/5 hover:text-white"
+                        ? "bg-[var(--dc-subtle-hover-bg)] text-[var(--dc-panel-ink)]"
+                        : "text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
                   }`}
                 >
                   <span>{option.label}</span>
-                  {isExact && <span className="text-[10px] text-blue-200">✓</span>}
+                  {isExact && <span className="text-[10px]">✓</span>}
                 </button>
               );
             })}
@@ -1348,291 +1424,301 @@ export function QuickCreateBar({
         )}
 
         {/* Scrollable body below top row so tall drafts never push the upward-opening account menu off-screen */}
-        <div className="mt-2.5 max-h-[38vh] overflow-y-auto border-t border-white/10 pt-2">
+        <div className="mt-2.5 max-h-[38vh] overflow-y-auto border-t border-[var(--dc-subtle-border)] pt-2">
           {/* Live parsed preview badge & metadata chips */}
           <div
             data-testid="quick-create-preview"
-            className="flex flex-wrap items-center gap-2 text-xs text-gray-300"
+            className="flex flex-wrap items-center gap-2 text-xs text-[var(--dc-panel-muted)]"
           >
-        <span className="rounded-md bg-white/5 px-2 py-0.5 font-medium text-gray-100">
-          {effectiveDraft.title || "Untitled event"}
-        </span>
-        {timingState.timeEditorOpen ? (
-          <div
-            ref={timeEditorContainerRef}
-            data-testid="quick-create-time-editor"
-            onBlur={(e) => {
-              const nextTarget = e.relatedTarget as Node | null;
-              if (
-                nextTarget &&
-                ((timeEditorContainerRef.current &&
-                  timeEditorContainerRef.current.contains(nextTarget)) ||
-                  (timeMenuRef.current && timeMenuRef.current.contains(nextTarget)))
-              ) {
-                return;
-              }
-              const nextEl = nextTarget instanceof HTMLElement ? nextTarget : null;
-              const isSubmitTarget = Boolean(
-                nextEl?.closest('[data-testid="quick-create-submit"]'),
-              );
-              const committed = commitPendingQuickCreateTime({
-                state: timingState,
-                rawParsedDraft,
-                timeZone: resolvedTimeZone,
-                closeEditor: !isSubmitTarget,
-                confirmOpenDefault: isSubmitTarget,
-              });
-              if (committed.ok) {
-                setTimingState(committed.nextState);
-              }
-            }}
-            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
-              activeTimeError
-                ? "border-rose-400/70 bg-rose-500/15 text-rose-100"
-                : "border-blue-400/60 bg-blue-500/15 text-gray-100"
-            }`}
-          >
-            <span className="font-medium text-gray-200">
-              {evaluatedTiming.startDatePrefixLabel}
+            <span className="rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-0.5 font-medium text-[var(--dc-panel-ink)]">
+              {effectiveDraft.title || "Untitled event"}
             </span>
-            <button
-              type="button"
-              data-testid="quick-create-time-step-prev"
-              aria-label="Earlier 15 minutes"
-              title="Earlier 15 minutes (↑)"
-              disabled={busy}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => handleStepStartTime(-1)}
-              className="rounded px-1 py-0.5 font-mono text-[11px] leading-none text-gray-300 transition hover:bg-white/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              −
-            </button>
+            {timingState.timeEditorOpen ? (
+              <div
+                ref={timeEditorContainerRef}
+                data-testid="quick-create-time-editor"
+                onBlur={(e) => {
+                  const nextTarget = e.relatedTarget as Node | null;
+                  if (
+                    nextTarget &&
+                    ((timeEditorContainerRef.current &&
+                      timeEditorContainerRef.current.contains(nextTarget)) ||
+                      (timeMenuRef.current && timeMenuRef.current.contains(nextTarget)))
+                  ) {
+                    return;
+                  }
+                  const nextEl = nextTarget instanceof HTMLElement ? nextTarget : null;
+                  const isSubmitTarget = Boolean(
+                    nextEl?.closest('[data-testid="quick-create-submit"]'),
+                  );
+                  const committed = commitPendingQuickCreateTime({
+                    state: timingState,
+                    rawParsedDraft,
+                    timeZone: resolvedTimeZone,
+                    closeEditor: !isSubmitTarget,
+                    confirmOpenDefault: isSubmitTarget,
+                  });
+                  if (committed.ok) {
+                    setTimingState(committed.nextState);
+                  }
+                }}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+                  activeTimeError
+                    ? isLightPanel
+                      ? "border-rose-700/60 bg-rose-100 text-rose-950"
+                      : "border-rose-400/70 bg-rose-500/15 text-rose-100"
+                    : "border-[var(--dc-focus-ring)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-ink)]"
+                }`}
+              >
+                <span className="font-medium text-[var(--dc-panel-ink)]">
+                  {evaluatedTiming.startDatePrefixLabel}
+                </span>
+                <button
+                  type="button"
+                  data-testid="quick-create-time-step-prev"
+                  aria-label="Earlier 15 minutes"
+                  title="Earlier 15 minutes (↑)"
+                  disabled={busy}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleStepStartTime(-1)}
+                  className="dc-focusable rounded px-1 py-0.5 font-mono text-[11px] leading-none text-[var(--dc-panel-ink)] transition hover:bg-[var(--dc-subtle-hover-bg)] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  −
+                </button>
+                <input
+                  ref={startTimeInputRef}
+                  type="text"
+                  role="combobox"
+                  aria-label="Start time"
+                  aria-expanded={!busy && quarterHourOptions.length > 0}
+                  aria-controls="quick-create-time-listbox"
+                  aria-activedescendant={
+                    exactTimeOptionKey ? `quick-create-time-opt-${exactTimeOptionKey}` : undefined
+                  }
+                  aria-invalid={Boolean(activeTimeError)}
+                  data-testid="quick-create-start-time-input"
+                  disabled={busy}
+                  value={evaluatedTiming.displayedTimeInputValue}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTimingState((prev) => ({
+                      ...prev,
+                      pendingTimeText: nextVal,
+                    }));
+                    if (localError) {
+                      setLocalError(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e.nativeEvent)) {
+                      return;
+                    }
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      handleStepStartTime(1);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      handleStepStartTime(-1);
+                      return;
+                    }
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      const committed = commitPendingQuickCreateTime({
+                        state: timingState,
+                        rawParsedDraft,
+                        timeZone: resolvedTimeZone,
+                        closeEditor: true,
+                      });
+                      if (!committed.ok || committed.error) {
+                        setLocalError(committed.error);
+                        return;
+                      }
+                      setLocalError(null);
+                      setTimingState(committed.nextState);
+                      queueMicrotask(() => mainInputRef.current?.focus());
+                    }
+                  }}
+                  className="w-[5.75rem] rounded border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-1.5 py-0.5 text-center font-medium text-[var(--dc-input-ink)] outline-none focus:border-[var(--dc-focus-ring)] disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  data-testid="quick-create-time-step-next"
+                  aria-label="Later 15 minutes"
+                  title="Later 15 minutes (↓)"
+                  disabled={busy}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleStepStartTime(1)}
+                  className="dc-focusable rounded px-1 py-0.5 font-mono text-[11px] leading-none text-[var(--dc-panel-ink)] transition hover:bg-[var(--dc-subtle-hover-bg)] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  +
+                </button>
+                <span className="text-[var(--dc-panel-muted)]">
+                  {evaluatedTiming.endRangeSuffixLabel}
+                </span>
+              </div>
+            ) : (
+              <button
+                ref={timeButtonRef}
+                type="button"
+                data-testid="quick-create-time-button"
+                disabled={busy}
+                aria-label={`Edit start time (${formatPreviewTimeRange(effectiveDraft)})`}
+                title="Click to edit start time in 15m increments (⌥T)"
+                onClick={() => handleOpenTimeEditor()}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    handleOpenTimeEditor(1);
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    handleOpenTimeEditor(-1);
+                  }
+                }}
+                className={`dc-focusable cursor-pointer rounded-md border px-2 py-0.5 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  activeTimeError
+                    ? isLightPanel
+                      ? "border-rose-700/60 bg-rose-100 text-rose-950"
+                      : "border-rose-400/60 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                    : timingState.committedOverride
+                      ? "border-[var(--dc-selected-row-border)] bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                      : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                }`}
+              >
+                {formatPreviewTimeRange(effectiveDraft)}
+              </button>
+            )}
+            {!effectiveDraft.isAllDay && (
+              <span className="rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-0.5 text-[var(--dc-panel-muted)]">
+                {effectiveDraft.durationMinutes}m
+              </span>
+            )}
+            {effectiveDraft.location && (
+              <span className="rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-0.5 text-[var(--dc-panel-ink)]">
+                @{effectiveDraft.location}
+              </span>
+            )}
+            {combinedAttendeeEmails.map((email) => (
+              <span
+                key={email}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-0.5 text-[var(--dc-panel-ink)]"
+              >
+                <span>{email}</span>
+                {extraAttendees.includes(email) && (
+                  <button
+                    type="button"
+                    aria-label={`Remove ${email}`}
+                    onClick={() =>
+                      setExtraAttendees((prev) => prev.filter((item) => item !== email))
+                    }
+                    className="text-[var(--dc-panel-muted)] hover:text-[var(--dc-panel-ink)]"
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            ))}
             <input
-              ref={startTimeInputRef}
               type="text"
-              role="combobox"
-              aria-label="Start time"
-              aria-expanded={!busy && quarterHourOptions.length > 0}
-              aria-controls="quick-create-time-listbox"
-              aria-activedescendant={
-                exactTimeOptionKey ? `quick-create-time-opt-${exactTimeOptionKey}` : undefined
-              }
-              aria-invalid={Boolean(activeTimeError)}
-              data-testid="quick-create-start-time-input"
-              disabled={busy}
-              value={evaluatedTiming.displayedTimeInputValue}
+              value={attendeeInput}
+              onFocus={() => {
+                setAutocompleteSource("attendee");
+                if (accountMenuOpen) {
+                  setAccountMenuOpen(false);
+                }
+              }}
               onChange={(e) => {
-                const nextVal = e.target.value;
-                setTimingState((prev) => ({
-                  ...prev,
-                  pendingTimeText: nextVal,
-                }));
-                if (localError) {
-                  setLocalError(null);
+                setAttendeeInput(e.target.value);
+                setAutocompleteSource("attendee");
+                setDismissedAttendeeQuery(null);
+                if (accountMenuOpen) {
+                  setAccountMenuOpen(false);
                 }
               }}
               onKeyDown={(e) => {
                 if (isComposingKeyEvent(e.nativeEvent)) {
                   return;
                 }
-                if (e.key === "ArrowDown") {
+                if (suggestions.length > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                   e.preventDefault();
-                  handleStepStartTime(1);
+                  const delta = e.key === "ArrowDown" ? 1 : -1;
+                  setHighlightedSuggestion(
+                    (prev) => (prev + delta + suggestions.length) % suggestions.length,
+                  );
                   return;
                 }
-                if (e.key === "ArrowUp") {
+                if ((e.key === "Enter" || e.key === "Tab") && suggestions.length > 0) {
                   e.preventDefault();
-                  handleStepStartTime(-1);
+                  applySuggestion(suggestions[highlightedSuggestion] ?? suggestions[0]);
                   return;
                 }
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && attendeeInput.includes("@")) {
                   e.preventDefault();
-                  const committed = commitPendingQuickCreateTime({
-                    state: timingState,
-                    rawParsedDraft,
-                    timeZone: resolvedTimeZone,
-                    closeEditor: true,
-                  });
-                  if (!committed.ok || committed.error) {
-                    setLocalError(committed.error);
-                    return;
-                  }
-                  setLocalError(null);
-                  setTimingState(committed.nextState);
-                  queueMicrotask(() => mainInputRef.current?.focus());
+                  const email = attendeeInput.trim().toLowerCase();
+                  setExtraAttendees((prev) => (prev.includes(email) ? prev : [...prev, email]));
+                  setAttendeeInput("");
                 }
               }}
-              className="w-[5.75rem] rounded bg-black/35 px-1.5 py-0.5 text-center font-medium text-white outline-none focus:ring-1 focus:ring-blue-400 disabled:opacity-50"
+              placeholder="+ invite email"
+              aria-label="Add attendee email"
+              className="dc-themed-input w-32 bg-transparent px-1 py-0.5 text-xs text-[var(--dc-panel-ink)] focus:outline-none"
             />
-            <button
-              type="button"
-              data-testid="quick-create-time-step-next"
-              aria-label="Later 15 minutes"
-              title="Later 15 minutes (↓)"
-              disabled={busy}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => handleStepStartTime(1)}
-              className="rounded px-1 py-0.5 font-mono text-[11px] leading-none text-gray-300 transition hover:bg-white/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              +
-            </button>
-            <span className="text-gray-300">{evaluatedTiming.endRangeSuffixLabel}</span>
+            <span className="ml-auto text-[11px] text-[var(--dc-panel-muted)]">
+              Tab / ⌘1–9 switch account · ⌥T time · ⌘⇧M Meet · Esc close
+            </span>
           </div>
-        ) : (
-          <button
-            ref={timeButtonRef}
-            type="button"
-            data-testid="quick-create-time-button"
-            disabled={busy}
-            aria-label={`Edit start time (${formatPreviewTimeRange(effectiveDraft)})`}
-            title="Click to edit start time in 15m increments (⌥T)"
-            onClick={() => handleOpenTimeEditor()}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                handleOpenTimeEditor(1);
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                handleOpenTimeEditor(-1);
-              }
-            }}
-            className={`cursor-pointer rounded-md border px-2 py-0.5 text-left transition focus:outline-none focus:ring-2 focus:ring-blue-400/50 disabled:cursor-not-allowed disabled:opacity-50 ${
-              activeTimeError
-                ? "border-rose-400/60 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
-                : timingState.committedOverride
-                  ? "border-blue-400/40 bg-blue-500/15 text-blue-100 hover:border-blue-400/70 hover:bg-blue-500/25"
-                  : "border-white/10 bg-white/5 text-gray-200 hover:border-white/25 hover:bg-white/10 hover:text-white"
-            }`}
-          >
-            {formatPreviewTimeRange(effectiveDraft)}
-          </button>
-        )}
-        {!effectiveDraft.isAllDay && (
-          <span className="rounded-md bg-white/5 px-2 py-0.5 text-gray-400">
-            {effectiveDraft.durationMinutes}m
-          </span>
-        )}
-        {effectiveDraft.location && (
-          <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-sky-200">
-            @{effectiveDraft.location}
-          </span>
-        )}
-        {combinedAttendeeEmails.map((email) => (
-          <span
-            key={email}
-            className="inline-flex items-center gap-1 rounded-md bg-violet-500/15 px-2 py-0.5 text-violet-200"
-          >
-            <span>{email}</span>
-            {extraAttendees.includes(email) && (
-              <button
-                type="button"
-                aria-label={`Remove ${email}`}
-                onClick={() =>
-                  setExtraAttendees((prev) => prev.filter((item) => item !== email))
-                }
-                className="text-violet-300 hover:text-white"
-              >
-                ×
-              </button>
-            )}
-          </span>
-        ))}
-        <input
-          type="text"
-          value={attendeeInput}
-          onFocus={() => {
-            setAutocompleteSource("attendee");
-            if (accountMenuOpen) {
-              setAccountMenuOpen(false);
-            }
-          }}
-          onChange={(e) => {
-            setAttendeeInput(e.target.value);
-            setAutocompleteSource("attendee");
-            setDismissedAttendeeQuery(null);
-            if (accountMenuOpen) {
-              setAccountMenuOpen(false);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (isComposingKeyEvent(e.nativeEvent)) {
-              return;
-            }
-            if (suggestions.length > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-              e.preventDefault();
-              const delta = e.key === "ArrowDown" ? 1 : -1;
-              setHighlightedSuggestion(
-                (prev) => (prev + delta + suggestions.length) % suggestions.length,
-              );
-              return;
-            }
-            if ((e.key === "Enter" || e.key === "Tab") && suggestions.length > 0) {
-              e.preventDefault();
-              applySuggestion(suggestions[highlightedSuggestion] ?? suggestions[0]);
-              return;
-            }
-            if (e.key === "Enter" && attendeeInput.includes("@")) {
-              e.preventDefault();
-              const email = attendeeInput.trim().toLowerCase();
-              setExtraAttendees((prev) => (prev.includes(email) ? prev : [...prev, email]));
-              setAttendeeInput("");
-            }
-          }}
-          placeholder="+ invite email"
-          aria-label="Add attendee email"
-          className="w-32 bg-transparent px-1 py-0.5 text-xs text-gray-200 placeholder-gray-500 focus:outline-none"
-        />
-        <span className="ml-auto text-[11px] text-gray-500">
-          Tab / ⌘1–9 switch account · ⌥T time · ⌘⇧M Meet · Esc close
-        </span>
-      </div>
 
-      {/* Attendee autocomplete suggestions */}
-      {suggestions.length > 0 && (
-        <div
-          role="listbox"
-          aria-label="Attendee suggestions"
-          data-testid="attendee-autocomplete-list"
-          className="mt-1.5 max-h-40 overflow-y-auto rounded-lg border border-white/10 bg-[#0d1018] p-1"
-        >
-          {suggestions.map((suggestion, idx) => (
-            <button
-              key={suggestion.email}
-              type="button"
-              role="option"
-              aria-selected={idx === highlightedSuggestion}
-              onClick={() => applySuggestion(suggestion)}
-              className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
-                idx === highlightedSuggestion
-                  ? "bg-white/10 text-white"
-                  : "text-gray-300 hover:bg-white/5"
+          {/* Attendee autocomplete suggestions */}
+          {suggestions.length > 0 && (
+            <div
+              role="listbox"
+              aria-label="Attendee suggestions"
+              data-testid="attendee-autocomplete-list"
+              className="mt-1.5 max-h-40 overflow-y-auto rounded-lg border border-[var(--dc-panel-border)] bg-[var(--dc-input-bg)] p-1 text-[var(--dc-input-ink)]"
+            >
+              {suggestions.map((suggestion, idx) => (
+                <button
+                  key={suggestion.email}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === highlightedSuggestion}
+                  onClick={() => applySuggestion(suggestion)}
+                  className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
+                    idx === highlightedSuggestion
+                      ? "bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                      : "text-[var(--dc-input-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
+                  }`}
+                >
+                  <span>
+                    {suggestion.displayName ? (
+                      <>
+                        <span className="font-medium">{suggestion.displayName}</span>{" "}
+                        <span className="opacity-75">&lt;{suggestion.email}&gt;</span>
+                      </>
+                    ) : (
+                      suggestion.email
+                    )}
+                  </span>
+                  <span className="text-[10px] opacity-75">Enter / Tab</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {visibleError && (
+            <div
+              role="alert"
+              data-testid="quick-create-error"
+              className={`mt-2 rounded-lg border px-3 py-1.5 text-xs ${
+                isLightPanel
+                  ? "border-rose-700/50 bg-rose-100 text-rose-950"
+                  : "border-rose-500/40 bg-rose-500/15 text-rose-200"
               }`}
             >
-              <span>
-                {suggestion.displayName ? (
-                  <>
-                    <span className="font-medium">{suggestion.displayName}</span>{" "}
-                    <span className="text-gray-400">&lt;{suggestion.email}&gt;</span>
-                  </>
-                ) : (
-                  suggestion.email
-                )}
-              </span>
-              <span className="text-[10px] text-gray-500">Enter / Tab</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {visibleError && (
-        <div
-          role="alert"
-          data-testid="quick-create-error"
-          className="mt-2 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-200"
-        >
-          {visibleError}
-        </div>
-      )}
+              {visibleError}
+            </div>
+          )}
         </div>
       </div>
     </div>

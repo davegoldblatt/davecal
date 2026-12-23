@@ -76,6 +76,14 @@ if (process.isMainFrame) {
       syncState(payload) {
         ipcRenderer.send("davecal:sync-state", payload);
       },
+      setTheme(themeId) {
+        if (typeof themeId === "string" && themeId.length > 0) {
+          ipcRenderer.send("davecal:set-theme", themeId);
+        }
+      },
+      getInitialThemeId() {
+        return ipcRenderer.sendSync("davecal:get-initial-theme");
+      },
       openExternalMeeting(url) {
         return ipcRenderer.invoke("davecal:open-external-meeting", url);
       },

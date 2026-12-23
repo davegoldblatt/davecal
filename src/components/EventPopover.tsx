@@ -17,6 +17,13 @@ import {
   sanitizeExternalUrl,
   tokenizeSafeDescription,
 } from "../client/layout";
+import {
+  BASELINE_VARIANT,
+  buildAccountColorMap,
+  resolveAccountChord,
+  resolveAccountIndicatorColors,
+  type VariantSpec,
+} from "../client/theme/variants";
 
 export type RsvpResponseChoice = "accepted" | "declined" | "tentative";
 
@@ -24,6 +31,7 @@ export interface EventPopoverProps {
   event: MergedCalendarEvent | null;
   accounts?: readonly AccountRecord[];
   subCalendars?: readonly SubCalendarRecord[];
+  variantSpec?: VariantSpec;
   timeZone?: string;
   isOpen?: boolean;
   initialSelectedParticipationKey?: string | null;
@@ -159,42 +167,64 @@ export function dispatchPopoverKeyAction(opts: PopoverKeyboardDispatchOptions): 
   return false;
 }
 
-function getRsvpBadgeStyle(status: ResponseStatus | null): { label: string; className: string } {
+function getRsvpBadgeStyle(
+  status: ResponseStatus | null,
+  isLightPanel: boolean,
+): { label: string; className: string } {
   switch (status) {
     case "accepted":
       return {
         label: "Yes",
-        className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+        className: isLightPanel
+          ? "bg-emerald-700/15 text-emerald-900 border-emerald-700/40"
+          : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
       };
     case "tentative":
       return {
         label: "Maybe",
-        className: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+        className: isLightPanel
+          ? "bg-amber-700/15 text-amber-900 border-amber-700/40"
+          : "bg-amber-500/15 text-amber-300 border-amber-500/30",
       };
     case "declined":
       return {
         label: "No",
-        className: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+        className: isLightPanel
+          ? "bg-rose-700/15 text-rose-900 border-rose-700/40"
+          : "bg-rose-500/15 text-rose-300 border-rose-500/30",
       };
     case "needsAction":
     default:
       return {
         label: "Pending",
-        className: "bg-white/5 text-gray-400 border-white/10",
+        className:
+          "bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-muted)] border-[var(--dc-subtle-border)]",
       };
   }
 }
 
-function getAttendeeStatusGlyph(status: ResponseStatus): { symbol: string; colorClass: string } {
+function getAttendeeStatusGlyph(
+  status: ResponseStatus,
+  isLightPanel: boolean,
+): { symbol: string; colorClass: string } {
   switch (status) {
     case "accepted":
-      return { symbol: "✓", colorClass: "text-emerald-400" };
+      return {
+        symbol: "✓",
+        colorClass: isLightPanel ? "text-emerald-700" : "text-emerald-400",
+      };
     case "tentative":
-      return { symbol: "?", colorClass: "text-amber-400" };
+      return {
+        symbol: "?",
+        colorClass: isLightPanel ? "text-amber-700" : "text-amber-400",
+      };
     case "declined":
-      return { symbol: "✗", colorClass: "text-rose-400" };
+      return {
+        symbol: "✗",
+        colorClass: isLightPanel ? "text-rose-700" : "text-rose-400",
+      };
     default:
-      return { symbol: "·", colorClass: "text-gray-500" };
+      return { symbol: "·", colorClass: "text-[var(--dc-panel-muted)]" };
   }
 }
 
@@ -219,6 +249,7 @@ export function EventPopover({
   event,
   accounts = [],
   subCalendars = [],
+  variantSpec = BASELINE_VARIANT,
   timeZone,
   isOpen,
   initialSelectedParticipationKey = null,
@@ -308,16 +339,27 @@ export function EventPopover({
     return null;
   }
 
-  const primaryHex = normalizeHexColor(
-    activeParticipation?.colorHex ?? event.primaryColorHex
-  );
+  const accountById = new Map(accounts.map((acc) => [acc.id, acc]));
+  const accountColorById = buildAccountColorMap(accounts);
+  const activeRawHex =
+    (activeParticipation ? accountById.get(activeParticipation.accountId)?.colorHex : undefined) ??
+    activeParticipation?.colorHex ??
+    event.primaryColorHex;
+  const primaryHex = normalizeHexColor(activeRawHex);
+  const activeChord = resolveAccountChord(variantSpec, {
+    accountId: activeParticipation?.accountId ?? event.primaryAccountId,
+    fallbackColorHex: primaryHex,
+    accountColorById,
+  });
+  const topBorderHex =
+    variantSpec.id === "baseline" ? primaryHex : activeChord.edge;
+  const isLightPanel = variantSpec.isLightCanvas;
   const safeConferenceUrl = sanitizeExternalUrl(event.conferenceUrl);
   const conferenceProvider = detectConferenceProvider(safeConferenceUrl);
   const safeHtmlLink = sanitizeExternalUrl(event.htmlLink);
   const descriptionLines = tokenizeSafeDescription(event.description);
   const formattedTime = formatEventTimeRange(event, effectiveTimeZone);
   const isDeclined = event.isDeclinedAll || event.status === "cancelled";
-  const accountById = new Map(accounts.map((acc) => [acc.id, acc]));
   const subCalendarById = new Map(subCalendars.map((cal) => [cal.id, cal]));
   const copiesPerAccount = new Map<string, number>();
   for (const p of event.participations) {
@@ -380,32 +422,44 @@ export function EventPopover({
       data-event-popover={event.mergeKey}
       onKeyDown={handleDialogKeyDown}
       style={{
-        borderTop: `3px solid ${primaryHex}`,
+        borderTop: `3px solid ${topBorderHex}`,
         ...positioningStyle,
       }}
-      className={`z-50 flex max-h-[82vh] w-full max-w-[420px] flex-col overflow-hidden rounded-xl border border-white/15 bg-[#121621] text-gray-100 shadow-2xl shadow-black/70 outline-none ${className}`}
+      className={`z-50 flex max-h-[82vh] w-full max-w-[420px] flex-col overflow-hidden rounded-xl border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] text-[var(--dc-panel-ink)] shadow-2xl outline-none ${className}`}
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3">
+      <div className="flex items-start justify-between gap-3 border-b border-[var(--dc-subtle-border)] px-4 py-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             {isDeclined ? (
-              <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-300">
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  isLightPanel
+                    ? "bg-rose-700/15 text-rose-900"
+                    : "bg-rose-500/20 text-rose-300"
+                }`}
+              >
                 Declined
               </span>
             ) : null}
             {event.isTentativeOnly && !isDeclined ? (
-              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  isLightPanel
+                    ? "bg-amber-700/15 text-amber-900"
+                    : "bg-amber-500/20 text-amber-300"
+                }`}
+              >
                 Tentative
               </span>
             ) : null}
             {event.isMutedOnly ? (
-              <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-gray-400">
+              <span className="rounded border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[var(--dc-panel-muted)]">
                 Muted
               </span>
             ) : null}
             {event.recurringEventId ? (
-              <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-gray-300">
+              <span className="rounded border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dc-panel-ink)]">
                 Recurring
               </span>
             ) : null}
@@ -413,14 +467,16 @@ export function EventPopover({
 
           <h2
             id="event-popover-title"
-            className={`mt-1 text-base font-semibold leading-snug text-white ${
+            className={`mt-1 text-base font-semibold leading-snug text-[var(--dc-panel-ink)] ${
               isDeclined ? "line-through opacity-70" : ""
             }`}
           >
             {event.title || "(No title)"}
           </h2>
 
-          <p className="mt-1 text-xs font-medium text-gray-300">{formattedTime}</p>
+          <p className="mt-1 text-xs font-medium text-[var(--dc-panel-muted)]">
+            {formattedTime}
+          </p>
         </div>
 
         <button
@@ -428,7 +484,7 @@ export function EventPopover({
           aria-label="Close event details"
           data-popover-close="true"
           onClick={restoreFocusAndClose}
-          className="rounded-md p-1 text-sm leading-none text-gray-400 transition hover:bg-white/10 hover:text-white"
+          className="dc-focusable rounded-md p-1 text-sm leading-none text-[var(--dc-panel-muted)] transition hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
         >
           ✕
         </button>
@@ -449,21 +505,24 @@ export function EventPopover({
                 onJoinMeeting(safeConferenceUrl, event);
               }
             }}
-            className="flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500"
+            className="dc-focusable flex items-center justify-center gap-2 rounded-lg bg-[var(--dc-cta-bg)] px-3 py-2 text-xs font-semibold text-[var(--dc-cta-ink)] shadow-sm transition hover:opacity-92"
           >
             <span>Join {conferenceProvider}</span>
-            <span className="text-[10px] opacity-80">↗</span>
+            <span className="text-[10px] opacity-85">↗</span>
           </a>
         ) : null}
 
         {/* Participating Accounts & Per-Account RSVP Selection */}
         {event.participations.length > 0 ? (
           <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-panel-muted)]">
               <span>Accounts ({event.participations.length})</span>
               {activeParticipation ? (
-                <span className="normal-case font-normal text-gray-400">
-                  Target: <strong className="text-gray-200">{activeParticipation.shortLabel}</strong>
+                <span className="normal-case font-normal text-[var(--dc-panel-muted)]">
+                  Target:{" "}
+                  <strong className="text-[var(--dc-panel-ink)]">
+                    {activeParticipation.shortLabel}
+                  </strong>
                 </span>
               ) : null}
             </div>
@@ -471,12 +530,30 @@ export function EventPopover({
               {event.participations.map((participation) => {
                 const key = getParticipationKey(participation);
                 const isActiveTarget = key === activeParticipationKey;
-                const badge = getRsvpBadgeStyle(participation.selfResponseStatus);
-                const dotColor = normalizeHexColor(participation.colorHex);
                 const accountInfo = accountById.get(participation.accountId);
+                const liveHex = normalizeHexColor(
+                  accountInfo?.colorHex ?? participation.colorHex,
+                );
+                const pIndicator = resolveAccountIndicatorColors(
+                  variantSpec,
+                  liveHex,
+                  isActiveTarget
+                    ? variantSpec.canvas.selectedRowBg
+                    : variantSpec.canvas.panelBg,
+                );
+                const badge = getRsvpBadgeStyle(
+                  participation.selfResponseStatus,
+                  isActiveTarget
+                    ? !variantSpec.isLightCanvas &&
+                        variantSpec.canvas.selectedRowInk === "#141018"
+                    : isLightPanel,
+                );
                 const subCalInfo = subCalendarById.get(participation.subCalendarId);
-                const hasMultipleAccountCopies = (copiesPerAccount.get(participation.accountId) ?? 0) > 1;
-                const subCalLabel = subCalInfo?.summary || (hasMultipleAccountCopies ? participation.subCalendarId : null);
+                const hasMultipleAccountCopies =
+                  (copiesPerAccount.get(participation.accountId) ?? 0) > 1;
+                const subCalLabel =
+                  subCalInfo?.summary ||
+                  (hasMultipleAccountCopies ? participation.subCalendarId : null);
                 const isWritable = isWritableParticipationRole(participation.accessRole);
 
                 return (
@@ -490,36 +567,47 @@ export function EventPopover({
                       setHasExplicitUserSelection(true);
                       setSelectedParticipationKey(key);
                     }}
-                    style={{
-                      backgroundColor: isActiveTarget ? hexToRgba(dotColor, 0.16) : undefined,
-                      borderColor: isActiveTarget ? hexToRgba(dotColor, 0.45) : undefined,
-                    }}
-                    className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition ${
+                    style={
+                      variantSpec.id === "baseline" && isActiveTarget
+                        ? {
+                            backgroundColor: hexToRgba(liveHex, 0.16),
+                            borderColor: hexToRgba(liveHex, 0.45),
+                          }
+                        : undefined
+                    }
+                    className={`dc-focusable flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition ${
                       isActiveTarget
-                        ? "text-white"
-                        : "border-white/10 bg-white/[0.03] text-gray-300 hover:bg-white/[0.06]"
+                        ? variantSpec.id === "baseline"
+                          ? "text-white"
+                          : "border-[var(--dc-selected-row-border)] bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                        : "border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: dotColor }}
+                        className="h-2.5 w-2.5 shrink-0 rounded-full border"
+                        style={{
+                          backgroundColor: pIndicator.coreBg,
+                          borderColor: pIndicator.ringColor,
+                        }}
                       />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate font-semibold">{participation.shortLabel}</span>
+                          <span className="truncate font-semibold">
+                            {participation.shortLabel}
+                          </span>
                           {subCalLabel ? (
-                            <span className="truncate rounded bg-white/10 px-1 py-0.5 text-[10px] text-gray-200">
+                            <span className="truncate rounded border border-current/20 px-1 py-0.5 text-[10px] opacity-90">
                               {subCalLabel}
                             </span>
                           ) : null}
                           {accountInfo?.displayName ? (
-                            <span className="truncate text-[11px] text-gray-400">
+                            <span className="truncate text-[11px] opacity-75">
                               {accountInfo.displayName}
                             </span>
                           ) : null}
                         </div>
-                        <div className="truncate text-[10px] text-gray-400">
+                        <div className="truncate text-[10px] opacity-75">
                           {participation.email} · {participation.accessRole}
                           {!isWritable ? " (read-only)" : ""}
                           {participation.isMutedCalendar ? " · muted" : ""}
@@ -540,7 +628,11 @@ export function EventPopover({
               <div
                 role="alert"
                 data-stale-participation-warning="true"
-                className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200"
+                className={`rounded-md border px-2.5 py-1.5 text-[11px] ${
+                  isLightPanel
+                    ? "border-amber-700/45 bg-amber-100 text-amber-950"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                }`}
               >
                 Selected calendar copy is no longer present. Pick an active copy above before taking action.
               </div>
@@ -551,45 +643,57 @@ export function EventPopover({
         {/* Location */}
         {event.location ? (
           <div className="flex flex-col gap-0.5">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-panel-muted)]">
               Location
             </span>
-            <span className="break-words text-xs text-gray-200">{event.location}</span>
+            <span className="break-words text-xs text-[var(--dc-panel-ink)]">
+              {event.location}
+            </span>
           </div>
         ) : null}
 
         {/* Organizer & Attendees */}
-        {(event.organizerEmail || attendees.length > 0) ? (
+        {event.organizerEmail || attendees.length > 0 ? (
           <div className="flex flex-col gap-1.5">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-panel-muted)]">
               Attendees ({attendees.length})
             </span>
             {event.organizerEmail ? (
-              <div className="text-[11px] text-gray-400">
-                Organizer: <span className="text-gray-200">{event.organizerEmail}</span>
+              <div className="text-[11px] text-[var(--dc-panel-muted)]">
+                Organizer:{" "}
+                <span className="text-[var(--dc-panel-ink)]">
+                  {event.organizerEmail}
+                </span>
               </div>
             ) : null}
             {attendees.length > 0 ? (
               <div className="flex flex-col gap-1">
                 {visibleAttendees.map((attendee) => {
-                  const glyph = getAttendeeStatusGlyph(attendee.responseStatus);
+                  const glyph = getAttendeeStatusGlyph(
+                    attendee.responseStatus,
+                    isLightPanel,
+                  );
                   return (
                     <div
                       key={`${attendee.email}-${attendee.organizer ? "org" : "att"}`}
                       className="flex items-center justify-between gap-2 text-[11px]"
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className={`w-3 shrink-0 text-center font-bold ${glyph.colorClass}`}>
+                        <span
+                          className={`w-3 shrink-0 text-center font-bold ${glyph.colorClass}`}
+                        >
                           {glyph.symbol}
                         </span>
-                        <span className="truncate text-gray-200">
+                        <span className="truncate text-[var(--dc-panel-ink)]">
                           {attendee.displayName || attendee.email}
                         </span>
                         {attendee.displayName ? (
-                          <span className="truncate text-gray-500">{attendee.email}</span>
+                          <span className="truncate text-[var(--dc-panel-muted)]">
+                            {attendee.email}
+                          </span>
                         ) : null}
                       </div>
-                      <div className="flex shrink-0 items-center gap-1 text-[10px] text-gray-400">
+                      <div className="flex shrink-0 items-center gap-1 text-[10px] text-[var(--dc-panel-muted)]">
                         {attendee.organizer ? <span>Org</span> : null}
                         {attendee.self ? <span>You</span> : null}
                       </div>
@@ -600,7 +704,7 @@ export function EventPopover({
                   <button
                     type="button"
                     onClick={() => setShowAllAttendees(true)}
-                    className="w-fit text-[11px] font-medium text-blue-300 hover:underline"
+                    className="dc-focusable w-fit rounded text-[11px] font-semibold text-[var(--dc-panel-ink)] underline underline-offset-2"
                   >
                     +{hiddenAttendeeCount} more attendees
                   </button>
@@ -612,13 +716,13 @@ export function EventPopover({
 
         {/* Safe Description */}
         {descriptionLines.length > 0 ? (
-          <div className="flex flex-col gap-1 border-t border-white/10 pt-2.5">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+          <div className="flex flex-col gap-1 border-t border-[var(--dc-subtle-border)] pt-2.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-panel-muted)]">
               Description
             </span>
             <div
               data-popover-description="true"
-              className="space-y-1 break-words text-xs leading-relaxed text-gray-300"
+              className="space-y-1 break-words text-xs leading-relaxed text-[var(--dc-panel-ink)]"
             >
               {descriptionLines.map((segments, lineIdx) => (
                 <p key={lineIdx} className="min-h-[1em]">
@@ -629,13 +733,13 @@ export function EventPopover({
                         href={segment.href}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="text-blue-400 underline decoration-blue-400/50 underline-offset-2 hover:text-blue-300"
+                        className="font-medium text-[var(--dc-panel-ink)] underline decoration-[var(--dc-focus-ring)] underline-offset-2 hover:opacity-80"
                       >
                         {segment.text}
                       </a>
                     ) : (
                       <React.Fragment key={segIdx}>{segment.text}</React.Fragment>
-                    )
+                    ),
                   )}
                 </p>
               ))}
@@ -645,7 +749,7 @@ export function EventPopover({
       </div>
 
       {/* Footer Actions: RSVP (y/m/n) + Edit / Delete + Open in Google Calendar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#0d1018] px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-4 py-2.5">
         <div className="flex items-center gap-1">
           {(["accepted", "tentative", "declined"] as const).map((choice) => {
             const labels: Record<RsvpResponseChoice, { text: string; keyHint: string }> = {
@@ -665,14 +769,16 @@ export function EventPopover({
                     onRsvp?.(event, activeParticipation, choice);
                   }
                 }}
-                className={`rounded-md border px-2 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                className={`dc-focusable rounded-md border px-2 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                   isSelectedChoice
-                    ? "border-blue-400/60 bg-blue-500/20 text-white"
-                    : "border-white/10 bg-white/5 text-gray-300 hover:bg-white/10 hover:text-white"
+                    ? "border-[var(--dc-selected-row-border)] bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                    : "border-[var(--dc-subtle-border)] bg-[var(--dc-panel-bg)] text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
                 }`}
               >
                 {labels[choice].text}{" "}
-                <span className="ml-0.5 text-[10px] text-gray-500">{labels[choice].keyHint}</span>
+                <span className="ml-0.5 text-[10px] opacity-75">
+                  {labels[choice].keyHint}
+                </span>
               </button>
             );
           })}
@@ -689,7 +795,7 @@ export function EventPopover({
                   onEdit(event, activeParticipation);
                 }
               }}
-              className="rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] font-medium text-gray-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+              className="dc-focusable rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-panel-bg)] px-2 py-1 text-[11px] font-medium text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)] disabled:cursor-not-allowed disabled:opacity-40"
             >
               Edit
             </button>
@@ -704,7 +810,11 @@ export function EventPopover({
                   onDelete(event, activeParticipation);
                 }
               }}
-              className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              className={`dc-focusable rounded-md border px-2 py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-40 ${
+                isLightPanel
+                  ? "border-rose-700/40 bg-rose-700/10 text-rose-900 hover:bg-rose-700/20"
+                  : "border-rose-500/25 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+              }`}
             >
               Delete
             </button>
@@ -715,7 +825,7 @@ export function EventPopover({
               target="_blank"
               rel="noopener noreferrer"
               data-google-calendar-link="true"
-              className="rounded-md border border-white/10 px-2 py-1 text-[11px] text-gray-400 hover:bg-white/10 hover:text-gray-200"
+              className="dc-focusable rounded-md border border-[var(--dc-subtle-border)] bg-[var(--dc-panel-bg)] px-2 py-1 text-[11px] text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
             >
               GCal ↗
             </a>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import { handleDialogTabTrap } from "../client/keyboard/focusTrap";
 import {
   getShortcutsByCategory,
@@ -51,7 +51,10 @@ export function ShortcutHud({ open, onClose }: ShortcutHudProps) {
           return;
         }
         if (handleDialogTabTrap(e, containerRef.current)) return;
-        if (e.key === "Escape" || (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f")) {
+        if (
+          e.key === "Escape" ||
+          (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f")
+        ) {
           e.preventDefault();
           e.stopPropagation();
           onClose();
@@ -62,26 +65,44 @@ export function ShortcutHud({ open, onClose }: ShortcutHudProps) {
           onClose();
         }
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0b0d12]/80 p-6 backdrop-blur-md outline-none"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-md outline-none"
     >
-      <div className="w-full max-w-4xl overflow-hidden rounded-2xl border border-white/15 bg-[#121621]/95 shadow-2xl shadow-black/80">
-        <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
+      <div
+        style={{
+          backgroundColor: "var(--dc-panel-bg)",
+          color: "var(--dc-panel-ink)",
+          borderColor: "var(--dc-panel-border)",
+        }}
+        className="w-full max-w-4xl overflow-hidden rounded-2xl border shadow-2xl shadow-black/70"
+      >
+        <div
+          style={{ borderColor: "var(--dc-subtle-border)" }}
+          className="flex items-center justify-between border-b px-6 py-4"
+        >
           <div>
-            <h2 className="text-base font-semibold tracking-tight text-white">
+            <h2 className="text-base font-semibold tracking-tight">
               Keyboard Shortcuts
             </h2>
-            <p className="mt-0.5 text-xs text-gray-400">
+            <p
+              style={{ color: "var(--dc-panel-muted)" }}
+              className="mt-0.5 text-xs"
+            >
               Single-key shortcuts pause automatically while typing in inputs or modals.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs font-medium text-gray-200 hover:bg-white/10"
+            style={{
+              backgroundColor: "var(--dc-subtle-bg)",
+              borderColor: "var(--dc-subtle-border)",
+              color: "var(--dc-panel-ink)",
+            }}
+            className="dc-focusable inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium"
           >
-            <kbd className="font-mono text-[11px] text-gray-300">F</kbd>
-            <span className="text-gray-500">/</span>
-            <kbd className="font-mono text-[11px] text-gray-300">Esc</kbd>
+            <kbd className="font-mono text-[11px]">F</kbd>
+            <span style={{ color: "var(--dc-panel-muted)" }}>/</span>
+            <kbd className="font-mono text-[11px]">Esc</kbd>
             <span className="ml-1">Close</span>
           </button>
         </div>
@@ -91,9 +112,16 @@ export function ShortcutHud({ open, onClose }: ShortcutHudProps) {
             <section
               key={category}
               aria-label={category}
-              className="rounded-xl border border-white/10 bg-white/[0.03] p-4"
+              style={{
+                backgroundColor: "var(--dc-subtle-bg)",
+                borderColor: "var(--dc-subtle-border)",
+              }}
+              className="rounded-xl border p-4"
             >
-              <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-blue-300">
+              <h3
+                style={{ color: "var(--dc-panel-muted)" }}
+                className="mb-3 text-xs font-bold uppercase tracking-wider"
+              >
                 {category}
               </h3>
               <ul className="space-y-2.5">
@@ -103,9 +131,14 @@ export function ShortcutHud({ open, onClose }: ShortcutHudProps) {
                     className="flex items-start justify-between gap-4 text-xs"
                   >
                     <div className="min-w-0">
-                      <div className="text-gray-200">{item.description}</div>
+                      <div style={{ color: "var(--dc-panel-ink)" }}>
+                        {item.description}
+                      </div>
                       {item.note && (
-                        <div className="mt-0.5 text-[11px] text-gray-500">
+                        <div
+                          style={{ color: "var(--dc-panel-muted)" }}
+                          className="mt-0.5 text-[11px]"
+                        >
                           {item.note}
                         </div>
                       )}
@@ -114,7 +147,12 @@ export function ShortcutHud({ open, onClose }: ShortcutHudProps) {
                       {item.keys.map((keyLabel, idx) => (
                         <kbd
                           key={`${item.id}-${idx}`}
-                          className="rounded border border-white/15 bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-gray-100"
+                          style={{
+                            backgroundColor: "var(--dc-panel-bg)",
+                            borderColor: "var(--dc-subtle-border)",
+                            color: "var(--dc-panel-ink)",
+                          }}
+                          className="rounded border px-1.5 py-0.5 font-mono text-[11px]"
                         >
                           {keyLabel}
                         </kbd>

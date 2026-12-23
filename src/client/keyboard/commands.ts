@@ -1,4 +1,11 @@
 import type { AccountRecord, CalendarViewMode } from "../../types/calendar";
+import {
+  CANONICAL_ACCOUNT_COLOR_PALETTE,
+  GALLERY_VARIANT_SPECS,
+  getVariantSpec,
+  resolveAccountIndicatorColors,
+  type ThemeId,
+} from "../theme/variants";
 import { formatDateLabel, parseNaturalDateJump } from "./dates";
 
 export type CommandCenterGroup = "Date" | "Accounts" | "Views" | "Actions";
@@ -16,6 +23,8 @@ export type CommandCenterAction =
   | { type: "toggle-slots" }
   | { type: "toggle-timezone-gutter" }
   | { type: "toggle-shortcut-hud" }
+  | { type: "open-theme-gallery" }
+  | { type: "set-theme"; themeId: ThemeId }
   | { type: "join-meeting" };
 
 export interface CommandCenterItem {
@@ -25,6 +34,7 @@ export interface CommandCenterItem {
   subtitle?: string;
   shortcut?: string[];
   colorHex?: string;
+  ringColorHex?: string;
   badge?: string;
   keywords: string[];
   action: CommandCenterAction;
@@ -37,6 +47,7 @@ export interface BuildCommandCenterOptions {
   nDays?: number;
   referenceDate?: Date;
   timeZone?: string;
+  activeThemeId?: ThemeId;
 }
 
 const VIEW_N_DAY_OPTIONS = [2, 3, 4, 5, 6, 7] as const;
@@ -73,13 +84,14 @@ function scoreTextMatch(
 
 /**
  * Build and rank Command Center items across natural-language dates, account toggles/solos,
- * view switches, and workspace actions.
+ * view switches, chromatic theme editions, and workspace actions.
  */
 export function buildCommandCenterItems(
   query: string,
   options: BuildCommandCenterOptions
 ): CommandCenterItem[] {
   const referenceDate = options.referenceDate ?? new Date();
+  const activeSpec = options.activeThemeId ? getVariantSpec(options.activeThemeId) : null;
   const trimmed = query.trim();
   const queryLower = trimmed.toLowerCase();
   const tokens = queryLower.length > 0 ? queryLower.split(/\s+/).filter(Boolean) : [];
@@ -164,6 +176,12 @@ export function buildCommandCenterItems(
     ...options.accounts.flatMap((acct, idx) => {
       const slot = idx + 1;
       const hasDigitShortcut = slot <= 9;
+      const indicator = activeSpec
+        ? resolveAccountIndicatorColors(activeSpec, acct.colorHex, activeSpec.canvas.panelBg)
+        : null;
+      const dotHex = indicator ? indicator.coreBg : acct.colorHex;
+      const ringHex = indicator ? indicator.ringColor : undefined;
+
       return [
         {
           id: `account-toggle-${acct.id}`,
@@ -171,7 +189,8 @@ export function buildCommandCenterItems(
           title: `Toggle ${acct.shortLabel}`,
           subtitle: `${acct.enabled ? "Currently visible" : "Currently hidden"} · ${acct.email}`,
           shortcut: hasDigitShortcut ? ["Cmd", String(slot)] : undefined,
-          colorHex: acct.colorHex,
+          colorHex: dotHex,
+          ringColorHex: ringHex,
           badge: acct.enabled ? "Visible" : "Hidden",
           keywords: ["toggle", "account", "hide", "show", acct.shortLabel, acct.displayName, acct.email],
           action: { type: "toggle-account" as const, accountId: acct.id, accountIndex: slot },
@@ -182,11 +201,54 @@ export function buildCommandCenterItems(
           title: `Solo ${acct.shortLabel}`,
           subtitle: `Show only ${acct.email}`,
           shortcut: hasDigitShortcut ? ["Opt", String(slot)] : undefined,
-          colorHex: acct.colorHex,
+          colorHex: dotHex,
+          ringColorHex: ringHex,
           keywords: ["solo", "only", "focus", "account", acct.shortLabel, acct.displayName, acct.email],
           action: { type: "solo-account" as const, accountId: acct.id, accountIndex: slot },
         },
       ];
+    }),
+    {
+      id: "action-theme-gallery",
+      group: "Actions",
+      title: "Open Theme Gallery",
+      subtitle: activeSpec
+        ? `Current: ${activeSpec.code} · ${activeSpec.name} — Browse & preview all 12 editions`
+        : "Browse & preview all 12 chromatic editions",
+      shortcut: ["Shift+T"],
+      keywords: ["theme", "themes", "palette", "color", "colors", "edition", "gallery", "appearance"],
+      action: { type: "open-theme-gallery" },
+    },
+    ...GALLERY_VARIANT_SPECS.map((spec) => {
+      const panelSurface = activeSpec ? activeSpec.canvas.panelBg : spec.canvas.panelBg;
+      const swatch = resolveAccountIndicatorColors(
+        spec,
+        CANONICAL_ACCOUNT_COLOR_PALETTE[0],
+        panelSurface
+      );
+      const isCurrent = options.activeThemeId === spec.id;
+      return {
+        id: `theme-select-${spec.id}`,
+        group: "Actions" as const,
+        title: `Theme: ${spec.code} · ${spec.name}`,
+        subtitle: `${spec.isLightCanvas ? "Light" : "Dark"} · ${spec.subtitle}`,
+        colorHex: swatch.coreBg,
+        ringColorHex: swatch.ringColor,
+        badge: isCurrent ? "Active" : spec.recommended ? "Recommended" : undefined,
+        keywords: [
+          "theme",
+          "palette",
+          "color",
+          spec.id,
+          spec.code,
+          spec.name,
+          spec.isLightCanvas ? "light" : "dark",
+          spec.inspiration,
+          ...(spec.recommended ? ["recommended", "synthesis", "favorite"] : []),
+          ...(spec.isDefault ? ["classic", "default", "baseline"] : []),
+        ],
+        action: { type: "set-theme" as const, themeId: spec.id },
+      };
     }),
     {
       id: "action-search",
@@ -265,8 +327,6 @@ export function buildCommandCenterItems(
       timeZone: options.timeZone,
     });
     if (parsedJump) {
-      // Explicit view commands ("3 days", "3 day view", "day view", "today", etc.)
-      // should rank #1 while keeping the resolved date jump visible right below.
       const isExplicitViewQuery =
         /^\s*(?:[2-7]\s*-?\s*days?(?:\s+view)?|[2-7]d|(?:day|week|month)(?:\s+view)?|today)\s*$/i.test(
           trimmed

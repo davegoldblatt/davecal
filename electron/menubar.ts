@@ -44,6 +44,8 @@ export interface DesktopStatusSnapshot {
 
 export interface DavecalDesktopBridge {
   syncState(payload: RendererSyncPayload): void;
+  setTheme?(themeId: string): void;
+  getInitialThemeId?(): string;
   openExternalMeeting(url: string): Promise<{ ok: boolean; error?: string }>;
   startGoogleOAuth(startPath?: string): Promise<{ ok: boolean; error?: string }>;
   getDesktopStatus(): Promise<DesktopStatusSnapshot>;
@@ -98,6 +100,8 @@ export interface PreMeetingHudCandidate {
   primaryColorHex: string;
   primaryShortLabel: string;
   conferenceUrl: string | null;
+  revision?: number;
+  hudTheme?: Record<string, string>;
 }
 
 export interface PreMeetingHudTracker {
@@ -1142,8 +1146,13 @@ export function createPreMeetingHudTracker(): PreMeetingHudTracker {
 export function buildPreMeetingHudWindowOptions(input: {
   platform: NodeJS.Platform;
   preloadPath: string;
+  backgroundColor?: string;
 }): PreMeetingHudWindowOptions {
   const isMac = input.platform === "darwin";
+  const bg =
+    typeof input.backgroundColor === "string" && /^#[0-9A-Fa-f]{6}$/.test(input.backgroundColor)
+      ? input.backgroundColor
+      : "#111520";
   return {
     width: 360,
     height: 122,
@@ -1157,7 +1166,7 @@ export function buildPreMeetingHudWindowOptions(input: {
     focusable: false,
     acceptFirstMouse: true,
     ...(isMac ? { type: "panel" as const, hiddenInMissionControl: true as const } : {}),
-    backgroundColor: "#111520",
+    backgroundColor: bg,
     show: false,
     webPreferences: {
       preload: input.preloadPath,
@@ -1256,6 +1265,65 @@ export function evaluatePreMeetingHud(
 export function getOriginCacheFilename(origin: string): string {
   const digest = createHash("sha256").update(origin).digest("hex").slice(0, 16);
   return `calendar-cache-${digest}.json`;
+}
+
+export interface OriginThemePreferenceRecord {
+  version: 1;
+  origin: string;
+  themeId: string;
+  savedAt: string;
+}
+
+export function getOriginThemeFilename(origin: string): string {
+  const digest = createHash("sha256").update(origin).digest("hex").slice(0, 16);
+  return `theme-pref-${digest}.json`;
+}
+
+export function serializeOriginThemePreference(
+  origin: string,
+  themeId: string,
+  nowIso: string = new Date().toISOString(),
+): OriginThemePreferenceRecord {
+  return {
+    version: 1,
+    origin,
+    themeId,
+    savedAt: nowIso,
+  };
+}
+
+export function parseOriginThemePreference<T extends string>(
+  raw: unknown,
+  expectedOrigin: string,
+  isValidThemeId: (value: unknown) => value is T,
+): T | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const record = raw as Partial<OriginThemePreferenceRecord>;
+  if (record.version !== 1 || record.origin !== expectedOrigin) {
+    return null;
+  }
+  return isValidThemeId(record.themeId) ? record.themeId : null;
+}
+
+/**
+ * Pure IPC validation gate for `davecal:set-theme`.
+ * Deliberately decoupled from `DesktopCalendarStore.isAuthLocked()` and `originGeneration`
+ * so theme changes can never clear auth locks and auth locks never drop user theme preferences.
+ */
+export function evaluateDesktopSetThemeRequest<T extends string>(input: {
+  isAuthorizedSender: boolean;
+  rawThemeId: unknown;
+  isValidThemeId: (value: unknown) => value is T;
+}): { accepted: boolean; themeId: T | null } {
+  if (!input.isAuthorizedSender) {
+    return { accepted: false, themeId: null };
+  }
+  if (!input.isValidThemeId(input.rawThemeId)) {
+    return { accepted: false, themeId: null };
+  }
+  return { accepted: true, themeId: input.rawThemeId };
 }
 
 function parseNumericCursor(cursor: string | null | undefined): bigint | null {

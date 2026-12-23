@@ -9,12 +9,17 @@ contextBridge.exposeInMainWorld("davecalHud", {
   dismiss(occurrenceKey) {
     return ipcRenderer.invoke("davecal:hud-dismiss", occurrenceKey);
   },
+  ackRendered(revision) {
+    if (typeof revision === "number" && Number.isFinite(revision)) {
+      ipcRenderer.send("davecal:hud-rendered", revision);
+    }
+  },
   onHudUpdate(callback) {
     if (typeof callback !== "function") {
       return () => {};
     }
     const listener = (_event, candidate) => {
-      if (candidate && typeof candidate === "object") {
+      if (candidate === null || (candidate && typeof candidate === "object")) {
         callback(candidate);
       }
     };

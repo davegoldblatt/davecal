@@ -30,6 +30,7 @@ import {
   getZonedParts,
   normalizeTimeZones,
 } from "../client/slots/timezones";
+import { DEFAULT_HOUR_HEIGHT_PX } from "../client/layout";
 
 const EMPTY_EVENTS: readonly MergedCalendarEvent[] = [];
 const EMPTY_DAYS: readonly string[] = [];
@@ -666,7 +667,7 @@ function SlotsColumnSlices({
           key={`${slice.range.startIso}-${slice.range.endIso}`}
           data-slots-pocket="true"
           style={{ top: `${slice.topPx}px`, height: `${slice.heightPx}px` }}
-          className="group absolute right-1 left-1 flex items-start justify-between gap-1 overflow-hidden rounded-md border border-emerald-400/75 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 shadow-sm backdrop-blur-[1px]"
+          className="group absolute right-1 left-1 flex items-start justify-between gap-1 overflow-hidden rounded-[var(--dc-card-radius)] border border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dc-slot-ink)] shadow-sm"
         >
           <span className="truncate leading-tight">{slice.label}</span>
           <button
@@ -678,7 +679,7 @@ function SlotsColumnSlices({
               e.stopPropagation();
               session.removeSlot(slice.range);
             }}
-            className="shrink-0 rounded px-1 text-[10px] leading-tight text-emerald-200/80 hover:bg-emerald-400/30 hover:text-white"
+            className="dc-focusable shrink-0 rounded px-1 text-[10px] leading-tight text-[var(--dc-slot-ink)] opacity-80 hover:bg-black/15 hover:opacity-100"
           >
             ×
           </button>
@@ -690,7 +691,7 @@ function SlotsColumnSlices({
           key={`preview-${slice.range.startIso}-${slice.range.endIso}`}
           data-slots-preview="true"
           style={{ top: `${slice.topPx}px`, height: `${slice.heightPx}px` }}
-          className="pointer-events-none absolute right-1 left-1 rounded-md border border-dashed border-emerald-300/90 bg-emerald-400/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200"
+          className="pointer-events-none absolute right-1 left-1 rounded-[var(--dc-card-radius)] border border-dashed border-[var(--dc-slot-preview-border)] bg-[var(--dc-slot-preview-fill)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dc-slot-preview-ink)]"
         >
           <span className="truncate leading-tight">{slice.label}</span>
         </div>
@@ -706,7 +707,7 @@ function SlotsColumnSlices({
 export function SlotsDayColumnOverlay({
   session,
   dateKey,
-  hourHeightPx = 60,
+  hourHeightPx = DEFAULT_HOUR_HEIGHT_PX,
   className = "",
 }: SlotsDayColumnOverlayProps) {
   const colIndex = session.days.indexOf(dateKey);
@@ -772,7 +773,7 @@ function SlotsGridColumnsOverlay({
 export function SlotsOverlay({
   session: externalSession,
   mode = "full",
-  hourHeightPx = 60,
+  hourHeightPx = DEFAULT_HOUR_HEIGHT_PX,
   onToggleTimeZone,
   className = "",
   active = false,
@@ -839,14 +840,14 @@ export function SlotsOverlay({
         role="region"
         aria-label="Slots plain-text availability"
         data-slots-hud="true"
-        className={`fixed bottom-4 left-1/2 z-50 w-[min(92vw,36rem)] -translate-x-1/2 rounded-xl border border-emerald-400/30 bg-[#101520]/95 p-3 text-gray-100 shadow-2xl backdrop-blur-md ${className}`}
+        className={`fixed bottom-4 left-1/2 z-50 w-[min(92vw,36rem)] -translate-x-1/2 rounded-xl border border-[var(--dc-slot-hud-border)] bg-[var(--dc-slot-hud-bg)] p-3 text-[var(--dc-slot-hud-ink)] shadow-2xl backdrop-blur-md ${className}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-emerald-300">
+            <span className="rounded bg-[var(--dc-slot-hud-accent-bg)] px-2 py-0.5 text-[11px] font-semibold tracking-wide text-[var(--dc-slot-hud-accent-ink)]">
               Slots
             </span>
-            <span className="text-xs text-gray-300">
+            <span className="text-xs text-[var(--dc-slot-hud-ink)]">
               {session.effectiveSlots.length}{" "}
               {session.effectiveSlots.length === 1 ? "pocket" : "pockets"}
             </span>
@@ -857,7 +858,7 @@ export function SlotsOverlay({
                   ? "text-emerald-300"
                   : session.clipboardStatus === "failed"
                     ? "text-amber-300"
-                    : "text-gray-400"
+                    : "text-[var(--dc-slot-hud-muted)]"
               }`}
             >
               · {statusLabel}
@@ -891,8 +892,8 @@ export function SlotsOverlay({
                   title={idx === 0 ? `Primary: ${tz}` : `Toggle ${tz}`}
                   className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                     idx === 0
-                      ? "bg-white/10 text-gray-100"
-                      : "bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                      ? "bg-white/10 text-[var(--dc-slot-hud-ink)]"
+                      : "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
                   } ${idx === 0 || !onToggleTimeZone ? "cursor-default" : ""}`}
                 >
                   {abbr}
@@ -909,11 +910,11 @@ export function SlotsOverlay({
           rows={Math.min(6, Math.max(2, lineCount))}
           value={session.formattedText}
           placeholder="Drag across open hours on the calendar grid (busy meetings are trimmed automatically)..."
-          className="mt-2 w-full resize-none rounded-lg border border-white/10 bg-black/40 px-2.5 py-2 font-mono text-xs leading-relaxed text-gray-100 select-text placeholder:text-gray-500 focus:border-emerald-400/50 focus:outline-none"
+          className="mt-2 w-full resize-none rounded-lg border border-white/15 bg-black/40 px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--dc-slot-hud-ink)] select-text placeholder:text-[var(--dc-slot-hud-muted)] focus:border-emerald-400/60 focus:outline-none"
         />
 
         <div className="mt-2 flex items-center justify-between gap-2">
-          <span className="text-[11px] text-gray-400">
+          <span className="text-[11px] text-[var(--dc-slot-hud-muted)]">
             {session.days.length === 0
               ? "Switch to Day, N-Day, or Week view to drag time blocks."
               : "Drag multiple blocks · Click × on a pocket to remove · Esc to exit"}
@@ -924,7 +925,7 @@ export function SlotsOverlay({
               type="button"
               disabled={session.state.committedRanges.length === 0}
               onClick={session.clearSlots}
-              className="rounded-md px-2 py-1 text-xs font-medium text-gray-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+              className="rounded-md px-2 py-1 text-xs font-medium text-[var(--dc-slot-hud-ink)] hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Clear
             </button>
@@ -932,14 +933,14 @@ export function SlotsOverlay({
               type="button"
               disabled={!hasSlots}
               onClick={() => void session.copyNow()}
-              className="rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-gray-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+              className="rounded-md bg-[var(--dc-slot-hud-accent-bg)] px-2.5 py-1 text-xs font-semibold text-[var(--dc-slot-hud-accent-ink)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Copy
             </button>
             <button
               type="button"
               onClick={session.exit}
-              className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-xs font-medium text-gray-200 hover:bg-white/10"
+              className="rounded-md border border-white/20 bg-white/5 px-2.5 py-1 text-xs font-medium text-[var(--dc-slot-hud-ink)] hover:bg-white/10"
             >
               Done (Esc)
             </button>

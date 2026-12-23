@@ -20,6 +20,7 @@ import {
 } from "electron";
 import {
   createSolidDotPng,
+  createThemedDotPng,
   createTrayCalendarTemplatePng,
 } from "./png.mjs";
 import { resolveUserDataDirOverride } from "./user-data-path.mjs";
@@ -99,12 +100,21 @@ function stopOAuthBurstPoll() {
 
 const dotIconCache = new Map();
 
-function getDotIcon(colorHex) {
-  const key = /^#[0-9A-Fa-f]{6}$/.test(colorHex ?? "") ? colorHex.toUpperCase() : "#2563EB";
-  let cached = dotIconCache.get(key);
+function getDotIcon(coreHex, ringHex) {
+  const safeCore = /^#[0-9A-Fa-f]{6}$/.test(coreHex ?? "") ? coreHex.toUpperCase() : "#2563EB";
+  const safeRing =
+    typeof ringHex === "string" && /^#[0-9A-Fa-f]{6}$/.test(ringHex)
+      ? ringHex.toUpperCase()
+      : safeCore;
+  const cacheKey = `${safeCore}::${safeRing}`;
+  let cached = dotIconCache.get(cacheKey);
   if (!cached) {
-    cached = nativeImage.createFromBuffer(createSolidDotPng(key, 12));
-    dotIconCache.set(key, cached);
+    const pngBuf =
+      safeCore === safeRing
+        ? createSolidDotPng(safeCore, 12)
+        : createThemedDotPng(safeCore, safeRing, 12);
+    cached = nativeImage.createFromBuffer(pngBuf);
+    dotIconCache.set(cacheKey, cached);
   }
   return cached;
 }
@@ -197,8 +207,15 @@ function registerQuitHandlers() {
 
     event.preventDefault();
     if (!shutdownPromise) {
+      const drainAllDiskWrites = async () => {
+        while (diskWritesInFlight > 0) {
+          const snapshotChain = diskWriteChain;
+          await Promise.allSettled([snapshotChain]);
+        }
+        await Promise.allSettled([diskWriteChain]);
+      };
       shutdownPromise = Promise.allSettled([
-        diskWriteChain,
+        drainAllDiskWrites(),
         stopEmbeddedServerSupervisor(),
       ]).finally(() => {
         shutdownCompleted = true;
@@ -226,6 +243,7 @@ async function boot() {
   const embeddedServerMod = await import("../dist-electron/embedded-server.mjs");
   const standaloneConfigMod = await import("../dist-electron/standalone-config.mjs");
   const onboardingMod = await import("../dist-electron/onboarding.mjs");
+  const themeCatalogMod = await import("../dist-electron/theme-catalog.mjs");
 
   const {
     resolveBundledGoogleOAuth,
@@ -247,13 +265,26 @@ async function boot() {
     createPreMeetingHudTracker,
     DesktopCalendarStore,
     dismissHudOccurrence,
+    evaluateDesktopSetThemeRequest,
     evaluatePreMeetingHud,
     getOriginCacheFilename,
+    getOriginThemeFilename,
     markHudOccurrenceJoined,
+    parseOriginThemePreference,
     resolveJoinTarget,
     resolveMenuBarSnapshot,
+    serializeOriginThemePreference,
     validateConferenceUrl,
   } = menubar;
+
+  const {
+    buildDesktopHudTheme,
+    buildDesktopOnboardingThemeTokens,
+    computeContrastRatio,
+    getVariantSpec,
+    isValidThemeId,
+    resolveAccountIndicatorColors,
+  } = themeCatalogMod;
 
   const {
     createEmbeddedServerSupervisor,
@@ -313,6 +344,106 @@ async function boot() {
   let validatedApp = validateAppUrl(initialAppUrl);
   const store = new DesktopCalendarStore(validatedApp.origin);
   const hudTracker = createPreMeetingHudTracker();
+  let activeThemeId = "baseline";
+  let hudRenderRevision = 0;
+
+  function getThemePrefPathForOrigin(origin) {
+    return path.join(app.getPath("userData"), getOriginThemeFilename(origin));
+  }
+
+  function syncWindowsBackgroundToActiveTheme() {
+    const spec = getVariantSpec(activeThemeId);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.setBackgroundColor(spec.canvas.appBg);
+      } catch {
+        // Ignore platform window state errors during destruction.
+      }
+    }
+    if (hudWindow && !hudWindow.isDestroyed()) {
+      try {
+        hudWindow.setBackgroundColor(spec.canvas.panelBg);
+      } catch {
+        // Ignore platform window state errors during destruction.
+      }
+    }
+  }
+
+  function loadOriginThemePreference(targetOrigin = validatedApp.origin) {
+    let resolvedTheme = "baseline";
+    try {
+      const prefPath = getThemePrefPathForOrigin(targetOrigin);
+      if (fs.existsSync(prefPath)) {
+        const parsed = JSON.parse(fs.readFileSync(prefPath, "utf8"));
+        const validated = parseOriginThemePreference(parsed, targetOrigin, isValidThemeId);
+        if (validated) {
+          resolvedTheme = validated;
+        }
+      }
+    } catch {
+      resolvedTheme = "baseline";
+    }
+    activeThemeId = resolvedTheme;
+    lastTrayMenuSignature = null;
+    syncWindowsBackgroundToActiveTheme();
+    return activeThemeId;
+  }
+
+  function saveOriginThemePreference(acceptedOrigin, themeId) {
+    if (isQuitting || !isValidThemeId(themeId) || !acceptedOrigin) {
+      return diskWriteChain;
+    }
+    const prefPath = getThemePrefPathForOrigin(acceptedOrigin);
+    const record = serializeOriginThemePreference(acceptedOrigin, themeId);
+    const writeSeq = ++diskWriteSeq;
+
+    diskWritesInFlight += 1;
+    diskWriteChain = diskWriteChain
+      .then(async () => {
+        await fs.promises.mkdir(path.dirname(prefPath), { recursive: true });
+        const tmpPath = `${prefPath}.tmp-${process.pid}-${writeSeq}`;
+        let renamed = false;
+        try {
+          await fs.promises.writeFile(tmpPath, JSON.stringify(record), "utf8");
+          await fs.promises.rename(tmpPath, prefPath);
+          renamed = true;
+        } finally {
+          if (!renamed) {
+            await fs.promises.unlink(tmpPath).catch(() => {});
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        diskWritesInFlight = Math.max(0, diskWritesInFlight - 1);
+      });
+
+    return diskWriteChain;
+  }
+
+  function getThemedTrayDotIcon(primaryColorHex) {
+    const spec = getVariantSpec(activeThemeId);
+    if (spec.id === "baseline") {
+      return getDotIcon(primaryColorHex, primaryColorHex);
+    }
+    const indicator = resolveAccountIndicatorColors(spec, primaryColorHex);
+    let ring = indicator.ringColor;
+    // Ensure tray menu dots remain visible on both dark (#1E1E1E) and light (#F2F2F7) macOS menus.
+    if (
+      computeContrastRatio(indicator.coreBg, "#1E1E1E") < 2.4 &&
+      computeContrastRatio(ring, "#1E1E1E") < 2.4
+    ) {
+      ring = "#FAF7F0";
+    } else if (
+      computeContrastRatio(indicator.coreBg, "#F2F2F7") < 2.4 &&
+      computeContrastRatio(ring, "#F2F2F7") < 2.4
+    ) {
+      ring = "#111111";
+    }
+    return getDotIcon(indicator.coreBg, ring);
+  }
+
+  loadOriginThemePreference(validatedApp.origin);
 
   let localServerUiStatus = "idle";
   let localServerUiError = null;
@@ -427,6 +558,10 @@ async function boot() {
       hasGoogleOAuth: hasCustomOAuth || bundled.available,
       googleClientIdHint: activeConfig?.local?.googleClientId ?? "",
       cloudAppUrl: activeConfig?.cloud?.appUrl ?? "",
+      themeTokens:
+        configuredMode !== "unconfigured"
+          ? buildDesktopOnboardingThemeTokens(activeThemeId)
+          : null,
     };
   }
 
@@ -767,6 +902,7 @@ async function boot() {
       try {
         validatedApp = validateAppUrl(prevOriginUrl);
         store.setOrigin(validatedApp.origin);
+        loadOriginThemePreference(validatedApp.origin);
       } catch {
         // Keep current validatedApp if prior URL was empty.
       }
@@ -1164,13 +1300,8 @@ async function boot() {
     );
     if (openRes.ok) {
       markHudOccurrenceJoined(hudTracker, target.occurrenceKey);
-      if (
-        currentHudOccurrenceKey === target.occurrenceKey &&
-        hudWindow &&
-        !hudWindow.isDestroyed()
-      ) {
-        hudWindow.hide();
-        currentHudOccurrenceKey = null;
+      if (currentHudOccurrenceKey === target.occurrenceKey) {
+        clearAndHideHud();
       }
       refreshMenuBarAndHud();
     }
@@ -1384,8 +1515,10 @@ async function boot() {
 
     if (originChanged) {
       store.setOrigin(nextValidated.origin);
+      loadOriginThemePreference(nextValidated.origin);
     } else {
       store.clearForAuthLock();
+      syncWindowsBackgroundToActiveTheme();
     }
     updateHud(null);
 
@@ -1481,10 +1614,12 @@ async function boot() {
 
   function ensureHudWindow() {
     if (hudWindow && !hudWindow.isDestroyed()) return hudWindow;
+    const spec = getVariantSpec(activeThemeId);
     hudWindow = new BrowserWindow(
       buildPreMeetingHudWindowOptions({
         platform: process.platform,
         preloadPath: path.join(__dirname, "hud-preload.cjs"),
+        backgroundColor: spec.canvas.panelBg,
       }),
     );
     hudWindow.setAlwaysOnTop(true, "floating");
@@ -1504,17 +1639,41 @@ async function boot() {
     return hudWindow;
   }
 
-  function updateHud(candidate) {
-    latestHudCandidate = candidate;
-    if (!candidate) {
-      currentHudOccurrenceKey = null;
-      if (hudWindow && !hudWindow.isDestroyed() && hudWindow.isVisible()) {
+  function clearAndHideHud() {
+    hudRenderRevision += 1;
+    latestHudCandidate = null;
+    currentHudOccurrenceKey = null;
+    if (hudWindow && !hudWindow.isDestroyed()) {
+      if (!hudWindow.webContents.isLoading()) {
+        hudWindow.webContents.send("davecal:hud-update", null);
+      }
+      if (hudWindow.isVisible()) {
         hudWindow.hide();
       }
+    }
+  }
+
+  function updateHud(candidate) {
+    if (!candidate) {
+      clearAndHideHud();
       return;
     }
 
+    const revision = ++hudRenderRevision;
+    const hudTheme = buildDesktopHudTheme(activeThemeId, candidate.primaryColorHex);
+    const enrichedCandidate = {
+      ...candidate,
+      revision,
+      hudTheme,
+    };
+    latestHudCandidate = enrichedCandidate;
+
     const win = ensureHudWindow();
+    try {
+      win.setBackgroundColor(hudTheme.bg);
+    } catch {
+      // Ignore background color updates on destroyed windows.
+    }
     const workArea = screen.getPrimaryDisplay().workArea;
     win.setPosition(
       Math.round(workArea.x + workArea.width - 376),
@@ -1523,10 +1682,7 @@ async function boot() {
     );
     currentHudOccurrenceKey = candidate.occurrenceKey;
     if (!win.webContents.isLoading()) {
-      win.webContents.send("davecal:hud-update", candidate);
-    }
-    if (!win.isVisible()) {
-      win.showInactive();
+      win.webContents.send("davecal:hud-update", enrichedCandidate);
     }
   }
 
@@ -1597,7 +1753,7 @@ async function boot() {
               : baseLabel;
         template.push({
           label,
-          icon: getDotIcon(targetItem.primaryColorHex),
+          icon: getThemedTrayDotIcon(targetItem.primaryColorHex),
           accelerator: isPrimaryJoin && shortcutRegistered ? GLOBAL_JOIN_SHORTCUT : undefined,
           click: () => {
             void joinMeetingByTarget(targetItem);
@@ -1622,7 +1778,7 @@ async function boot() {
         const label = `${item.timeLabel} · ${item.title}`;
         template.push({
           label,
-          icon: getDotIcon(item.primaryColorHex),
+          icon: getThemedTrayDotIcon(item.primaryColorHex),
           click: () => {
             if (item.conferenceUrl) {
               void joinMeetingByTarget(item);
@@ -1740,6 +1896,7 @@ async function boot() {
     return [
       configuredMode,
       screenMode,
+      activeThemeId,
       recoveryRequired ? "1" : "0",
       pageLoadFailed ? "1" : "0",
       validatedApp.origin,
@@ -1791,7 +1948,10 @@ async function boot() {
     minWidth: 920,
     minHeight: 620,
     show: false,
-    backgroundColor: "#0d1017",
+    backgroundColor:
+      configuredMode === "unconfigured"
+        ? "#0d1017"
+        : getVariantSpec(activeThemeId).canvas.appBg,
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 14, y: 14 },
     webPreferences: {
@@ -2229,6 +2389,7 @@ async function boot() {
       clearBrowserStorage: true,
     });
     if (!commitRes.ok) {
+      await restoreOnboardingAfterFailedLocalCommit(prevSupStatus, prevConfig, prevOriginUrl);
       return { ok: false, error: commitRes.error ?? "Failed to open local calendar." };
     }
     const oauthRes = await launchGoogleOAuthInBrowser("/api/accounts/oauth/start");
@@ -2443,8 +2604,13 @@ async function boot() {
       const nextValidated = validateAppUrl(started.origin);
       if (nextValidated.origin !== validatedApp.origin) {
         validatedApp = nextValidated;
+        lastTrayMenuSignature = null;
         store.setOrigin(nextValidated.origin);
+        loadOriginThemePreference(nextValidated.origin);
+        clearAndHideHud();
+        refreshMenuBarAndHud();
         await authenticateSession();
+        refreshMenuBarAndHud();
       }
       pushOnboardingState();
       return { ok: true, state: buildOnboardingStatePayload() };
@@ -2679,12 +2845,16 @@ async function boot() {
           activeConfig = restored.config;
           configuredMode = "local";
           validatedApp = validateAppUrl(prevOriginUrl);
+          store.setOrigin(validatedApp.origin);
+          loadOriginThemePreference(validatedApp.origin);
         }
       } else if (prevConfig?.ok && prevConfig.mode === "cloud") {
         await rollbackPersistedCloudIfAllowed(prevConfig);
         activeConfig = prevConfig;
         configuredMode = "cloud";
         validatedApp = validateAppUrl(prevOriginUrl);
+        store.setOrigin(validatedApp.origin);
+        loadOriginThemePreference(validatedApp.origin);
       }
       recoveryRequired = false;
       recoveryReason = null;
@@ -2724,6 +2894,33 @@ async function boot() {
   });
 
   // ---- Main Calendar App IPC ----
+
+  ipcMain.on("davecal:get-initial-theme", (event) => {
+    if (!isAuthorizedMainIpc(event)) {
+      event.returnValue = "baseline";
+      return;
+    }
+    event.returnValue = activeThemeId;
+  });
+
+  ipcMain.on("davecal:set-theme", (event, rawThemeId) => {
+    if (isQuitting) return;
+    const check = evaluateDesktopSetThemeRequest({
+      isAuthorizedSender: isAuthorizedMainIpc(event),
+      rawThemeId,
+      isValidThemeId,
+    });
+    if (!check.accepted || !check.themeId) return;
+    const acceptedOrigin = validatedApp.origin;
+    const changed = check.themeId !== activeThemeId;
+    activeThemeId = check.themeId;
+    syncWindowsBackgroundToActiveTheme();
+    void saveOriginThemePreference(acceptedOrigin, activeThemeId);
+    if (changed) {
+      lastTrayMenuSignature = null;
+      refreshMenuBarAndHud();
+    }
+  });
 
   ipcMain.on("davecal:sync-state", (event, payload) => {
     if (!isAuthorizedMainIpc(event)) return;
@@ -2820,6 +3017,22 @@ async function boot() {
     return joinMeetingByTarget(target);
   });
 
+  ipcMain.on("davecal:hud-rendered", (event, revision) => {
+    if (!isAuthorizedHudIpc(event)) return;
+    if (
+      typeof revision !== "number" ||
+      revision !== hudRenderRevision ||
+      !latestHudCandidate ||
+      !hudWindow ||
+      hudWindow.isDestroyed()
+    ) {
+      return;
+    }
+    if (!hudWindow.isVisible()) {
+      hudWindow.showInactive();
+    }
+  });
+
   ipcMain.handle("davecal:hud-dismiss", (event, occurrenceKey) => {
     if (!isAuthorizedHudIpc(event)) {
       return { ok: false };
@@ -2827,11 +3040,10 @@ async function boot() {
     if (typeof occurrenceKey === "string" && occurrenceKey.length > 0) {
       dismissHudOccurrence(hudTracker, occurrenceKey);
     }
-    currentHudOccurrenceKey = null;
-    latestHudCandidate = null;
-    if (hudWindow && !hudWindow.isDestroyed()) {
-      hudWindow.hide();
+    if (!occurrenceKey || currentHudOccurrenceKey === occurrenceKey) {
+      clearAndHideHud();
     }
+    refreshMenuBarAndHud();
     return { ok: true };
   });
 
@@ -2929,6 +3141,7 @@ async function boot() {
       });
       validatedApp = validateAppUrl(started.origin);
       store.setOrigin(validatedApp.origin);
+      loadOriginThemePreference(validatedApp.origin);
       loadOriginDiskCache();
       await authenticateSession();
       refreshMenuBarAndHud();

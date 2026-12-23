@@ -18,6 +18,7 @@ import {
   toggleTimeZone,
   formatUtcOffsetLabel,
 } from "../client/slots/timezones";
+import { DEFAULT_HOUR_HEIGHT_PX } from "../client/layout";
 
 export const GUTTER_SECONDARY_COL_WIDTH_PX = 48;
 export const GUTTER_PRIMARY_COL_WIDTH_PX = 64;
@@ -171,10 +172,10 @@ export function TimezoneGutterHeader({
       data-timezone-gutter-header="true"
       className={`relative flex flex-col justify-end select-none ${className}`}
     >
-      <div className="flex items-center justify-between gap-1 px-1.5 pt-1 pb-0.5 text-[9px] font-medium tracking-wide text-gray-400">
+      <div className="flex items-center justify-between gap-1 px-1.5 pt-1 pb-0.5 text-[9px] font-medium tracking-wide text-[var(--dc-dayhdr-muted)]">
         <span
           data-timezone-ref-date={referenceDateYmd}
-          className="truncate text-gray-500"
+          className="truncate text-[var(--dc-dayhdr-muted)]"
           title={`Offsets & overlap for ${referenceDateYmd}`}
         >
           {formatShortRefDate(referenceDateYmd)}
@@ -184,8 +185,8 @@ export function TimezoneGutterHeader({
             data-timezone-overlap-badge="true"
             className={`rounded px-1 py-0.5 text-[9px] font-semibold ${
               overlap.hasFullOverlap
-                ? "bg-emerald-500/15 text-emerald-300"
-                : "bg-white/5 text-gray-400"
+                ? "border border-[var(--dc-slot-border)] bg-[var(--dc-slot-fill)] text-[var(--dc-slot-ink)]"
+                : "border border-current/20 text-[var(--dc-dayhdr-muted)]"
             }`}
           >
             {overlapText}
@@ -198,14 +199,14 @@ export function TimezoneGutterHeader({
             onClick={() => setPickerOpen(!isPickerOpen)}
             aria-expanded={isPickerOpen}
             aria-label="Configure secondary timezones"
-            className="rounded border border-white/10 bg-white/5 px-1 py-0.5 text-[9px] font-semibold text-gray-300 hover:border-white/25 hover:bg-white/10"
+            className="dc-focusable rounded border border-current/25 px-1 py-0.5 text-[9px] font-semibold text-[var(--dc-dayhdr-ink)] hover:opacity-100"
           >
             + TZ
           </button>
         ) : null}
       </div>
 
-      <div className="flex items-end pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+      <div className="flex items-end pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dc-dayhdr-muted)]">
         {orderedForDisplay.map(({ timeZone, isPrimary }) => {
           const dayEndInstantMs = Math.max(overlap.dayStartMs, overlap.dayEndMs - 1);
           const startAbbr = getTimezoneAbbreviation(timeZone, overlap.dayStartMs, "generic");
@@ -230,7 +231,7 @@ export function TimezoneGutterHeader({
               style={{ width: `${widthPx}px` }}
               title={`${timeZone} (${offsetLabel})`}
               className={`group flex shrink-0 items-center justify-end gap-0.5 px-1 text-right ${
-                isPrimary ? "text-gray-200" : "text-gray-400"
+                isPrimary ? "text-[var(--dc-dayhdr-ink)]" : "text-[var(--dc-dayhdr-muted)]"
               }`}
             >
               <span className="truncate">{abbr}</span>
@@ -239,7 +240,7 @@ export function TimezoneGutterHeader({
                   type="button"
                   onClick={() => handleRemoveZone(timeZone)}
                   aria-label={`Remove ${timeZone}`}
-                  className="rounded px-0.5 text-[9px] text-gray-500 opacity-70 hover:bg-white/10 hover:text-gray-200 group-hover:opacity-100"
+                  className="dc-focusable rounded px-0.5 text-[9px] text-[var(--dc-dayhdr-muted)] opacity-75 hover:text-[var(--dc-dayhdr-ink)] group-hover:opacity-100"
                 >
                   ×
                 </button>
@@ -255,16 +256,16 @@ export function TimezoneGutterHeader({
           aria-modal="true"
           aria-label="Secondary timezones"
           data-timezone-picker="true"
-          className="absolute top-full left-1 z-50 mt-1 w-64 rounded-lg border border-white/15 bg-[#121621] p-2.5 text-left text-xs text-gray-200 shadow-2xl"
+          className="absolute top-full left-1 z-50 mt-1 w-64 rounded-lg border border-[var(--dc-panel-border)] bg-[var(--dc-panel-bg)] p-2.5 text-left text-xs text-[var(--dc-panel-ink)] shadow-2xl"
         >
           <div className="mb-2 flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-gray-100">
+            <span className="text-[11px] font-semibold text-[var(--dc-panel-ink)]">
               Timezones ({activeZones.length}/{MAX_DISPLAY_TIMEZONES})
             </span>
             <button
               type="button"
               onClick={() => setPickerOpen(false)}
-              className="rounded px-1.5 py-0.5 text-[10px] text-gray-400 hover:bg-white/10 hover:text-gray-100"
+              className="dc-focusable rounded px-1.5 py-0.5 text-[10px] text-[var(--dc-panel-muted)] hover:bg-[var(--dc-subtle-hover-bg)] hover:text-[var(--dc-panel-ink)]"
             >
               Esc
             </button>
@@ -281,17 +282,17 @@ export function TimezoneGutterHeader({
                   type="button"
                   disabled={disabled}
                   onClick={() => handleToggleZone(option.timeZone)}
-                  className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-[11px] transition ${
+                  className={`dc-focusable flex w-full items-center justify-between rounded px-2 py-1 text-left text-[11px] transition ${
                     isSelected
-                      ? "bg-emerald-500/15 text-emerald-200"
-                      : "hover:bg-white/5 text-gray-300"
+                      ? "bg-[var(--dc-selected-row-bg)] text-[var(--dc-selected-row-ink)]"
+                      : "text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)]"
                   } ${disabled && !isSelected ? "cursor-not-allowed opacity-40" : ""}`}
                 >
                   <span className="truncate">
                     <span className="font-semibold">{option.label}</span>{" "}
-                    <span className="text-gray-400">{option.region}</span>
+                    <span className="opacity-75">{option.region}</span>
                   </span>
-                  <span className="ml-2 shrink-0 text-[10px] text-gray-400">
+                  <span className="ml-2 shrink-0 text-[10px] opacity-80">
                     {isPrimary ? "Primary" : isSelected ? "Active" : "+"}
                   </span>
                 </button>
@@ -299,7 +300,7 @@ export function TimezoneGutterHeader({
             })}
           </div>
 
-          <form onSubmit={handleAddCustomZone} className="mt-2 border-t border-white/10 pt-2">
+          <form onSubmit={handleAddCustomZone} className="mt-2 border-t border-[var(--dc-subtle-border)] pt-2">
             <div className="flex gap-1">
               <input
                 type="text"
@@ -310,18 +311,18 @@ export function TimezoneGutterHeader({
                 }}
                 placeholder="IANA (e.g. Asia/Seoul)"
                 aria-label="Custom IANA timezone"
-                className="min-w-0 flex-1 rounded border border-white/10 bg-black/30 px-2 py-1 text-[11px] text-gray-100 placeholder:text-gray-500 focus:border-emerald-400/60 focus:outline-none"
+                className="dc-themed-input min-w-0 flex-1 rounded border border-[var(--dc-input-border)] bg-[var(--dc-input-bg)] px-2 py-1 text-[11px] text-[var(--dc-input-ink)] focus:border-[var(--dc-focus-ring)] focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={isAtCapacity}
-                className="rounded bg-white/10 px-2 py-1 text-[11px] font-medium text-gray-200 hover:bg-white/20 disabled:opacity-40"
+                className="dc-focusable rounded border border-[var(--dc-subtle-border)] bg-[var(--dc-subtle-bg)] px-2 py-1 text-[11px] font-medium text-[var(--dc-panel-ink)] hover:bg-[var(--dc-subtle-hover-bg)] disabled:opacity-40"
               >
                 Add
               </button>
             </div>
             {customError ? (
-              <p className="mt-1 text-[10px] text-rose-400">{customError}</p>
+              <p className="mt-1 text-[10px] text-rose-500">{customError}</p>
             ) : null}
           </form>
         </div>
@@ -333,7 +334,7 @@ export function TimezoneGutterHeader({
 export function TimezoneGutterBody({
   timeZones: rawTimeZones,
   referenceDateYmd,
-  hourHeightPx = 60,
+  hourHeightPx = DEFAULT_HOUR_HEIGHT_PX,
   workingHours,
   overlap: providedOverlap,
   className = "",
@@ -360,7 +361,7 @@ export function TimezoneGutterBody({
       data-timezone-gutter="true"
       data-timezone-count={activeZones.length}
       data-has-overlap={overlap.hasFullOverlap ? "true" : "false"}
-      className={`relative flex shrink-0 select-none bg-[#0b0d12] ${className}`}
+      className={`relative flex shrink-0 select-none bg-[var(--dc-gutter-bg)] ${className}`}
       style={{ height: `${totalHeightPx}px` }}
     >
       {columnOrder.map((zoneIndex) => {
@@ -376,7 +377,7 @@ export function TimezoneGutterBody({
             data-timezone-col={tz}
             style={{ width: `${widthPx}px` }}
             className={`relative shrink-0 ${
-              isPrimary ? "" : "border-r border-white/[0.06]"
+              isPrimary ? "" : "border-r border-[var(--dc-gutter-border)]"
             }`}
           >
             {overlap.hourlyRows.map((row) => {
@@ -394,7 +395,7 @@ export function TimezoneGutterBody({
                         height: `${Math.max(1, (frac.end - frac.start) * hourHeightPx)}px`,
                       }}
                       className={`pointer-events-none absolute inset-x-0 ${
-                        isPrimary ? "bg-white/[0.015]" : "bg-blue-400/[0.035]"
+                        isPrimary ? "bg-current/[0.025]" : "bg-current/[0.045]"
                       }`}
                     />
                   ))}
@@ -406,17 +407,13 @@ export function TimezoneGutterBody({
                         row.rowIndex === 0 ? "" : "-translate-y-1/2"
                       } ${
                         cell.isWorkingHour
-                          ? isPrimary
-                            ? "font-medium text-gray-300"
-                            : "text-gray-300"
-                          : isPrimary
-                            ? "text-gray-500"
-                            : "text-gray-600"
+                          ? "font-medium text-[var(--dc-gutter-ink)]"
+                          : "text-[var(--dc-gutter-muted)]"
                       }`}
                     >
                       <span>{cell.localLabel}</span>
                       {!isPrimary && cell.dayDelta !== 0 ? (
-                        <sup className="text-[8px] font-sans text-gray-500">
+                        <sup className="text-[8px] font-sans text-[var(--dc-gutter-muted)]">
                           {formatDeltaBadge(cell.dayDelta)}
                         </sup>
                       ) : null}
@@ -445,7 +442,7 @@ export function TimezoneGutterBody({
                   top: `${(row.rowIndex + frac.start) * hourHeightPx}px`,
                   height: `${Math.max(2, (frac.end - frac.start) * hourHeightPx)}px`,
                 }}
-                className="absolute right-0 left-0 bg-emerald-400/75"
+                className="absolute right-0 left-0 bg-[var(--dc-slot-border)] opacity-85"
               />
             ))
           )}
@@ -463,7 +460,7 @@ export function TimezoneGutterBody({
 export function TimezoneGutter({
   timeZones,
   referenceDateYmd,
-  hourHeightPx = 60,
+  hourHeightPx = DEFAULT_HOUR_HEIGHT_PX,
   workingHours = DEFAULT_WORKING_HOURS,
   onChangeTimeZones,
   pickerOpen,
@@ -480,10 +477,10 @@ export function TimezoneGutter({
   return (
     <aside
       data-timezone-gutter-root="true"
-      className={`flex shrink-0 flex-col border-r border-white/10 bg-[#0b0d12] ${className}`}
+      className={`flex shrink-0 flex-col border-r border-[var(--dc-gutter-border)] bg-[var(--dc-gutter-bg)] ${className}`}
     >
       {showHeader ? (
-        <div className="sticky top-0 z-30 border-b border-white/10 bg-[#0d1017]/95 backdrop-blur-sm">
+        <div className="sticky top-0 z-30 border-b border-[var(--dc-gutter-border)] bg-[var(--dc-dayhdr-bg)] backdrop-blur-sm">
           <TimezoneGutterHeader
             timeZones={normalizedZones}
             referenceDateYmd={referenceDateYmd}
