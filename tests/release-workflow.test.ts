@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   decideNextReleaseTarget,
+  parseGitHubRepoSlugFromRemoteUrl,
   parseStrictSemver,
 } from "../scripts/resolve-release-target";
 import {
@@ -307,6 +308,15 @@ test("decideNextReleaseTarget auto-releases every main push with monotonic semve
 
   assert.deepEqual(parseStrictSemver("v0.4.0"), { major: 0, minor: 4, patch: 0 });
   assert.equal(parseStrictSemver("0.4"), null);
+  assert.equal(
+    parseGitHubRepoSlugFromRemoteUrl("https://github.com/owner-example/repo-example.git"),
+    "owner-example/repo-example",
+  );
+  assert.equal(
+    parseGitHubRepoSlugFromRemoteUrl(["git", "github.com:owner-example/repo-example.git"].join("@")),
+    "owner-example/repo-example",
+  );
+  assert.equal(parseGitHubRepoSlugFromRemoteUrl("/tmp/local-bare.git"), null);
 
   // 1. Bumped package.json (0.4.0 > v0.3.0) uses v0.4.0 directly on push to main.
   const firstAuto = decideNextReleaseTarget({

@@ -76,14 +76,17 @@ if [[ "$remote_name" == "$oss_source_remote" && -n "$oss_remote_url" ]]; then
     fi
 
     echo "[pre-push] Auto-publishing clean OSS snapshot (${local_sha:0:7}) to ${oss_remote}/${oss_branch}..." >&2
+    tsx_runner=""
     if [[ -x "$repo_root/node_modules/.bin/tsx" ]]; then
-      "$repo_root/node_modules/.bin/tsx" "$repo_root/scripts/publish-oss.ts" \
+      tsx_runner="$repo_root/node_modules/.bin/tsx"
+      "$tsx_runner" "$repo_root/scripts/publish-oss.ts" \
         --remote "$oss_remote" \
         --branch "$oss_branch" \
         --source-rev "$local_sha" \
         --auto-message </dev/null
     elif [[ -x "$common_root/node_modules/.bin/tsx" ]]; then
-      NODE_PATH="$common_root/node_modules" "$common_root/node_modules/.bin/tsx" "$repo_root/scripts/publish-oss.ts" \
+      tsx_runner="$common_root/node_modules/.bin/tsx"
+      NODE_PATH="$common_root/node_modules" "$tsx_runner" "$repo_root/scripts/publish-oss.ts" \
         --remote "$oss_remote" \
         --branch "$oss_branch" \
         --source-rev "$local_sha" \
@@ -94,6 +97,20 @@ if [[ "$remote_name" == "$oss_source_remote" && -n "$oss_remote_url" ]]; then
         --branch "$oss_branch" \
         --source-rev "$local_sha" \
         --auto-message </dev/null
+    fi
+
+    if [[ "${DAVECAL_SKIP_AUTO_DMG_RELEASE:-0}" != "1" && ( "$oss_remote_url" == *"github.com/"* || "$oss_remote_url" == *"github.com:"* ) ]]; then
+      if [[ -n "$tsx_runner" ]]; then
+        NODE_PATH="$common_root/node_modules" "$tsx_runner" "$repo_root/scripts/auto-release-dmg.ts" \
+          --remote "$oss_remote" \
+          --branch "$oss_branch" \
+          --spawn-detached </dev/null || true
+      else
+        node --import tsx "$repo_root/scripts/auto-release-dmg.ts" \
+          --remote "$oss_remote" \
+          --branch "$oss_branch" \
+          --spawn-detached </dev/null || true
+      fi
     fi
   done
 fi

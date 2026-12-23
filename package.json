@@ -13,6 +13,7 @@
     "test": "node --import tsx --test 'tests/**/*.test.ts'",
     "check:oss": "node --import tsx scripts/check-oss-hygiene.ts",
     "publish:oss": "node --import tsx scripts/publish-oss.ts",
+    "release:auto": "node --import tsx scripts/auto-release-dmg.ts",
     "vault": "node --import tsx scripts/vault.ts",
     "oauth:wire": "node --import tsx scripts/provision-google-oauth.ts",
     "electron:dev": "electron electron/main.mjs",

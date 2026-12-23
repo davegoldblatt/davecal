@@ -285,7 +285,25 @@ interface RawRelease {
   assets?: Array<{ name?: string }>;
 }
 
-function fetchGitHubReleaseContext(repo: string): {
+export function parseGitHubRepoSlugFromRemoteUrl(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return null;
+  const httpsMatch = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    trimmed,
+  );
+  if (httpsMatch) return httpsMatch[1]!;
+  const sshMatch = /^git@github\.com:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(
+    trimmed,
+  );
+  if (sshMatch) return sshMatch[1]!;
+  const sshUrlMatch = /^ssh:\/\/git@github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    trimmed,
+  );
+  if (sshUrlMatch) return sshUrlMatch[1]!;
+  return null;
+}
+
+export function fetchGitHubReleaseContext(repo: string): {
   existingTags: ExistingGitTagRef[];
   existingReleases: ExistingGitHubRelease[];
 } {

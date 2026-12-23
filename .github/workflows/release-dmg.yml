@@ -25,7 +25,7 @@ jobs:
   build:
     name: Build & Verify macOS ARM64 DMG
     if: "!github.event.deleted"
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 25
     permissions:
       contents: read
