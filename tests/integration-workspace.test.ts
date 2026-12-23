@@ -26,6 +26,7 @@ import {
   resolveTargetParticipationFailClosed,
   shouldAdvanceHorizonOnDayRollover,
   shouldScrollCurrentTimeOnAppView,
+  shouldTriggerIdleBuildReload,
   toggleEditFormAllDay,
   updateEditFormEndLocal,
   updateEditFormStartLocal,
@@ -1130,5 +1131,49 @@ test("workspace app-view scroll and overnight rollover helpers keep current-time
       hasActiveOverlay: false,
     }),
     false,
+  );
+});
+
+test("shouldTriggerIdleBuildReload defers while user has open draft/overlay and reloads at most once per build when idle", () => {
+  assert.deepEqual(
+    shouldTriggerIdleBuildReload({
+      clientBuildId: "dev",
+      serverBuildId: "dpl_new",
+      isBusy: false,
+    }),
+    { action: "none" },
+  );
+  assert.deepEqual(
+    shouldTriggerIdleBuildReload({
+      clientBuildId: "dpl_v1",
+      serverBuildId: "dpl_v1",
+      isBusy: false,
+    }),
+    { action: "none" },
+  );
+  assert.deepEqual(
+    shouldTriggerIdleBuildReload({
+      clientBuildId: "dpl_v1",
+      serverBuildId: "dpl_v2",
+      isBusy: true,
+    }),
+    { action: "defer", targetBuildId: "dpl_v2" },
+  );
+  assert.deepEqual(
+    shouldTriggerIdleBuildReload({
+      clientBuildId: "dpl_v1",
+      serverBuildId: "dpl_v2",
+      isBusy: false,
+    }),
+    { action: "reload", targetBuildId: "dpl_v2" },
+  );
+  assert.deepEqual(
+    shouldTriggerIdleBuildReload({
+      clientBuildId: "dpl_v1",
+      serverBuildId: "dpl_v2",
+      alreadyReloadedBuildId: "dpl_v2",
+      isBusy: false,
+    }),
+    { action: "none" },
   );
 });

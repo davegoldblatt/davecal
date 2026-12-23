@@ -10,7 +10,9 @@ import type {
   UpdateEventRequest,
 } from "../../types/calendar";
 import type { ActiveOverlay } from "../keyboard";
+import { computeEventMergeKey } from "../accounts/mergeEvents";
 import {
+  doesTimingMatchTimeGridSurface,
   filterMergedEventsForRange,
   type DateHorizonRange,
 } from "../layout";
@@ -1163,4 +1165,520 @@ export function shouldScrollCurrentTimeOnAppView(
     return false;
   }
   return true;
+}
+
+export interface DragTargetBaselineSnapshot {
+  eventId: string;
+  accountId: string;
+  subCalendarId: string;
+  participation: MergedAccountParticipation;
+  participationKey: string;
+  isExplicitPin: boolean;
+  startIso: string;
+  endIso: string;
+  isAllDay: boolean;
+  etag: string | null;
+  recurringEventId: string | null;
+  iCalUid: string | null;
+}
+
+export type ResolveEventDragTargetFailureReason =
+  | "ghost"
+  | "stale-pin"
+  | "read-only"
+  | "optimistic-pending"
+  | "missing-record"
+  | "surface-mismatch"
+  | "in-flight"
+  | "series-in-flight";
+
+export type ResolveEventDragTargetResult =
+  | {
+      ok: true;
+      participation: MergedAccountParticipation;
+      rawRecord: CalendarEventRecord;
+      baseline: DragTargetBaselineSnapshot;
+      affectedIds: string[];
+      seriesKeys: string[];
+    }
+  | {
+      ok: false;
+      reason: ResolveEventDragTargetFailureReason;
+      silent?: boolean;
+      message?: string;
+    };
+
+export function collectRecurringSeriesLockKeys(
+  records: readonly Pick<
+    CalendarEventRecord,
+    "subCalendarId" | "recurringEventId" | "iCalUid"
+  >[],
+): string[] {
+  const keys = new Set<string>();
+  for (const rec of records) {
+    if (!rec.recurringEventId) continue;
+    keys.add(`${rec.subCalendarId}::series::${rec.recurringEventId}`);
+    const cleanUid = rec.iCalUid?.trim() || "";
+    if (cleanUid) {
+      keys.add(`uid-series::${cleanUid}`);
+    }
+  }
+  return Array.from(keys);
+}
+
+export interface ResolveEventDragTargetParams {
+  event: MergedCalendarEvent;
+  expectedTimeGridSurface?: "timed" | "banner";
+  events: readonly CalendarEventRecord[];
+  accounts: readonly AccountRecord[];
+  calendars: readonly SubCalendarRecord[];
+  selectedMergeKey: string | null;
+  pinnedParticipationKey: string | null;
+  isExplicitParticipationPin: boolean;
+  inFlightEventIds: ReadonlySet<string>;
+  inFlightSeriesKeys: ReadonlySet<string>;
+  ghostMergeKey?: string;
+}
+
+/**
+ * Resolves the authoritative writable `CalendarEventRecord` and baseline snapshot for a drag-reschedule:
+ * 1) Rejects synthetic ghost drafts.
+ * 2) If the dragged event is currently selected with an explicit user-chosen participation pin,
+ *    fails closed when that copy vanished or is read-only (never silently redirecting to another copy).
+ * 3) Otherwise prefers an enabled, writable participation belonging to `event.organizerEmail`
+ *    ahead of an automatically selected attendee copy, falling back to primary/first writable.
+ * 4) Verifies raw-record existence, TimeGrid surface agreement, and shared event + recurring-series locks.
+ */
+export function resolveEventDragTarget(
+  params: ResolveEventDragTargetParams,
+): ResolveEventDragTargetResult {
+  const ghostKey = params.ghostMergeKey ?? "__quick_create_ghost__";
+  const { event } = params;
+  if (event.mergeKey === ghostKey) {
+    return { ok: false, reason: "ghost", silent: true };
+  }
+
+  const accountById = new Map(params.accounts.map((a) => [a.id, a]));
+  const calendarById = new Map(params.calendars.map((c) => [c.id, c]));
+
+  const isLiveWritable = (p: MergedAccountParticipation): boolean => {
+    const acc = accountById.get(p.accountId);
+    if (!acc || !acc.enabled) return false;
+    const cal = calendarById.get(p.subCalendarId);
+    const role = cal ? cal.accessRole : p.accessRole;
+    return isWritableParticipationRole(role);
+  };
+
+  const isSameSelected = params.selectedMergeKey === event.mergeKey;
+  const hasExplicitPin =
+    isSameSelected &&
+    params.isExplicitParticipationPin &&
+    params.pinnedParticipationKey !== null;
+
+  let chosen: MergedAccountParticipation | undefined;
+  let chosenByExplicitPin = false;
+
+  if (hasExplicitPin) {
+    const pinned = event.participations.find(
+      (p) => getParticipationKey(p) === params.pinnedParticipationKey,
+    );
+    if (!pinned) {
+      return {
+        ok: false,
+        reason: "stale-pin",
+        message: "Selected calendar copy is no longer available",
+      };
+    }
+    if (!isLiveWritable(pinned)) {
+      return {
+        ok: false,
+        reason: "read-only",
+        message: "This calendar event is read-only",
+      };
+    }
+    chosen = pinned;
+    chosenByExplicitPin = true;
+  } else {
+    const writableList = event.participations.filter(isLiveWritable);
+    if (writableList.length === 0) {
+      return {
+        ok: false,
+        reason: "read-only",
+        message: "This calendar event is read-only",
+      };
+    }
+
+    const organizerLower = event.organizerEmail?.trim().toLowerCase() || null;
+    const organizerWritable = organizerLower
+      ? writableList.filter((p) => p.email.trim().toLowerCase() === organizerLower)
+      : [];
+
+    if (organizerWritable.length > 0) {
+      const pinnedOrg =
+        isSameSelected && params.pinnedParticipationKey
+          ? organizerWritable.find(
+              (p) => getParticipationKey(p) === params.pinnedParticipationKey,
+            )
+          : undefined;
+      chosen =
+        pinnedOrg ??
+        organizerWritable.find((p) => p.eventId === event.primaryEventId) ??
+        organizerWritable[0];
+    } else {
+      const pinnedWritable =
+        isSameSelected && params.pinnedParticipationKey
+          ? writableList.find(
+              (p) => getParticipationKey(p) === params.pinnedParticipationKey,
+            )
+          : undefined;
+      chosen =
+        pinnedWritable ??
+        writableList.find((p) => p.eventId === event.primaryEventId) ??
+        writableList[0];
+    }
+  }
+
+  if (!chosen) {
+    return {
+      ok: false,
+      reason: "read-only",
+      message: "This calendar event is read-only",
+    };
+  }
+
+  if (chosen.eventId.startsWith("optimistic-")) {
+    return {
+      ok: false,
+      reason: "optimistic-pending",
+      message: "Event is still saving; try again in a moment",
+    };
+  }
+
+  const rawRecord = params.events.find(
+    (e) =>
+      e.id === chosen!.eventId && e.deletedAt === null && e.status !== "cancelled",
+  );
+  if (!rawRecord) {
+    return {
+      ok: false,
+      reason: "missing-record",
+      message: "Selected calendar copy is no longer in local cache",
+    };
+  }
+
+  if (
+    params.expectedTimeGridSurface !== undefined &&
+    !doesTimingMatchTimeGridSurface(rawRecord, params.expectedTimeGridSurface)
+  ) {
+    return {
+      ok: false,
+      reason: "surface-mismatch",
+      message: "Calendar copies have different durations; use Edit to reschedule",
+    };
+  }
+
+  const siblings = findSiblingCachedEventRecords({
+    targetRecord: rawRecord,
+    events: params.events,
+    calendars: params.calendars,
+    accounts: params.accounts,
+  });
+  const allRecords = [rawRecord, ...siblings.map((s) => s.record)];
+  const affectedIds = allRecords.map((r) => r.id);
+  const seriesKeys = collectRecurringSeriesLockKeys(allRecords);
+
+  if (affectedIds.some((id) => params.inFlightEventIds.has(id))) {
+    return {
+      ok: false,
+      reason: "in-flight",
+      message: "Please wait for the current event update to finish",
+    };
+  }
+  if (seriesKeys.some((key) => params.inFlightSeriesKeys.has(key))) {
+    return {
+      ok: false,
+      reason: "series-in-flight",
+      message: "Another move for this recurring series is still saving",
+    };
+  }
+
+  return {
+    ok: true,
+    participation: chosen,
+    rawRecord,
+    affectedIds,
+    seriesKeys,
+    baseline: {
+      eventId: rawRecord.id,
+      accountId: rawRecord.accountId,
+      subCalendarId: rawRecord.subCalendarId,
+      participation: chosen,
+      participationKey: getParticipationKey(chosen),
+      isExplicitPin: chosenByExplicitPin,
+      startIso: rawRecord.startIso,
+      endIso: rawRecord.endIso,
+      isAllDay: rawRecord.isAllDay,
+      etag: rawRecord.etag,
+      recurringEventId: rawRecord.recurringEventId,
+      iCalUid: rawRecord.iCalUid,
+    },
+  };
+}
+
+export function hasRecurringDestinationCollision(params: {
+  movingRecords: readonly CalendarEventRecord[];
+  nextStartIso: string;
+  events: readonly CalendarEventRecord[];
+}): boolean {
+  const movingIds = new Set(params.movingRecords.map((r) => r.id));
+  const recurringMoving = params.movingRecords.filter(
+    (r) => r.recurringEventId !== null,
+  );
+  if (recurringMoving.length === 0) {
+    return false;
+  }
+
+  const nextStartMs = Date.parse(params.nextStartIso);
+  const nextStartDateKey = params.nextStartIso.trim().slice(0, 10);
+
+  for (const moving of recurringMoving) {
+    const movingUid = moving.iCalUid?.trim() || "";
+    const destMergeKey = computeEventMergeKey({
+      iCalUid: moving.iCalUid,
+      eventId: moving.id,
+      startIso: params.nextStartIso,
+      isAllDay: moving.isAllDay,
+    });
+
+    for (const other of params.events) {
+      if (
+        movingIds.has(other.id) ||
+        other.deletedAt !== null ||
+        other.status === "cancelled"
+      ) {
+        continue;
+      }
+
+      const sameCalendarSeries =
+        other.subCalendarId === moving.subCalendarId &&
+        other.recurringEventId !== null &&
+        other.recurringEventId === moving.recurringEventId;
+      const otherUid = other.iCalUid?.trim() || "";
+      const sameUidSeries = Boolean(movingUid) && otherUid === movingUid;
+
+      if (!sameCalendarSeries && !sameUidSeries) {
+        continue;
+      }
+
+      const otherMergeKey = computeEventMergeKey({
+        iCalUid: other.iCalUid,
+        eventId: other.id,
+        startIso: other.startIso,
+        isAllDay: other.isAllDay,
+      });
+      if (otherMergeKey === destMergeKey) {
+        return true;
+      }
+
+      if (moving.isAllDay && other.isAllDay) {
+        if (other.startIso.trim().slice(0, 10) === nextStartDateKey) {
+          return true;
+        }
+      } else if (!moving.isAllDay && !other.isAllDay) {
+        const otherStartMs = Date.parse(other.startIso);
+        if (
+          Number.isFinite(nextStartMs) &&
+          Number.isFinite(otherStartMs) &&
+          otherStartMs === nextStartMs
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export type ValidateEventDragCommitResult =
+  | {
+      ok: true;
+      liveRecord: CalendarEventRecord;
+      siblings: Array<{ record: CalendarEventRecord; accessRole: string }>;
+      affectedIds: string[];
+      seriesKeys: string[];
+    }
+  | {
+      ok: false;
+      message: string;
+    };
+
+export function validateEventDragCommit(params: {
+  baseline: DragTargetBaselineSnapshot;
+  nextStartIso: string;
+  nextEndIso: string;
+  events: readonly CalendarEventRecord[];
+  accounts: readonly AccountRecord[];
+  calendars: readonly SubCalendarRecord[];
+  inFlightEventIds: ReadonlySet<string>;
+  inFlightSeriesKeys: ReadonlySet<string>;
+}): ValidateEventDragCommitResult {
+  const { baseline } = params;
+  const liveRecord = params.events.find(
+    (e) =>
+      e.id === baseline.eventId &&
+      e.deletedAt === null &&
+      e.status !== "cancelled",
+  );
+  if (!liveRecord) {
+    return { ok: false, message: "Event was removed while dragging" };
+  }
+
+  const account = params.accounts.find((a) => a.id === liveRecord.accountId);
+  const calendar = params.calendars.find((c) => c.id === liveRecord.subCalendarId);
+  if (!account || !account.enabled || !calendar || !isWritableParticipationRole(calendar.accessRole)) {
+    return { ok: false, message: "This calendar event is read-only" };
+  }
+
+  if (
+    liveRecord.etag !== baseline.etag ||
+    liveRecord.startIso !== baseline.startIso ||
+    liveRecord.endIso !== baseline.endIso ||
+    liveRecord.isAllDay !== baseline.isAllDay
+  ) {
+    return {
+      ok: false,
+      message: "Event changed while dragging; move cancelled",
+    };
+  }
+
+  const siblings = findSiblingCachedEventRecords({
+    targetRecord: liveRecord,
+    events: params.events,
+    calendars: params.calendars,
+    accounts: params.accounts,
+  });
+  const allRecords = [liveRecord, ...siblings.map((s) => s.record)];
+  const affectedIds = allRecords.map((r) => r.id);
+  const seriesKeys = collectRecurringSeriesLockKeys(allRecords);
+
+  if (affectedIds.some((id) => params.inFlightEventIds.has(id))) {
+    return {
+      ok: false,
+      message: "Please wait for the current event update to finish",
+    };
+  }
+  if (seriesKeys.some((key) => params.inFlightSeriesKeys.has(key))) {
+    return {
+      ok: false,
+      message: "Another move for this recurring series is still saving",
+    };
+  }
+
+  if (
+    hasRecurringDestinationCollision({
+      movingRecords: allRecords,
+      nextStartIso: params.nextStartIso,
+      events: params.events,
+    })
+  ) {
+    return {
+      ok: false,
+      message:
+        "Another occurrence of this recurring event already starts at that time",
+    };
+  }
+
+  return {
+    ok: true,
+    liveRecord,
+    siblings,
+    affectedIds,
+    seriesKeys,
+  };
+}
+
+export function resolveSurvivingSelectionMergeKey(
+  record: CalendarEventRecord | null | undefined,
+): string | null {
+  if (!record || record.deletedAt !== null || record.status === "cancelled") {
+    return null;
+  }
+  return computeEventMergeKey({
+    iCalUid: record.iCalUid,
+    eventId: record.id,
+    startIso: record.startIso,
+    isAllDay: record.isAllDay,
+  });
+}
+
+export interface UnreconciledMoveLockGuard {
+  kind: "uncertain-sync" | "pending-tombstone";
+  accountId: string;
+  eventId: string;
+  postFailureVerifiedSyncSeq: number;
+  resetEpoch: number;
+}
+
+/**
+ * Determines whether a held post-failure move lock can be safely released:
+ * - Always releases on cache reset or auth revocation (`resetEpoch` mismatch / `authRequired`).
+ * - For `pending-tombstone` (after a `409` deleted-event conflict whose immediate `pullDeltas()` failed):
+ *   releases once the deleted `eventId` is absent from `liveEvents` OR a verified account sync completes.
+ * - For `uncertain-sync` (after a `404`/`5xx`/network failure where Google acceptance was uncertain):
+ *   releases only once a verified `"synced"` provider sync + delta refresh initiated AFTER the failure completes.
+ */
+export function canReleaseUnreconciledMoveGuard(
+  guard: UnreconciledMoveLockGuard,
+  currentState: {
+    currentResetEpoch: number;
+    currentVerifiedSyncSeq: number;
+    authRequired: boolean;
+    liveEvents: readonly Pick<CalendarEventRecord, "id">[];
+  },
+): boolean {
+  if (
+    currentState.currentResetEpoch !== guard.resetEpoch ||
+    currentState.authRequired
+  ) {
+    return true;
+  }
+  if (currentState.currentVerifiedSyncSeq > guard.postFailureVerifiedSyncSeq) {
+    return true;
+  }
+  if (
+    guard.kind === "pending-tombstone" &&
+    !currentState.liveEvents.some((e) => e.id === guard.eventId)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export type IdleBuildReloadDecision =
+  | { action: "none" }
+  | { action: "defer"; targetBuildId: string }
+  | { action: "reload"; targetBuildId: string };
+
+export function shouldTriggerIdleBuildReload(params: {
+  clientBuildId: string | null | undefined;
+  serverBuildId: string | null | undefined;
+  alreadyReloadedBuildId?: string | null | undefined;
+  isBusy: boolean;
+}): IdleBuildReloadDecision {
+  const clientId = params.clientBuildId?.trim() ?? "";
+  const serverId = params.serverBuildId?.trim() ?? "";
+  if (!clientId || clientId === "dev" || !serverId || serverId === "dev") {
+    return { action: "none" };
+  }
+  if (clientId === serverId) {
+    return { action: "none" };
+  }
+  if ((params.alreadyReloadedBuildId?.trim() ?? "") === serverId) {
+    return { action: "none" };
+  }
+  if (params.isBusy) {
+    return { action: "defer", targetBuildId: serverId };
+  }
+  return { action: "reload", targetBuildId: serverId };
 }

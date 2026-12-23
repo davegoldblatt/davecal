@@ -1,13 +1,19 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { runRepoHygieneCheck, scanFileContentForHygiene } from "./check-oss-hygiene";
+import {
+  runRepoHygieneCheck,
+  runTreeHygieneCheck,
+  scanFileContentForHygiene,
+} from "./check-oss-hygiene";
 
 export interface PublishOssOptions {
   repoRoot?: string;
   remote?: string;
   branch?: string;
-  message: string;
+  message?: string;
+  autoMessage?: boolean;
+  sourceRev?: string;
   dryRun?: boolean;
   authorName?: string;
   authorEmail?: string;
@@ -21,6 +27,8 @@ export interface PublishOssResult {
   remote: string;
   branch: string;
 }
+
+const FALLBACK_AUTO_MESSAGE = "chore: sync open-source snapshot";
 
 function runGit(repoRoot: string, args: string[], extraEnv?: Record<string, string>): string {
   return execFileSync("git", args, {
@@ -52,30 +60,77 @@ function isAncestor(repoRoot: string, ancestorSha: string, descendantSha: string
   }
 }
 
+export function deriveCleanOssCommitMessage(rawSubject: string): string {
+  const firstLine = rawSubject.split(/\r?\n/)[0]?.trim() ?? "";
+  if (!firstLine) {
+    return FALLBACK_AUTO_MESSAGE;
+  }
+  if (scanFileContentForHygiene("COMMIT_MSG", firstLine).length === 0) {
+    return firstLine;
+  }
+
+  const scrubbed = firstLine
+    .replace(/[\(\[]\s*(?:P-DAV|DAV)-\d+\s*[\)\]]/gi, " ")
+    .replace(/\b(?:P-DAV|DAV)-\d+:?\s*/gi, " ")
+    .replace(/\bgpt-6\.[0-9A-Za-z.-]*\b/gi, " ")
+    .replace(/\b[Aa][Ss][Tt][Rr][Aa]\b/g, " ")
+    .replace(/\(\s*\)|\[\s*\]/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.;:])/g, "$1")
+    .replace(/[:\-–—]\s*$/, "")
+    .trim();
+
+  if (
+    scrubbed.length >= 8 &&
+    !/^[a-z]+(?:\([^)]*\))?!?$/i.test(scrubbed) &&
+    scanFileContentForHygiene("COMMIT_MSG", scrubbed).length === 0
+  ) {
+    return scrubbed;
+  }
+
+  return FALLBACK_AUTO_MESSAGE;
+}
+
 export function publishOssSnapshot(options: PublishOssOptions): PublishOssResult {
   const repoRoot = options.repoRoot ?? process.cwd();
   const remote = (options.remote ?? "public").trim();
   const branch = (options.branch ?? "main").trim();
-  const message = options.message.trim();
+  const explicitSourceRev = options.sourceRev?.trim() || null;
   const dryRun = Boolean(options.dryRun);
 
-  if (!message) {
-    throw new Error("Commit message is required (-m \"<release summary>\").");
-  }
   if (!remote || !branch) {
     throw new Error("Both --remote and --branch must be non-empty.");
   }
 
-  // 1. Require a completely clean working tree and index so HEAD^{tree} matches disk.
-  const dirtyStatus = runGit(repoRoot, ["status", "--porcelain"]);
-  if (dirtyStatus.length > 0) {
-    throw new Error(
-      `Refusing to publish OSS snapshot with uncommitted changes:\n${dirtyStatus}`,
-    );
+  const targetCommitRef = explicitSourceRev
+    ? runGit(repoRoot, ["rev-parse", "--verify", `${explicitSourceRev}^{commit}`])
+    : "HEAD";
+
+  let message = (options.message ?? "").trim();
+  if (!message && options.autoMessage) {
+    const rawSubject = runGit(repoRoot, ["log", "-1", "--format=%s", targetCommitRef]);
+    message = deriveCleanOssCommitMessage(rawSubject);
   }
 
-  // 2. Run tracked-file OSS hygiene gate.
-  const hygiene = runRepoHygieneCheck(repoRoot);
+  if (!message) {
+    throw new Error("Commit message is required (-m \"<release summary>\" or --auto-message).");
+  }
+
+  // 1. When publishing implicit HEAD, require a completely clean working tree and index so HEAD^{tree} matches disk.
+  // When an explicit --source-rev commit is given (e.g. from pre-push), inspect that commit's git tree directly.
+  if (!explicitSourceRev) {
+    const dirtyStatus = runGit(repoRoot, ["status", "--porcelain"]);
+    if (dirtyStatus.length > 0) {
+      throw new Error(
+        `Refusing to publish OSS snapshot with uncommitted changes:\n${dirtyStatus}`,
+      );
+    }
+  }
+
+  // 2. Run tracked-file OSS hygiene gate against either disk (implicit HEAD) or exact target commit tree.
+  const hygiene = explicitSourceRev
+    ? runTreeHygieneCheck(repoRoot, targetCommitRef)
+    : runRepoHygieneCheck(repoRoot);
   if (!hygiene.ok) {
     const formatted = hygiene.violations
       .map((v) => `  - ${v.line > 0 ? `${v.file}:${v.line}` : v.file} [${v.category}]: ${v.detail}`)
@@ -125,7 +180,7 @@ export function publishOssSnapshot(options: PublishOssOptions): PublishOssResult
     runGit(repoRoot, ["fetch", "--no-tags", remote, `refs/heads/${branch}`]);
   }
 
-  const headTree = runGit(repoRoot, ["rev-parse", "HEAD^{tree}"]);
+  const headTree = runGit(repoRoot, ["rev-parse", `${targetCommitRef}^{tree}`]);
   if (parentSha) {
     const remoteTree = runGit(repoRoot, ["rev-parse", `${parentSha}^{tree}`]);
     if (remoteTree === headTree) {
@@ -139,7 +194,7 @@ export function publishOssSnapshot(options: PublishOssOptions): PublishOssResult
     }
   }
 
-  // 6. Build parent-isolated commit object directly from HEAD^{tree} (never inheriting HEAD's parents).
+  // 6. Build parent-isolated commit object directly from targetCommitRef^{tree} (never inheriting private parents).
   const commitTreeArgs = ["commit-tree", headTree];
   if (parentSha) {
     commitTreeArgs.push("-p", parentSha);
@@ -197,26 +252,32 @@ function parseCliArgs(argv: string[]): PublishOssOptions {
   let remote = "public";
   let branch = "main";
   let message = "";
+  let autoMessage = false;
+  let sourceRev: string | undefined;
   let dryRun = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--auto-message") {
+      autoMessage = true;
     } else if (arg === "-m" || arg === "--message") {
       message = argv[++i] ?? "";
+    } else if (arg === "--source-rev") {
+      sourceRev = argv[++i] ?? "";
     } else if (arg === "--remote") {
       remote = argv[++i] ?? "";
     } else if (arg === "--branch") {
       branch = argv[++i] ?? "";
     } else {
       throw new Error(
-        `Unknown argument "${arg}". Usage: npm run publish:oss -- -m "<message>" [--remote public] [--branch main] [--dry-run]`,
+        `Unknown argument "${arg}". Usage: npm run publish:oss -- [-m "<message>" | --auto-message] [--source-rev <rev>] [--remote public] [--branch main] [--dry-run]`,
       );
     }
   }
 
-  return { remote, branch, message, dryRun };
+  return { remote, branch, message, autoMessage, sourceRev, dryRun };
 }
 
 if (typeof process.argv[1] === "string" && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

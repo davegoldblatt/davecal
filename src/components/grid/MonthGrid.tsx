@@ -1,12 +1,23 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MergedCalendarEvent, TimeSlotRange } from "../../types/calendar";
 import {
   type DateHorizonRange,
+  type EventDragBaseline,
+  type EventDragDropPayload,
+  type EventDragStartCheckResult,
+  type TrailingClickShield,
   addMinutesToIso,
+  canDragMergedEventCard,
+  compareDateKeys,
   computeMonthGridLayout,
+  createTrailingClickShield,
   gridSlotToIso,
+  hasExceededDragThreshold,
+  hexToRgba,
+  normalizeHexColor,
+  resolveDayShiftEventDrop,
 } from "../../client/layout";
 import { EventCard } from "./EventCard";
 
@@ -17,6 +28,18 @@ export interface MonthGridProps {
   focusedEventKey?: string | null;
   onSelectEvent?: (event: MergedCalendarEvent, anchorEl: HTMLElement) => void;
   onEventDoubleClick?: (event: MergedCalendarEvent, anchorEl: HTMLElement) => void;
+  onEventPointerDown?: (
+    event: MergedCalendarEvent,
+    e: React.PointerEvent<HTMLButtonElement>
+  ) => void;
+  canStartEventDrag?: (
+    event: MergedCalendarEvent,
+    timeGridSurface?: "timed" | "banner"
+  ) => EventDragStartCheckResult<EventDragBaseline>;
+  onEventDragRejected?: (message: string) => void;
+  onEventDragActiveChange?: (active: boolean) => void;
+  onEventDrop?: (payload: EventDragDropPayload<EventDragBaseline>) => void;
+  registerCancelEventDrag?: (cancelFn: (() => void) | null) => void;
   onDayClick?: (slot: TimeSlotRange) => void;
   onDayOverflowClick?: (dateKey: string, events: readonly MergedCalendarEvent[]) => void;
   interactionMode?: "default" | "slots" | "disabled";
@@ -25,6 +48,36 @@ export interface MonthGridProps {
 
 const MAX_WEEK_BANNER_TRACKS = 2;
 const BANNER_HEIGHT_PX = 22;
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+type ActiveMonthEventGesture =
+  | {
+      engaged: false;
+      pointerId: number;
+      startClientX: number;
+      startClientY: number;
+      event: MergedCalendarEvent;
+      initialDateKey: string;
+    }
+  | {
+      engaged: true;
+      pointerId: number;
+      startClientX: number;
+      startClientY: number;
+      event: MergedCalendarEvent;
+      baseline: EventDragBaseline;
+      timingEvent: MergedCalendarEvent;
+      grabDateKey: string;
+    };
+
+interface MonthEventDragPreview {
+  sourceMergeKey: string;
+  previewEvent: MergedCalendarEvent;
+  previewLabel: string;
+  targetStartDateKey: string;
+  targetEndDateKeyExclusive: string;
+}
 
 /**
  * Multi-week Month view grid with multi-day spanning bars and accessible per-day overflow popovers.
@@ -36,14 +89,34 @@ export function MonthGrid({
   focusedEventKey,
   onSelectEvent,
   onEventDoubleClick,
+  onEventPointerDown,
+  canStartEventDrag,
+  onEventDragRejected,
+  onEventDragActiveChange,
+  onEventDrop,
+  registerCancelEventDrag,
   onDayClick,
   onDayOverflowClick,
   interactionMode = "default",
   maxEventsPerCell = 4,
 }: MonthGridProps) {
   const [overflowDateKey, setOverflowDateKey] = useState<string | null>(null);
+  const [dragPreview, setDragPreview] = useState<MonthEventDragPreview | null>(null);
   const overflowTriggerRef = useRef<HTMLElement | null>(null);
   const overflowDialogRef = useRef<HTMLDivElement>(null);
+  const monthRowsRef = useRef<HTMLDivElement>(null);
+  const gestureRef = useRef<ActiveMonthEventGesture | null>(null);
+  const isDraggingRef = useRef<boolean>(false);
+  const trailingClickShieldRef = useRef<TrailingClickShield | null>(null);
+  const detachWindowListenersRef = useRef<(() => void) | null>(null);
+  const savedBodyDragStyleRef = useRef<{ cursor: string; userSelect: string } | null>(
+    null
+  );
+  const cancelMonthDragRef = useRef<() => void>(() => {});
+
+  const eventDragEnabled = Boolean(
+    interactionMode === "default" && !overflowDateKey && canStartEventDrag && onEventDrop
+  );
 
   const weekRows = useMemo(
     () => computeMonthGridLayout(events, range.weeks, range.timeZone),
@@ -51,6 +124,284 @@ export function MonthGrid({
   );
 
   const weekdayHeaders = range.weeks[0]?.map((day) => day.weekdayShort) ?? [];
+
+  const getTrailingClickShield = (): TrailingClickShield => {
+    if (!trailingClickShieldRef.current) {
+      trailingClickShieldRef.current = createTrailingClickShield();
+    }
+    return trailingClickShieldRef.current;
+  };
+
+  const setGlobalDragCursor = (active: boolean) => {
+    if (typeof document === "undefined") return;
+    if (active) {
+      if (!savedBodyDragStyleRef.current) {
+        savedBodyDragStyleRef.current = {
+          cursor: document.body.style.cursor,
+          userSelect: document.body.style.userSelect,
+        };
+      }
+      document.body.style.cursor = "grabbing";
+      document.body.style.userSelect = "none";
+    } else if (savedBodyDragStyleRef.current) {
+      document.body.style.cursor = savedBodyDragStyleRef.current.cursor;
+      document.body.style.userSelect = savedBodyDragStyleRef.current.userSelect;
+      savedBodyDragStyleRef.current = null;
+    }
+  };
+
+  const latestDragContextRef = useRef({
+    weekRows,
+    timeZone: range.timeZone,
+    canStartEventDrag,
+    onEventDragRejected,
+    onEventDragActiveChange,
+    onEventDrop,
+  });
+  latestDragContextRef.current = {
+    weekRows,
+    timeZone: range.timeZone,
+    canStartEventDrag,
+    onEventDragRejected,
+    onEventDragActiveChange,
+    onEventDrop,
+  };
+
+  const resolveMonthCellDateKey = (clientX: number, clientY: number): string | null => {
+    const rowsEl = monthRowsRef.current;
+    const rows = latestDragContextRef.current.weekRows;
+    if (!rowsEl || rows.length === 0) return null;
+    const rect = rowsEl.getBoundingClientRect();
+    const rowCount = rows.length;
+    const weekIdx = Math.max(
+      0,
+      Math.min(
+        rowCount - 1,
+        Math.floor(((clientY - rect.top) / Math.max(1, rect.height)) * rowCount)
+      )
+    );
+    const colIdx = Math.max(
+      0,
+      Math.min(6, Math.floor(((clientX - rect.left) / Math.max(1, rect.width)) * 7))
+    );
+    return rows[weekIdx]?.days[colIdx]?.dateKey ?? null;
+  };
+
+  cancelMonthDragRef.current = () => {
+    const existing = gestureRef.current;
+    const wasEngaged = Boolean(existing?.engaged || isDraggingRef.current);
+    gestureRef.current = null;
+    isDraggingRef.current = false;
+    detachWindowListenersRef.current?.();
+    detachWindowListenersRef.current = null;
+    setGlobalDragCursor(false);
+    setDragPreview(null);
+    if (wasEngaged) {
+      latestDragContextRef.current.onEventDragActiveChange?.(false);
+    }
+  };
+
+  useEffect(() => {
+    registerCancelEventDrag?.(() => cancelMonthDragRef.current());
+    return () => {
+      registerCancelEventDrag?.(null);
+    };
+  }, [registerCancelEventDrag]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (interactionMode !== "default" || overflowDateKey !== null) {
+      cancelMonthDragRef.current();
+    }
+  }, [interactionMode, overflowDateKey]);
+
+  useIsomorphicLayoutEffect(() => {
+    cancelMonthDragRef.current();
+  }, [range.mode, range.rangeStartKey, range.rangeEndKey, range.timeZone]);
+
+  useEffect(() => {
+    return () => {
+      cancelMonthDragRef.current();
+      trailingClickShieldRef.current?.dispose();
+      trailingClickShieldRef.current = null;
+    };
+  }, []);
+
+  const beginMonthEventGesture = (
+    event: MergedCalendarEvent,
+    e: React.PointerEvent<HTMLButtonElement>,
+    fallbackDateKey: string
+  ) => {
+    onEventPointerDown?.(event, e);
+    if (
+      interactionMode !== "default" ||
+      overflowDateKey !== null ||
+      e.button !== 0 ||
+      !canStartEventDrag ||
+      !onEventDrop ||
+      gestureRef.current !== null ||
+      typeof window === "undefined"
+    ) {
+      return;
+    }
+
+    const initialDateKey =
+      resolveMonthCellDateKey(e.clientX, e.clientY) ?? fallbackDateKey;
+    gestureRef.current = {
+      engaged: false,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      event,
+      initialDateKey,
+    };
+
+    const updatePreviewAt = (clientX: number, clientY: number) => {
+      const active = gestureRef.current;
+      if (!active || !active.engaged) return;
+      const ctx = latestDragContextRef.current;
+      const hoverDateKey =
+        resolveMonthCellDateKey(clientX, clientY) ?? active.grabDateKey;
+      const drop = resolveDayShiftEventDrop({
+        event: active.timingEvent,
+        grabDateKey: active.grabDateKey,
+        hoverDateKey,
+        timeZone: ctx.timeZone,
+      });
+      if (!drop) return;
+      setDragPreview({
+        sourceMergeKey: active.event.mergeKey,
+        previewEvent: drop.previewEvent,
+        previewLabel: drop.previewLabel,
+        targetStartDateKey: drop.targetStartDateKey,
+        targetEndDateKeyExclusive: drop.targetEndDateKeyExclusive,
+      });
+    };
+
+    const handleWindowPointerMove = (ev: PointerEvent) => {
+      const current = gestureRef.current;
+      if (!current || ev.pointerId !== current.pointerId) return;
+      const ctx = latestDragContextRef.current;
+
+      if (!current.engaged) {
+        if (
+          !hasExceededDragThreshold(
+            current.startClientX,
+            current.startClientY,
+            ev.clientX,
+            ev.clientY
+          )
+        ) {
+          return;
+        }
+
+        getTrailingClickShield().armForPointer(current.pointerId);
+        try {
+          window.getSelection?.()?.removeAllRanges?.();
+        } catch {
+          // Ignore selection cleanup failures in headless environments.
+        }
+
+        const check = ctx.canStartEventDrag?.(current.event);
+        if (!check || !check.ok) {
+          gestureRef.current = null;
+          detachWindowListeners();
+          if (check && !check.silent && check.message) {
+            ctx.onEventDragRejected?.(check.message);
+          }
+          return;
+        }
+
+        const timingEvent: MergedCalendarEvent = {
+          ...current.event,
+          startIso: check.baseline.startIso,
+          endIso: check.baseline.endIso,
+          isAllDay: check.baseline.isAllDay,
+        };
+
+        gestureRef.current = {
+          engaged: true,
+          pointerId: current.pointerId,
+          startClientX: current.startClientX,
+          startClientY: current.startClientY,
+          event: current.event,
+          baseline: check.baseline,
+          timingEvent,
+          grabDateKey: current.initialDateKey,
+        };
+        isDraggingRef.current = true;
+        setGlobalDragCursor(true);
+        ctx.onEventDragActiveChange?.(true);
+      }
+
+      updatePreviewAt(ev.clientX, ev.clientY);
+    };
+
+    const handleWindowPointerUp = (ev: PointerEvent) => {
+      const current = gestureRef.current;
+      if (!current || ev.pointerId !== current.pointerId) return;
+
+      gestureRef.current = null;
+      detachWindowListeners();
+      setGlobalDragCursor(false);
+
+      if (!current.engaged) {
+        return;
+      }
+
+      getTrailingClickShield().markPointerReleased(ev.pointerId);
+      isDraggingRef.current = false;
+      setDragPreview(null);
+      const ctx = latestDragContextRef.current;
+      ctx.onEventDragActiveChange?.(false);
+
+      const finalDateKey = resolveMonthCellDateKey(ev.clientX, ev.clientY);
+      if (!finalDateKey) return;
+      const drop = resolveDayShiftEventDrop({
+        event: current.timingEvent,
+        grabDateKey: current.grabDateKey,
+        hoverDateKey: finalDateKey,
+        timeZone: ctx.timeZone,
+      });
+      if (drop?.changed) {
+        ctx.onEventDrop?.({
+          event: current.event,
+          baseline: current.baseline,
+          nextStartIso: drop.nextStartIso,
+          nextEndIso: drop.nextEndIso,
+        });
+      }
+    };
+
+    const handleWindowCancelOrBlur = (ev?: Event) => {
+      const current = gestureRef.current;
+      if (!current) return;
+      if (
+        ev &&
+        "pointerId" in ev &&
+        typeof (ev as PointerEvent).pointerId === "number" &&
+        (ev as PointerEvent).pointerId !== current.pointerId
+      ) {
+        return;
+      }
+      cancelMonthDragRef.current();
+    };
+
+    function detachWindowListeners() {
+      window.removeEventListener("pointermove", handleWindowPointerMove, true);
+      window.removeEventListener("pointerup", handleWindowPointerUp, true);
+      window.removeEventListener("pointercancel", handleWindowCancelOrBlur, true);
+      window.removeEventListener("blur", handleWindowCancelOrBlur);
+      if (detachWindowListenersRef.current === detachWindowListeners) {
+        detachWindowListenersRef.current = null;
+      }
+    }
+
+    detachWindowListenersRef.current = detachWindowListeners;
+    window.addEventListener("pointermove", handleWindowPointerMove, true);
+    window.addEventListener("pointerup", handleWindowPointerUp, true);
+    window.addEventListener("pointercancel", handleWindowCancelOrBlur, true);
+    window.addEventListener("blur", handleWindowCancelOrBlur);
+  };
 
   useEffect(() => {
     if (interactionMode === "disabled" && overflowDateKey) {
@@ -112,6 +463,7 @@ export function MonthGrid({
 
       {/* Month Week Rows */}
       <div
+        ref={monthRowsRef}
         className="grid min-h-0 flex-1"
         style={{ gridTemplateRows: `repeat(${weekRows.length}, minmax(0, 1fr))` }}
       >
@@ -133,6 +485,12 @@ export function MonthGrid({
                     const leftPct = (banner.startCol / 7) * 100;
                     const widthPct = (banner.spanCols / 7) * 100;
                     const topPx = banner.trackIndex * BANNER_HEIGHT_PX;
+                    const isBannerDraggable =
+                      eventDragEnabled && canDragMergedEventCard(banner.event);
+                    const isDraggingSource =
+                      dragPreview?.sourceMergeKey === banner.event.mergeKey;
+                    const fallbackDateKey =
+                      row.days[banner.startCol]?.dateKey ?? range.anchorDateKey;
                     return (
                       <div
                         key={banner.bannerKey}
@@ -150,11 +508,19 @@ export function MonthGrid({
                           variant="banner"
                           continuesBefore={banner.continuesBefore}
                           continuesAfter={banner.continuesAfter}
+                          isDraggable={isBannerDraggable}
+                          isDraggingSource={isDraggingSource}
                           isSelected={selectedEventKey === banner.event.mergeKey}
                           isFocused={focusedEventKey === banner.event.mergeKey}
                           onClick={interactionMode === "default" ? onSelectEvent : undefined}
                           onDoubleClick={
                             interactionMode === "default" ? onEventDoubleClick : undefined
+                          }
+                          onPointerDown={
+                            interactionMode === "default"
+                              ? (ev, pointerEv) =>
+                                  beginMonthEventGesture(ev, pointerEv, fallbackDateKey)
+                              : undefined
                           }
                         />
                       </div>
@@ -181,14 +547,24 @@ export function MonthGrid({
                 const visibleTimed = timedEvents.slice(0, remainingSlots);
                 const hiddenTimedCount = Math.max(0, timedEvents.length - visibleTimed.length);
                 const hiddenTotal = hiddenBannersInCell + hiddenTimedCount;
+                const isDropTargetDay = Boolean(
+                  dragPreview &&
+                    compareDateKeys(day.dateKey, dragPreview.targetStartDateKey) >= 0 &&
+                    compareDateKeys(day.dateKey, dragPreview.targetEndDateKeyExclusive) < 0
+                );
+                const isDropPrimaryStartDay =
+                  dragPreview?.targetStartDateKey === day.dateKey;
 
                 return (
                   <div
                     key={day.dateKey}
                     data-month-day={day.dateKey}
+                    data-month-drop-target={isDropTargetDay ? "true" : undefined}
                     onClick={() => handleEmptyDayClick(day.dateKey)}
-                    className={`flex min-h-0 flex-col border-l border-white/10 p-1.5 transition first:border-l-0 hover:bg-white/[0.02] ${
-                      day.isCurrentMonth ? "" : "bg-black/25"
+                    className={`relative flex min-h-0 flex-col border-l border-white/10 p-1.5 transition first:border-l-0 ${
+                      isDropTargetDay
+                        ? "bg-blue-500/10 ring-1 ring-inset ring-blue-400/60"
+                        : `hover:bg-white/[0.02] ${day.isCurrentMonth ? "" : "bg-black/25"}`
                     }`}
                   >
                     <div className="mb-1 flex items-center justify-between">
@@ -210,20 +586,34 @@ export function MonthGrid({
                     ) : null}
 
                     <div className="flex min-h-0 flex-col gap-0.5 overflow-hidden">
-                      {visibleTimed.map((event) => (
-                        <EventCard
-                          key={`${event.mergeKey}::${event.primaryEventId}::${day.dateKey}`}
-                          event={event}
-                          timeZone={range.timeZone}
-                          variant="month-chip"
-                          isSelected={selectedEventKey === event.mergeKey}
-                          isFocused={focusedEventKey === event.mergeKey}
-                          onClick={interactionMode === "default" ? onSelectEvent : undefined}
-                          onDoubleClick={
-                            interactionMode === "default" ? onEventDoubleClick : undefined
-                          }
-                        />
-                      ))}
+                      {visibleTimed.map((event) => {
+                        const isChipDraggable =
+                          eventDragEnabled && canDragMergedEventCard(event);
+                        const isDraggingSource =
+                          dragPreview?.sourceMergeKey === event.mergeKey;
+                        return (
+                          <EventCard
+                            key={`${event.mergeKey}::${event.primaryEventId}::${day.dateKey}`}
+                            event={event}
+                            timeZone={range.timeZone}
+                            variant="month-chip"
+                            isDraggable={isChipDraggable}
+                            isDraggingSource={isDraggingSource}
+                            isSelected={selectedEventKey === event.mergeKey}
+                            isFocused={focusedEventKey === event.mergeKey}
+                            onClick={interactionMode === "default" ? onSelectEvent : undefined}
+                            onDoubleClick={
+                              interactionMode === "default" ? onEventDoubleClick : undefined
+                            }
+                            onPointerDown={
+                              interactionMode === "default"
+                                ? (ev, pointerEv) =>
+                                    beginMonthEventGesture(ev, pointerEv, day.dateKey)
+                                : undefined
+                            }
+                          />
+                        );
+                      })}
 
                       {hiddenTotal > 0 ? (
                         <button
@@ -245,6 +635,31 @@ export function MonthGrid({
                         </button>
                       ) : null}
                     </div>
+
+                    {isDropPrimaryStartDay && dragPreview ? (
+                      <div
+                        data-event-drag-preview="true"
+                        data-preview-label={dragPreview.previewLabel}
+                        style={{
+                          backgroundColor: hexToRgba(
+                            normalizeHexColor(dragPreview.previewEvent.primaryColorHex),
+                            0.38
+                          ),
+                          borderColor: normalizeHexColor(
+                            dragPreview.previewEvent.primaryColorHex
+                          ),
+                          borderLeftWidth: "3px",
+                        }}
+                        className="pointer-events-none absolute right-1.5 bottom-1.5 left-1.5 z-30 flex items-center justify-between gap-1 overflow-hidden rounded-[4px] border px-1.5 py-1 text-[10px] font-semibold text-white shadow-2xl shadow-black/80 ring-2 ring-white/90"
+                      >
+                        <span className="truncate">
+                          {dragPreview.previewEvent.title || "(No title)"}
+                        </span>
+                        <span className="shrink-0 font-mono text-[9px] text-white/90">
+                          {dragPreview.previewLabel}
+                        </span>
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}

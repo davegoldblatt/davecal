@@ -1,16 +1,35 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { handleDialogTabTrap } from "@/client/keyboard/focusTrap";
 import {
+  INITIAL_QUICK_CREATE_TIMING_STATE,
+  buildDayQuarterHourOptions,
+  commitPendingQuickCreateTime,
   draftToCreateEventRequest,
+  escapeQuickCreateTimeEditor,
+  evaluateQuickCreateTiming,
   filterAttendeeSuggestions,
+  formatPreviewTimeRange,
   normalizeAttendeeInputs,
+  openQuickCreateTimeEditor,
   parseQuickEvent,
+  reconcileQuickCreateTimingOnInput,
   resolveSystemTimeZone,
+  selectQuickCreateTimeOption,
+  stepQuickCreateTimingState,
   type AttendeeSuggestion,
   type AttendeeSuggestionInput,
   type ParsedQuickEventDraft,
+  type QuarterHourTimeOption,
+  type QuickCreateTimingState,
 } from "@/client/nlp";
 import type {
   AccountRecord,
@@ -79,39 +98,10 @@ function generateIdempotencyKey(): string {
   return `dc-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-function formatPreviewTimeRange(draft: ParsedQuickEventDraft): string {
-  if (draft.isAllDay && draft.allDayStartDate && draft.allDayEndDateExclusive) {
-    const [sy, sm, sd] = draft.allDayStartDate.split("-").map(Number);
-    const startDisplay = new Date(Date.UTC(sy, sm - 1, sd));
-    const endExclusive = new Date(`${draft.allDayEndDateExclusive}T00:00:00.000Z`);
-    const endInclusive = new Date(endExclusive.getTime() - 86400000);
-    const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: "UTC",
-      weekday: "short",
-      month: "short",
-      day: "numeric",
-    });
-    if (startDisplay.getTime() === endInclusive.getTime()) {
-      return `${fmt.format(startDisplay)} · All day`;
-    }
-    return `${fmt.format(startDisplay)} – ${fmt.format(endInclusive)} · All day`;
-  }
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-  const start = new Date(draft.startIso);
-  const end = new Date(draft.endIso);
-  const dayFmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: draft.timeZone,
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
-  const timeFmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: draft.timeZone,
-    hour: "numeric",
-    minute: "2-digit",
-  });
-  return `${dayFmt.format(start)} · ${timeFmt.format(start)} – ${timeFmt.format(end)}`;
-}
+export { formatPreviewTimeRange };
 
 function extractInlineAttendeeToken(text: string): {
   query: string;
@@ -233,6 +223,13 @@ export function QuickCreateBar({
   const initialTarget = resolvePreferredTarget(selectedAccountId, selectedSubCalendarId);
 
   const [inputText, setInputText] = useState("");
+  const [timingState, setTimingState] = useState<QuickCreateTimingState>(
+    INITIAL_QUICK_CREATE_TIMING_STATE,
+  );
+  const [timeMenuOffset, setTimeMenuOffset] = useState<{ left: number; bottom: number }>({
+    left: 12,
+    bottom: 52,
+  });
   const [extraAttendees, setExtraAttendees] = useState<string[]>([]);
   const [attendeeInput, setAttendeeInput] = useState("");
   const [createMeetLink, setCreateMeetLink] = useState(Boolean(defaultCreateMeetLink));
@@ -253,10 +250,16 @@ export function QuickCreateBar({
   const idempotencyKeyRef = useRef<string>(generateIdempotencyKey());
   const openEpochRef = useRef(0);
   const prevOpenRef = useRef(false);
+  const slotSignature = `${initialSlotRange?.startIso ?? ""}|${initialSlotRange?.endIso ?? ""}|${String(initialSlotIsAllDay)}|${resolvedTimeZone}`;
+  const prevSlotSignatureRef = useRef(slotSignature);
   const backdropMouseDownRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const accountMenuContainerRef = useRef<HTMLDivElement>(null);
   const accountPillRef = useRef<HTMLButtonElement>(null);
+  const timeButtonRef = useRef<HTMLButtonElement>(null);
+  const timeEditorContainerRef = useRef<HTMLDivElement>(null);
+  const startTimeInputRef = useRef<HTMLInputElement>(null);
+  const timeMenuRef = useRef<HTMLDivElement>(null);
   const mainInputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const onDraftChangeRef = useRef(onDraftChange);
@@ -268,6 +271,7 @@ export function QuickCreateBar({
     prevOpenRef.current = open;
     if (open && !wasOpen) {
       openEpochRef.current += 1;
+      prevSlotSignatureRef.current = slotSignature;
       backdropMouseDownRef.current = false;
       previousFocusRef.current =
         typeof document !== "undefined" && document.activeElement instanceof HTMLElement
@@ -277,6 +281,7 @@ export function QuickCreateBar({
       idempotencyKeyRef.current = generateIdempotencyKey();
       setLocalSubmitting(false);
       setInputText("");
+      setTimingState(INITIAL_QUICK_CREATE_TIMING_STATE);
       setExtraAttendees([]);
       setAttendeeInput("");
       setCreateMeetLink(Boolean(defaultCreateMeetLink));
@@ -299,6 +304,7 @@ export function QuickCreateBar({
       backdropMouseDownRef.current = false;
       setLocalSubmitting(false);
       setAccountMenuOpen(false);
+      setTimingState(INITIAL_QUICK_CREATE_TIMING_STATE);
       onDraftChangeRef.current?.(null);
 
       const target = previousFocusRef.current;
@@ -321,7 +327,20 @@ export function QuickCreateBar({
     selectedAccountId,
     selectedSubCalendarId,
     resolvePreferredTarget,
+    slotSignature,
   ]);
+
+  // Reset manual start-time override if parent changes slot range or timezone while open
+  useEffect(() => {
+    if (!open) {
+      prevSlotSignatureRef.current = slotSignature;
+      return;
+    }
+    if (prevSlotSignatureRef.current !== slotSignature) {
+      prevSlotSignatureRef.current = slotSignature;
+      setTimingState(INITIAL_QUICK_CREATE_TIMING_STATE);
+    }
+  }, [open, slotSignature]);
 
   // Require explicit reselection if active target account/sub-calendar becomes invalid while open
   useEffect(() => {
@@ -360,7 +379,7 @@ export function QuickCreateBar({
     );
   }, [activeOption, targetSubCalendarId]);
 
-  const parsedDraft = useMemo(() => {
+  const rawParsedDraft = useMemo(() => {
     if (!open) {
       return null;
     }
@@ -373,10 +392,101 @@ export function QuickCreateBar({
     });
   }, [open, inputText, draftNow, resolvedTimeZone, initialSlotRange, initialSlotIsAllDay]);
 
+  const evaluatedTiming = useMemo(
+    () =>
+      rawParsedDraft
+        ? evaluateQuickCreateTiming({
+            rawParsedDraft,
+            state: timingState,
+            timeZone: resolvedTimeZone,
+          })
+        : null,
+    [rawParsedDraft, timingState, resolvedTimeZone],
+  );
+
+  const effectiveDraft = evaluatedTiming?.effectiveDraft ?? null;
+
+  const quarterHourOptions = useMemo<QuarterHourTimeOption[]>(
+    () =>
+      open && timingState.timeEditorOpen && evaluatedTiming
+        ? buildDayQuarterHourOptions(evaluatedTiming.activeStartDateKey, resolvedTimeZone)
+        : [],
+    [open, timingState.timeEditorOpen, evaluatedTiming?.activeStartDateKey, resolvedTimeZone],
+  );
+
+  const activeTimeOptionKey = useMemo(() => {
+    if (!effectiveDraft || effectiveDraft.isAllDay || quarterHourOptions.length === 0) {
+      return null;
+    }
+    const startMs = Date.parse(effectiveDraft.startIso);
+    let nearest = quarterHourOptions[0];
+    let bestDelta = Math.abs(nearest.epochMs - startMs);
+    for (const opt of quarterHourOptions) {
+      const delta = Math.abs(opt.epochMs - startMs);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        nearest = opt;
+      }
+    }
+    return nearest.key;
+  }, [effectiveDraft, quarterHourOptions]);
+
+  const exactTimeOptionKey = useMemo(() => {
+    if (!effectiveDraft || effectiveDraft.isAllDay || quarterHourOptions.length === 0) {
+      return null;
+    }
+    const startMs = Date.parse(effectiveDraft.startIso);
+    return quarterHourOptions.find((opt) => opt.epochMs === startMs)?.key ?? null;
+  }, [effectiveDraft, quarterHourOptions]);
+
+  // Measure inline time editor inside dialogRef so the upward 15-minute listbox renders outside overflow-y-auto
+  useIsomorphicLayoutEffect(() => {
+    if (!open || !timingState.timeEditorOpen) {
+      return;
+    }
+    const dialogEl = dialogRef.current;
+    const editorEl = timeEditorContainerRef.current;
+    if (!dialogEl || !editorEl) {
+      return;
+    }
+    const dialogRect = dialogEl.getBoundingClientRect();
+    const editorRect = editorEl.getBoundingClientRect();
+    if (dialogRect.width > 0 && editorRect.width > 0) {
+      const maxLeft = Math.max(8, dialogRect.width - 188);
+      const nextLeft = Math.max(8, Math.min(maxLeft, Math.round(editorRect.left - dialogRect.left)));
+      const nextBottom = Math.max(12, Math.round(dialogRect.bottom - editorRect.top + 6));
+      setTimeMenuOffset((prev) =>
+        prev.left === nextLeft && prev.bottom === nextBottom
+          ? prev
+          : { left: nextLeft, bottom: nextBottom },
+      );
+    }
+  }, [open, timingState.timeEditorOpen, inputText, extraAttendees.length]);
+
+  // Auto-scroll active/nearest 15-minute option into view when opening or stepping
+  useEffect(() => {
+    if (!open || !timingState.timeEditorOpen || !activeTimeOptionKey) {
+      return;
+    }
+    const menuEl = timeMenuRef.current;
+    if (!menuEl) {
+      return;
+    }
+    const activeEl = menuEl.querySelector<HTMLElement>(
+      `[data-time-option-key="${activeTimeOptionKey}"]`,
+    );
+    if (!activeEl) {
+      return;
+    }
+    const targetScrollTop =
+      activeEl.offsetTop - Math.max(0, (menuEl.clientHeight - activeEl.offsetHeight) / 2);
+    menuEl.scrollTop = Math.max(0, Math.round(targetScrollTop));
+  }, [open, timingState.timeEditorOpen, activeTimeOptionKey]);
+
   const combinedAttendeeEmails = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
-    for (const email of [...(parsedDraft?.attendeeEmails ?? []), ...extraAttendees]) {
+    for (const email of [...(effectiveDraft?.attendeeEmails ?? []), ...extraAttendees]) {
       const normalized = email.trim().toLowerCase();
       if (normalized && !seen.has(normalized)) {
         seen.add(normalized);
@@ -384,31 +494,31 @@ export function QuickCreateBar({
       }
     }
     return out;
-  }, [parsedDraft?.attendeeEmails, extraAttendees]);
+  }, [effectiveDraft?.attendeeEmails, extraAttendees]);
 
-  // Emit live ghost-block draft for grid preview whenever parsed draft or target account changes
+  // Emit live ghost-block draft for grid preview whenever effective draft or target account changes
   useEffect(() => {
-    if (!open || !parsedDraft || !activeOption) {
+    if (!open || !effectiveDraft || !activeOption) {
       onDraftChangeRef.current?.(null);
       return;
     }
     onDraftChangeRef.current?.({
-      title: parsedDraft.title || "New event",
-      startIso: parsedDraft.startIso,
-      endIso: parsedDraft.endIso,
-      isAllDay: parsedDraft.isAllDay,
-      timeZone: parsedDraft.timeZone,
+      title: effectiveDraft.title || "New event",
+      startIso: effectiveDraft.startIso,
+      endIso: effectiveDraft.endIso,
+      isAllDay: effectiveDraft.isAllDay,
+      timeZone: effectiveDraft.timeZone,
       accountId: activeOption.account.id,
       ...(activeSubCalendar ? { subCalendarId: activeSubCalendar.id } : {}),
       colorHex: activeOption.account.colorHex,
       shortLabel: activeOption.account.shortLabel,
-      location: parsedDraft.location,
+      location: effectiveDraft.location,
       attendeeEmails: combinedAttendeeEmails,
       createMeetLink,
     });
   }, [
     open,
-    parsedDraft,
+    effectiveDraft,
     activeOption,
     activeSubCalendar,
     combinedAttendeeEmails,
@@ -496,12 +606,29 @@ export function QuickCreateBar({
     [targetOptions, targetAccountId, selectTargetOption],
   );
 
+  const updateMainInputText = useCallback(
+    (nextText: string) => {
+      setInputText(nextText);
+      const nextRawDraft = parseQuickEvent({
+        input: nextText,
+        now: draftNow,
+        timeZone: resolvedTimeZone,
+        initialSlotRange,
+        initialSlotIsAllDay,
+      });
+      setTimingState((prev) =>
+        reconcileQuickCreateTimingOnInput(prev, nextRawDraft, resolvedTimeZone, draftNow),
+      );
+    },
+    [draftNow, resolvedTimeZone, initialSlotRange, initialSlotIsAllDay],
+  );
+
   const applySuggestion = useCallback(
     (suggestion: AttendeeSuggestion) => {
       if (autocompleteIsInline && inlineToken) {
         const before = inputText.slice(0, inlineToken.startIdx);
         const after = inputText.slice(inlineToken.endIdx);
-        setInputText(`${before}${suggestion.email} ${after}`.replace(/\s{2,}/g, " "));
+        updateMainInputText(`${before}${suggestion.email} ${after}`.replace(/\s{2,}/g, " "));
         setDismissedAutocompleteToken(null);
         queueMicrotask(() => mainInputRef.current?.focus());
       } else {
@@ -512,7 +639,7 @@ export function QuickCreateBar({
         setDismissedAttendeeQuery(null);
       }
     },
-    [autocompleteIsInline, inlineToken, inputText],
+    [autocompleteIsInline, inlineToken, inputText, updateMainInputText],
   );
 
   const dismissSuggestions = useCallback(() => {
@@ -524,13 +651,98 @@ export function QuickCreateBar({
     }
   }, [inlineToken, trimmedAttendeeInput]);
 
+  const busy = isSubmitting || localSubmitting;
+
+  const focusAndSelectStartTimeInput = useCallback(() => {
+    queueMicrotask(() => {
+      const el = startTimeInputRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    });
+  }, []);
+
+  const handleOpenTimeEditor = useCallback(
+    (initialStepDirection?: 1 | -1) => {
+      if (busy || !rawParsedDraft) {
+        return;
+      }
+      dismissSuggestions();
+      setAccountMenuOpen(false);
+      setLocalError(null);
+      setTimingState((prev) => {
+        const opened = openQuickCreateTimeEditor(prev, rawParsedDraft, resolvedTimeZone);
+        if (initialStepDirection !== undefined) {
+          return stepQuickCreateTimingState({
+            state: opened,
+            rawParsedDraft,
+            direction: initialStepDirection,
+            timeZone: resolvedTimeZone,
+          });
+        }
+        return opened;
+      });
+      focusAndSelectStartTimeInput();
+    },
+    [busy, rawParsedDraft, dismissSuggestions, resolvedTimeZone, focusAndSelectStartTimeInput],
+  );
+
+  const handleStepStartTime = useCallback(
+    (direction: 1 | -1) => {
+      if (busy || !rawParsedDraft) {
+        return;
+      }
+      setLocalError(null);
+      setTimingState((prev) =>
+        stepQuickCreateTimingState({
+          state: prev,
+          rawParsedDraft,
+          direction,
+          timeZone: resolvedTimeZone,
+        }),
+      );
+    },
+    [busy, rawParsedDraft, resolvedTimeZone],
+  );
+
+  const handleSelectTimeOption = useCallback(
+    (option: QuarterHourTimeOption) => {
+      if (busy || !rawParsedDraft) {
+        return;
+      }
+      setLocalError(null);
+      setTimingState(
+        selectQuickCreateTimeOption({
+          rawParsedDraft,
+          option,
+        }),
+      );
+      queueMicrotask(() => mainInputRef.current?.focus());
+    },
+    [busy, rawParsedDraft],
+  );
+
   const openAccountMenu = useCallback(() => {
     dismissSuggestions();
+    if (rawParsedDraft && timingState.timeEditorOpen) {
+      const committed = commitPendingQuickCreateTime({
+        state: timingState,
+        rawParsedDraft,
+        timeZone: resolvedTimeZone,
+        closeEditor: true,
+        confirmOpenDefault: false,
+      });
+      if (committed.ok) {
+        setTimingState(committed.nextState);
+      }
+    }
     setAccountMenuOpen(true);
-  }, [dismissSuggestions]);
+  }, [dismissSuggestions, rawParsedDraft, timingState, resolvedTimeZone]);
 
   const handleClose = useCallback(() => {
     setAccountMenuOpen(false);
+    setTimingState(INITIAL_QUICK_CREATE_TIMING_STATE);
     onDraftChangeRef.current?.(null);
     onClose();
   }, [onClose]);
@@ -540,13 +752,25 @@ export function QuickCreateBar({
       dismissSuggestions();
       return;
     }
+    if (timingState.timeEditorOpen) {
+      setTimingState((prev) => escapeQuickCreateTimeEditor(prev));
+      setLocalError(null);
+      queueMicrotask(() => timeButtonRef.current?.focus());
+      return;
+    }
     if (accountMenuOpen) {
       setAccountMenuOpen(false);
       queueMicrotask(() => accountPillRef.current?.focus());
       return;
     }
     handleClose();
-  }, [suggestions.length, dismissSuggestions, accountMenuOpen, handleClose]);
+  }, [
+    suggestions.length,
+    dismissSuggestions,
+    timingState.timeEditorOpen,
+    accountMenuOpen,
+    handleClose,
+  ]);
 
   const handleEscapeRef = useRef(handleEscape);
   handleEscapeRef.current = handleEscape;
@@ -587,27 +811,47 @@ export function QuickCreateBar({
   }, [open, isActiveOverlay]);
 
   const handleSubmit = useCallback(async () => {
-    if (!parsedDraft || isSubmitting || localSubmitting) {
+    if (!rawParsedDraft || !evaluatedTiming || !effectiveDraft || isSubmitting || localSubmitting) {
+      return;
+    }
+    if (evaluatedTiming.activeTimeError) {
+      setLocalError(evaluatedTiming.activeTimeError);
+      if (timingState.timeEditorOpen) {
+        startTimeInputRef.current?.focus();
+      }
       return;
     }
     if (selectionInvalid || !activeOption) {
       setLocalError("Select a writable target Google account before creating this event.");
       return;
     }
-    if (parsedDraft.invalidAttendeeTokens.length > 0) {
+    if (effectiveDraft.invalidAttendeeTokens.length > 0) {
       setLocalError(
-        `Check attendee email address: ${parsedDraft.invalidAttendeeTokens.join(", ")}`,
+        `Check attendee email address: ${effectiveDraft.invalidAttendeeTokens.join(", ")}`,
       );
       mainInputRef.current?.focus();
       return;
     }
-    if (!parsedDraft.title.trim()) {
+    if (!effectiveDraft.title.trim()) {
       setLocalError("Enter an event title before pressing Enter.");
       mainInputRef.current?.focus();
       return;
     }
 
-    const request = draftToCreateEventRequest(parsedDraft, {
+    const committedTiming = commitPendingQuickCreateTime({
+      state: timingState,
+      rawParsedDraft,
+      timeZone: resolvedTimeZone,
+      closeEditor: true,
+    });
+    if (!committedTiming.ok) {
+      setLocalError(committedTiming.error);
+      startTimeInputRef.current?.focus();
+      return;
+    }
+    setTimingState(committedTiming.nextState);
+
+    const request = draftToCreateEventRequest(effectiveDraft, {
       accountId: activeOption.account.id,
       ...(activeSubCalendar ? { subCalendarId: activeSubCalendar.id } : {}),
       extraAttendeeEmails: extraAttendees,
@@ -620,7 +864,7 @@ export function QuickCreateBar({
     try {
       const idempotencyKey = idempotencyKeyRef.current;
       if (onSubmit) {
-        await onSubmit(request, { idempotencyKey, draft: parsedDraft });
+        await onSubmit(request, { idempotencyKey, draft: effectiveDraft });
       } else {
         const response = await fetch("/api/events", {
           method: "POST",
@@ -652,7 +896,11 @@ export function QuickCreateBar({
       }
     }
   }, [
-    parsedDraft,
+    rawParsedDraft,
+    evaluatedTiming,
+    effectiveDraft,
+    timingState,
+    resolvedTimeZone,
     isSubmitting,
     localSubmitting,
     selectionInvalid,
@@ -698,8 +946,16 @@ export function QuickCreateBar({
         return;
       }
 
+      // Option+T (Alt+KeyT) opens/focuses the start-time editor directly from any field without breaking Tab account cycling
+      if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyT") {
+        e.preventDefault();
+        handleOpenTimeEditor();
+        return;
+      }
+
       if (
         isActiveOverlay &&
+        !e.defaultPrevented &&
         e.key === "Escape" &&
         !e.repeat &&
         !e.metaKey &&
@@ -711,7 +967,7 @@ export function QuickCreateBar({
         handleEscape();
       }
     },
-    [targetOptions, selectTargetOption, isActiveOverlay, handleEscape],
+    [targetOptions, selectTargetOption, handleOpenTimeEditor, isActiveOverlay, handleEscape],
   );
 
   const handleMainInputKeyDown = useCallback(
@@ -757,16 +1013,16 @@ export function QuickCreateBar({
     ],
   );
 
-  if (!open || !parsedDraft) {
+  if (!open || !rawParsedDraft || !evaluatedTiming || !effectiveDraft) {
     return null;
   }
 
-  const busy = isSubmitting || localSubmitting;
   const invalidEmailError =
-    parsedDraft.invalidAttendeeTokens.length > 0
-      ? `Invalid attendee email: ${parsedDraft.invalidAttendeeTokens.join(", ")}`
+    effectiveDraft.invalidAttendeeTokens.length > 0
+      ? `Invalid attendee email: ${effectiveDraft.invalidAttendeeTokens.join(", ")}`
       : null;
-  const visibleError = localError || errorMessage || invalidEmailError;
+  const activeTimeError = evaluatedTiming.activeTimeError;
+  const visibleError = localError || errorMessage || activeTimeError || invalidEmailError;
   const showSubCalendarChip =
     Boolean(activeSubCalendar) &&
     Boolean(activeOption) &&
@@ -800,12 +1056,32 @@ export function QuickCreateBar({
         onKeyDown={handleContainerKeyDown}
         onMouseDown={(e) => {
           backdropMouseDownRef.current = false;
+          const targetNode = e.target as Node;
           if (
             accountMenuOpen &&
             accountMenuContainerRef.current &&
-            !accountMenuContainerRef.current.contains(e.target as Node)
+            !accountMenuContainerRef.current.contains(targetNode)
           ) {
             setAccountMenuOpen(false);
+          }
+          if (
+            timingState.timeEditorOpen &&
+            (!timeEditorContainerRef.current ||
+              !timeEditorContainerRef.current.contains(targetNode)) &&
+            (!timeMenuRef.current || !timeMenuRef.current.contains(targetNode))
+          ) {
+            const targetEl = targetNode instanceof HTMLElement ? targetNode : null;
+            const isSubmitClick = Boolean(targetEl?.closest('[data-testid="quick-create-submit"]'));
+            const committed = commitPendingQuickCreateTime({
+              state: timingState,
+              rawParsedDraft,
+              timeZone: resolvedTimeZone,
+              closeEditor: !isSubmitClick,
+              confirmOpenDefault: isSubmitClick,
+            });
+            if (committed.ok) {
+              setTimingState(committed.nextState);
+            }
           }
         }}
         className="relative w-full max-w-3xl rounded-2xl border border-white/15 bg-[#121621]/95 p-3 shadow-2xl shadow-black/60 backdrop-blur-xl outline-none"
@@ -962,7 +1238,7 @@ export function QuickCreateBar({
                 }
               }}
               onChange={(e) => {
-                setInputText(e.target.value);
+                updateMainInputText(e.target.value);
                 setAutocompleteSource("inline");
                 setDismissedAutocompleteToken(null);
                 if (accountMenuOpen) {
@@ -1001,8 +1277,9 @@ export function QuickCreateBar({
                   busy ||
                   selectionInvalid ||
                   !activeOption ||
-                  parsedDraft.invalidAttendeeTokens.length > 0 ||
-                  !parsedDraft.title.trim()
+                  Boolean(activeTimeError) ||
+                  effectiveDraft.invalidAttendeeTokens.length > 0 ||
+                  !effectiveDraft.title.trim()
                 }
                 onClick={() => void handleSubmit()}
                 className="rounded-lg bg-white px-3 py-1 text-xs font-semibold text-gray-950 transition hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-40"
@@ -1024,6 +1301,52 @@ export function QuickCreateBar({
           </button>
         </div>
 
+        {/* Unclipped 15-minute start-time listbox rendered outside overflow-y-auto */}
+        {timingState.timeEditorOpen && !busy && quarterHourOptions.length > 0 && (
+          <div
+            ref={timeMenuRef}
+            id="quick-create-time-listbox"
+            role="listbox"
+            aria-label="Start time in 15-minute increments"
+            data-testid="quick-create-time-menu"
+            style={{
+              left: `${timeMenuOffset.left}px`,
+              bottom: `${timeMenuOffset.bottom}px`,
+            }}
+            className="absolute z-50 max-h-56 w-44 overflow-y-auto rounded-xl border border-white/15 bg-[#161b28] p-1 shadow-2xl shadow-black/70"
+          >
+            {quarterHourOptions.map((option) => {
+              const isExact = exactTimeOptionKey === option.key;
+              const isNearest = !exactTimeOptionKey && activeTimeOptionKey === option.key;
+              return (
+                <button
+                  key={option.key}
+                  id={`quick-create-time-opt-${option.key}`}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={isExact}
+                  data-time-option-key={option.key}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                  }}
+                  onClick={() => handleSelectTimeOption(option)}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                    isExact
+                      ? "bg-blue-600/30 font-semibold text-white ring-1 ring-inset ring-blue-400/50"
+                      : isNearest
+                        ? "bg-white/10 text-gray-100"
+                        : "text-gray-300 hover:bg-white/5 hover:text-white"
+                  }`}
+                >
+                  <span>{option.label}</span>
+                  {isExact && <span className="text-[10px] text-blue-200">✓</span>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Scrollable body below top row so tall drafts never push the upward-opening account menu off-screen */}
         <div className="mt-2.5 max-h-[38vh] overflow-y-auto border-t border-white/10 pt-2">
           {/* Live parsed preview badge & metadata chips */}
@@ -1032,19 +1355,166 @@ export function QuickCreateBar({
             className="flex flex-wrap items-center gap-2 text-xs text-gray-300"
           >
         <span className="rounded-md bg-white/5 px-2 py-0.5 font-medium text-gray-100">
-          {parsedDraft.title || "Untitled event"}
+          {effectiveDraft.title || "Untitled event"}
         </span>
-        <span className="rounded-md bg-white/5 px-2 py-0.5 text-gray-300">
-          {formatPreviewTimeRange(parsedDraft)}
-        </span>
-        {!parsedDraft.isAllDay && (
+        {timingState.timeEditorOpen ? (
+          <div
+            ref={timeEditorContainerRef}
+            data-testid="quick-create-time-editor"
+            onBlur={(e) => {
+              const nextTarget = e.relatedTarget as Node | null;
+              if (
+                nextTarget &&
+                ((timeEditorContainerRef.current &&
+                  timeEditorContainerRef.current.contains(nextTarget)) ||
+                  (timeMenuRef.current && timeMenuRef.current.contains(nextTarget)))
+              ) {
+                return;
+              }
+              const nextEl = nextTarget instanceof HTMLElement ? nextTarget : null;
+              const isSubmitTarget = Boolean(
+                nextEl?.closest('[data-testid="quick-create-submit"]'),
+              );
+              const committed = commitPendingQuickCreateTime({
+                state: timingState,
+                rawParsedDraft,
+                timeZone: resolvedTimeZone,
+                closeEditor: !isSubmitTarget,
+                confirmOpenDefault: isSubmitTarget,
+              });
+              if (committed.ok) {
+                setTimingState(committed.nextState);
+              }
+            }}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+              activeTimeError
+                ? "border-rose-400/70 bg-rose-500/15 text-rose-100"
+                : "border-blue-400/60 bg-blue-500/15 text-gray-100"
+            }`}
+          >
+            <span className="font-medium text-gray-200">
+              {evaluatedTiming.startDatePrefixLabel}
+            </span>
+            <button
+              type="button"
+              data-testid="quick-create-time-step-prev"
+              aria-label="Earlier 15 minutes"
+              title="Earlier 15 minutes (↑)"
+              disabled={busy}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleStepStartTime(-1)}
+              className="rounded px-1 py-0.5 font-mono text-[11px] leading-none text-gray-300 transition hover:bg-white/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              −
+            </button>
+            <input
+              ref={startTimeInputRef}
+              type="text"
+              role="combobox"
+              aria-label="Start time"
+              aria-expanded={!busy && quarterHourOptions.length > 0}
+              aria-controls="quick-create-time-listbox"
+              aria-activedescendant={
+                exactTimeOptionKey ? `quick-create-time-opt-${exactTimeOptionKey}` : undefined
+              }
+              aria-invalid={Boolean(activeTimeError)}
+              data-testid="quick-create-start-time-input"
+              disabled={busy}
+              value={evaluatedTiming.displayedTimeInputValue}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setTimingState((prev) => ({
+                  ...prev,
+                  pendingTimeText: nextVal,
+                }));
+                if (localError) {
+                  setLocalError(null);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (isComposingKeyEvent(e.nativeEvent)) {
+                  return;
+                }
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  handleStepStartTime(1);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  handleStepStartTime(-1);
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  const committed = commitPendingQuickCreateTime({
+                    state: timingState,
+                    rawParsedDraft,
+                    timeZone: resolvedTimeZone,
+                    closeEditor: true,
+                  });
+                  if (!committed.ok || committed.error) {
+                    setLocalError(committed.error);
+                    return;
+                  }
+                  setLocalError(null);
+                  setTimingState(committed.nextState);
+                  queueMicrotask(() => mainInputRef.current?.focus());
+                }
+              }}
+              className="w-[5.75rem] rounded bg-black/35 px-1.5 py-0.5 text-center font-medium text-white outline-none focus:ring-1 focus:ring-blue-400 disabled:opacity-50"
+            />
+            <button
+              type="button"
+              data-testid="quick-create-time-step-next"
+              aria-label="Later 15 minutes"
+              title="Later 15 minutes (↓)"
+              disabled={busy}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleStepStartTime(1)}
+              className="rounded px-1 py-0.5 font-mono text-[11px] leading-none text-gray-300 transition hover:bg-white/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              +
+            </button>
+            <span className="text-gray-300">{evaluatedTiming.endRangeSuffixLabel}</span>
+          </div>
+        ) : (
+          <button
+            ref={timeButtonRef}
+            type="button"
+            data-testid="quick-create-time-button"
+            disabled={busy}
+            aria-label={`Edit start time (${formatPreviewTimeRange(effectiveDraft)})`}
+            title="Click to edit start time in 15m increments (⌥T)"
+            onClick={() => handleOpenTimeEditor()}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                handleOpenTimeEditor(1);
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                handleOpenTimeEditor(-1);
+              }
+            }}
+            className={`cursor-pointer rounded-md border px-2 py-0.5 text-left transition focus:outline-none focus:ring-2 focus:ring-blue-400/50 disabled:cursor-not-allowed disabled:opacity-50 ${
+              activeTimeError
+                ? "border-rose-400/60 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                : timingState.committedOverride
+                  ? "border-blue-400/40 bg-blue-500/15 text-blue-100 hover:border-blue-400/70 hover:bg-blue-500/25"
+                  : "border-white/10 bg-white/5 text-gray-200 hover:border-white/25 hover:bg-white/10 hover:text-white"
+            }`}
+          >
+            {formatPreviewTimeRange(effectiveDraft)}
+          </button>
+        )}
+        {!effectiveDraft.isAllDay && (
           <span className="rounded-md bg-white/5 px-2 py-0.5 text-gray-400">
-            {parsedDraft.durationMinutes}m
+            {effectiveDraft.durationMinutes}m
           </span>
         )}
-        {parsedDraft.location && (
+        {effectiveDraft.location && (
           <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-sky-200">
-            @{parsedDraft.location}
+            @{effectiveDraft.location}
           </span>
         )}
         {combinedAttendeeEmails.map((email) => (
@@ -1113,7 +1583,7 @@ export function QuickCreateBar({
           className="w-32 bg-transparent px-1 py-0.5 text-xs text-gray-200 placeholder-gray-500 focus:outline-none"
         />
         <span className="ml-auto text-[11px] text-gray-500">
-          Tab / ⌘1–9 switch account · ⌘⇧M Meet · Esc close
+          Tab / ⌘1–9 switch account · ⌥T time · ⌘⇧M Meet · Esc close
         </span>
       </div>
 

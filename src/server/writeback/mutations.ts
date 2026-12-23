@@ -967,6 +967,11 @@ async function handleGooglePreconditionConflict(
         await acquireGlobalSeqLock(tx);
         await tombstoneEvent(tx, row.sub_calendar_id, row.google_event_id);
       });
+      throw new WritebackError(
+        409,
+        "ETAG_CONFLICT",
+        "Event was deleted on Google Calendar since it was loaded",
+      );
     }
     throw new WritebackError(
       409,

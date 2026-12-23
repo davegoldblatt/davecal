@@ -52,6 +52,7 @@ export interface KeyboardDispatchContext {
   isInteractiveControl?: boolean;
   isModalOpen?: boolean;
   isSlotsActive?: boolean;
+  isEventDragActive?: boolean;
   now?: Date;
 }
 
@@ -92,7 +93,9 @@ export type VimcalKeyboardAction =
   | { type: "toggle-account"; accountId: string; accountIndex: number }
   | { type: "solo-account"; accountId: string; accountIndex: number }
   | { type: "show-all-accounts" }
-  | { type: "sync" };
+  | { type: "sync" }
+  | { type: "cancel-event-drag" }
+  | { type: "suppress-during-drag" };
 
 /**
  * Inspect a DOM event target (or activeElement) to suppress calendar shortcuts inside
@@ -220,6 +223,17 @@ export function dispatchKeyboardAction(
 ): VimcalKeyboardAction | null {
   if (event.defaultPrevented || event.isComposing || event.key === "Process") {
     return null;
+  }
+
+  // While an event drag gesture is actively engaged, Escape cancels the drag in this single
+  // capture-phase owner and all other keys (including Enter/Space native button activation and
+  // calendar shortcuts) are suppressed until the pointer gesture ends.
+  if (context.isEventDragActive) {
+    const hasMod = event.metaKey || event.ctrlKey || event.altKey;
+    if (!hasMod && !event.shiftKey && event.key === "Escape") {
+      return { type: "cancel-event-drag" };
+    }
+    return { type: "suppress-during-drag" };
   }
 
   // Prevent held keys from toggling accounts, overlays, RSVPs, or deletes repeatedly;

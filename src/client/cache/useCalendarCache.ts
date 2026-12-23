@@ -27,6 +27,7 @@ export interface UseCalendarCacheResult extends CalendarCacheSnapshot {
   bootstrap: () => Promise<BootstrapResponse | null>;
   pullDeltas: () => Promise<DeltasResponse | null>;
   syncNow: (triggerServerSync?: boolean) => Promise<void>;
+  reconcileAccount: (accountId: string) => Promise<boolean>;
   clearCache: () => Promise<void>;
   applyOptimisticEventUpsert: (
     event: CalendarEventRecord,
@@ -47,6 +48,8 @@ export interface UseCalendarCacheResult extends CalendarCacheSnapshot {
   }) => void;
   getSyncGeneration: () => number;
   getResetEpoch: () => number;
+  getVerifiedAccountSyncSeq: (accountId: string) => number;
+  getLiveSnapshot: () => CalendarCacheSnapshot;
   patchAccount: (
     accountId: string,
     patch: PatchAccountRequest,
@@ -109,6 +112,7 @@ export function useCalendarCache(
       bootstrap: () => store.bootstrap(),
       pullDeltas: () => store.pullDeltas(),
       syncNow: (triggerServerSync = false) => store.syncNow(triggerServerSync),
+      reconcileAccount: (accountId: string) => store.reconcileAccount(accountId),
       clearCache: () => store.clearCache(),
       applyOptimisticEventUpsert: (
         event: CalendarEventRecord,
@@ -128,6 +132,9 @@ export function useCalendarCache(
       }) => store.applyConfirmedServerChanges(params),
       getSyncGeneration: () => store.getSyncGeneration(),
       getResetEpoch: () => store.getResetEpoch(),
+      getVerifiedAccountSyncSeq: (accountId: string) =>
+        store.getVerifiedAccountSyncSeq(accountId),
+      getLiveSnapshot: () => store.getSnapshot(),
       patchAccount: (accountId: string, patch: PatchAccountRequest) =>
         store.patchAccount(accountId, patch),
     }),

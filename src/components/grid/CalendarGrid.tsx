@@ -11,6 +11,9 @@ import {
   type CalendarDayColumn,
   DEFAULT_HOUR_HEIGHT_PX,
   type DateHorizonRange,
+  type EventDragBaseline,
+  type EventDragDropPayload,
+  type EventDragStartCheckResult,
   buildDateRange,
   getDefaultTimeZone,
 } from "../../client/layout";
@@ -39,6 +42,14 @@ export interface CalendarGridProps {
     event: MergedCalendarEvent,
     e: React.PointerEvent<HTMLButtonElement>
   ) => void;
+  canStartEventDrag?: (
+    event: MergedCalendarEvent,
+    timeGridSurface?: "timed" | "banner"
+  ) => EventDragStartCheckResult<EventDragBaseline>;
+  onEventDragRejected?: (message: string) => void;
+  onEventDragActiveChange?: (active: boolean) => void;
+  onEventDrop?: (payload: EventDragDropPayload<EventDragBaseline>) => void;
+  registerCancelEventDrag?: (cancelFn: (() => void) | null) => void;
   onSlotClick?: (slot: TimeSlotRange) => void;
   onSlotRangeSelect?: (slot: TimeSlotRange) => void;
   onDayOverflowClick?: (dateKey: string, events: readonly MergedCalendarEvent[]) => void;
@@ -77,6 +88,11 @@ export function CalendarGrid({
   onSelectEvent,
   onEventDoubleClick,
   onEventPointerDown,
+  canStartEventDrag,
+  onEventDragRejected,
+  onEventDragActiveChange,
+  onEventDrop,
+  registerCancelEventDrag,
   onSlotClick,
   onSlotRangeSelect,
   onDayOverflowClick,
@@ -134,6 +150,12 @@ export function CalendarGrid({
           focusedEventKey={focusedEventKey}
           onSelectEvent={onSelectEvent}
           onEventDoubleClick={onEventDoubleClick}
+          onEventPointerDown={onEventPointerDown}
+          canStartEventDrag={canStartEventDrag}
+          onEventDragRejected={onEventDragRejected}
+          onEventDragActiveChange={onEventDragActiveChange}
+          onEventDrop={onEventDrop}
+          registerCancelEventDrag={registerCancelEventDrag}
           onDayClick={onSlotClick}
           onDayOverflowClick={onDayOverflowClick}
           interactionMode={interactionMode}
@@ -153,6 +175,11 @@ export function CalendarGrid({
           onSelectEvent={onSelectEvent}
           onEventDoubleClick={onEventDoubleClick}
           onEventPointerDown={onEventPointerDown}
+          canStartEventDrag={canStartEventDrag}
+          onEventDragRejected={onEventDragRejected}
+          onEventDragActiveChange={onEventDragActiveChange}
+          onEventDrop={onEventDrop}
+          registerCancelEventDrag={registerCancelEventDrag}
           onSlotClick={onSlotClick}
           onSlotRangeSelect={onSlotRangeSelect}
           interactionMode={interactionMode}

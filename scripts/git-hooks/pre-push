@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+remote_name="${1:-}"
+remote_url="${2:-}"
+
+repo_root="$(git rev-parse --show-toplevel)"
+common_dir="$(git rev-parse --git-common-dir)"
+common_root="$(cd "$repo_root" && cd "$common_dir/.." && pwd)"
+cd "$repo_root"
+unset GIT_DIR GIT_WORK_TREE
+
+oss_remote="$(git config --get oss.publicRemote || echo "public")"
+oss_source_remote="$(git config --get oss.sourceRemote || echo "origin")"
+oss_branch="$(git config --get oss.publicBranch || echo "main")"
+oss_remote_url="$(git remote get-url "$oss_remote" 2>/dev/null || true)"
+
+# Read all ref updates upfront so child commands never consume loop stdin.
+ref_lines=()
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ -z "${local_ref:-}" && -z "${local_sha:-}" ]]; then
+    continue
+  fi
+  ref_lines+=("${local_ref} ${local_sha} ${remote_ref} ${remote_sha}")
+done
+
+if [[ ${#ref_lines[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+normalized_remote_url="${remote_url/github.com:/github.com/}"
+is_oss_target="false"
+if [[ "$remote_name" == "$oss_remote" ]]; then
+  is_oss_target="true"
+elif [[ -n "$oss_remote_url" && "$remote_url" == "$oss_remote_url" ]]; then
+  is_oss_target="true"
+elif [[ "$normalized_remote_url" == *"github.com/davegoldblatt/davecal" || "$normalized_remote_url" == *"github.com/davegoldblatt/davecal.git" ]]; then
+  is_oss_target="true"
+fi
+
+zero_sha="0000000000000000000000000000000000000000"
+
+# 1. Guard the public OSS remote against raw pushes carrying private git history.
+if [[ "$is_oss_target" == "true" ]]; then
+  forbidden="$(git config --get oss.forbiddenAncestor || true)"
+  if [[ -n "$forbidden" ]]; then
+    for line in "${ref_lines[@]}"; do
+      read -r local_ref local_sha remote_ref remote_sha <<<"$line"
+      if [[ "$local_sha" == "$zero_sha" ]]; then
+        continue
+      fi
+      if git merge-base --is-ancestor "$forbidden" "$local_sha" 2>/dev/null; then
+        echo "ERROR [pre-push]: Refusing to push $local_ref ($local_sha) to public remote ($remote_url) because it contains private git history ($forbidden)." >&2
+        echo "Run instead: npm run publish:oss -- -m \"<release summary>\"" >&2
+        exit 1
+      fi
+    done
+  fi
+  exit 0
+fi
+
+# 2. Automatically publish a clean, parent-isolated OSS snapshot whenever main is pushed to origin.
+if [[ "${DAVECAL_SKIP_AUTO_OSS_SYNC:-0}" == "1" ]]; then
+  exit 0
+fi
+
+if [[ "$remote_name" == "$oss_source_remote" && -n "$oss_remote_url" ]]; then
+  for line in "${ref_lines[@]}"; do
+    read -r local_ref local_sha remote_ref remote_sha <<<"$line"
+    if [[ "$remote_ref" != "refs/heads/${oss_branch}" || "$local_sha" == "$zero_sha" ]]; then
+      continue
+    fi
+    if [[ "$remote_sha" != "$zero_sha" ]] && ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+      echo "[pre-push] Skipping automatic OSS sync because push to ${remote_name}/${oss_branch} is not a fast-forward." >&2
+      continue
+    fi
+
+    echo "[pre-push] Auto-publishing clean OSS snapshot (${local_sha:0:7}) to ${oss_remote}/${oss_branch}..." >&2
+    if [[ -x "$repo_root/node_modules/.bin/tsx" ]]; then
+      "$repo_root/node_modules/.bin/tsx" "$repo_root/scripts/publish-oss.ts" \
+        --remote "$oss_remote" \
+        --branch "$oss_branch" \
+        --source-rev "$local_sha" \
+        --auto-message </dev/null
+    elif [[ -x "$common_root/node_modules/.bin/tsx" ]]; then
+      NODE_PATH="$common_root/node_modules" "$common_root/node_modules/.bin/tsx" "$repo_root/scripts/publish-oss.ts" \
+        --remote "$oss_remote" \
+        --branch "$oss_branch" \
+        --source-rev "$local_sha" \
+        --auto-message </dev/null
+    else
+      node --import tsx "$repo_root/scripts/publish-oss.ts" \
+        --remote "$oss_remote" \
+        --branch "$oss_branch" \
+        --source-rev "$local_sha" \
+        --auto-message </dev/null
+    fi
+  done
+fi

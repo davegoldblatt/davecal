@@ -484,8 +484,8 @@ test("API auth gate, create + Meet, replay vs outside edit vs removed guest/Meet
         body: JSON.stringify({
           accountId: work.account.id,
           title: "Team lunch",
-          startIso: "2026-12-18T20:00:00.000Z",
-          endIso: "2026-12-18T21:00:00.000Z",
+          startIso: "2026-12-18T20:15:00.000Z",
+          endIso: "2026-12-18T21:15:00.000Z",
           timeZone: "America/Los_Angeles",
           attendeeEmails: [],
           createMeetLink: false,
@@ -494,11 +494,19 @@ test("API auth gate, create + Meet, replay vs outside edit vs removed guest/Meet
     );
     assert.equal(retryRemovedGuestAndMeet.status, 200);
     const retryRemovedBody = (await retryRemovedGuestAndMeet.json()) as {
-      event: { title: string; attendees: unknown[]; conferenceUrl: string | null };
+      event: {
+        title: string;
+        startIso: string;
+        endIso: string;
+        attendees: unknown[];
+        conferenceUrl: string | null;
+      };
       replayed: boolean;
     };
     assert.equal(retryRemovedBody.replayed, true);
     assert.equal(retryRemovedBody.event.title, "Team lunch");
+    assert.equal(retryRemovedBody.event.startIso, "2026-12-18T20:15:00.000Z");
+    assert.equal(retryRemovedBody.event.endIso, "2026-12-18T21:15:00.000Z");
     assert.deepEqual(retryRemovedBody.event.attendees, []);
     assert.equal(retryRemovedBody.event.conferenceUrl, null);
 

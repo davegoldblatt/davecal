@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  decideNextReleaseTarget,
+  parseStrictSemver,
+} from "../scripts/resolve-release-target";
+import {
   smokeTestStandaloneServer,
   validateBundledOAuthInAppBundle,
   validateStandaloneDir,
@@ -293,4 +297,116 @@ test("validateBundledOAuthInAppBundle rejects malformed packaged JSON even when 
     else process.env.DAVECAL_BUNDLED_GOOGLE_CLIENT_SECRET = prevSecret;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("decideNextReleaseTarget auto-releases every main push with monotonic semver and wires release-dmg.yml to main pushes", () => {
+  const sha1 = "1111111111111111111111111111111111111111";
+  const sha2 = "2222222222222222222222222222222222222222";
+  const sha3 = "3333333333333333333333333333333333333333";
+  const completeAssets = ["davecal-arm64.dmg", "davecal-arm64.zip", "SHA256SUMS.txt"];
+
+  assert.deepEqual(parseStrictSemver("v0.4.0"), { major: 0, minor: 4, patch: 0 });
+  assert.equal(parseStrictSemver("0.4"), null);
+
+  // 1. Bumped package.json (0.4.0 > v0.3.0) uses v0.4.0 directly on push to main.
+  const firstAuto = decideNextReleaseTarget({
+    eventName: "push",
+    ref: "refs/heads/main",
+    headSha: sha1,
+    packageVersion: "0.4.0",
+    existingTags: [{ tag: "v0.3.0", commitSha: "0000000000000000000000000000000000000000" }],
+    existingReleases: [{ tag: "v0.3.0", draft: false, prerelease: false, assets: completeAssets }],
+  });
+  assert.deepEqual(firstAuto, {
+    shouldBuild: true,
+    shouldRelease: true,
+    version: "0.4.0",
+    tag: "v0.4.0",
+    createTagRef: true,
+    reason: "Auto-releasing main (1111111) as v0.4.0.",
+  });
+
+  // 2. Subsequent push to main without editing package.json auto-increments to v0.4.1, then v0.4.2.
+  const secondAuto = decideNextReleaseTarget({
+    eventName: "push",
+    ref: "refs/heads/main",
+    headSha: sha2,
+    packageVersion: "0.4.0",
+    existingTags: [{ tag: "v0.4.0", commitSha: sha1 }],
+    existingReleases: [{ tag: "v0.4.0", draft: false, prerelease: false, assets: completeAssets }],
+  });
+  assert.equal(secondAuto.shouldBuild, true);
+  assert.equal(secondAuto.shouldRelease, true);
+  assert.equal(secondAuto.version, "0.4.1");
+  assert.equal(secondAuto.tag, "v0.4.1");
+  assert.equal(secondAuto.createTagRef, true);
+
+  const thirdAuto = decideNextReleaseTarget({
+    eventName: "push",
+    ref: "refs/heads/main",
+    headSha: sha3,
+    packageVersion: "0.4.0",
+    existingTags: [
+      { tag: "v0.4.0", commitSha: sha1 },
+      { tag: "v0.4.1", commitSha: sha2 },
+    ],
+    existingReleases: [
+      { tag: "v0.4.0", draft: false, prerelease: false, assets: completeAssets },
+      { tag: "v0.4.1", draft: false, prerelease: false, assets: completeAssets },
+    ],
+  });
+  assert.equal(thirdAuto.version, "0.4.2");
+  assert.equal(thirdAuto.tag, "v0.4.2");
+
+  // 3. Re-running on a HEAD commit that already has a complete release is an idempotent no-op.
+  const alreadyDone = decideNextReleaseTarget({
+    eventName: "push",
+    ref: "refs/heads/main",
+    headSha: sha2,
+    packageVersion: "0.4.0",
+    existingTags: [{ tag: "v0.4.1", commitSha: sha2 }],
+    existingReleases: [{ tag: "v0.4.1", draft: false, prerelease: false, assets: completeAssets }],
+  });
+  assert.equal(alreadyDone.shouldBuild, false);
+  assert.equal(alreadyDone.shouldRelease, false);
+  assert.equal(alreadyDone.tag, "v0.4.1");
+
+  // 4. Explicit tag push enforces package.json match when unpublished.
+  assert.throws(
+    () =>
+      decideNextReleaseTarget({
+        eventName: "push",
+        ref: "refs/tags/v0.9.0",
+        headSha: sha3,
+        packageVersion: "0.4.0",
+        existingTags: [{ tag: "v0.9.0", commitSha: sha3 }],
+        existingReleases: [],
+      }),
+    /does not match package\.json version/,
+  );
+
+  // 5. Dry-run workflow_dispatch (publish_release=false) builds without releasing.
+  const dryDispatch = decideNextReleaseTarget({
+    eventName: "workflow_dispatch",
+    ref: "refs/heads/main",
+    headSha: sha3,
+    packageVersion: "0.4.0",
+    dispatchPublishRelease: false,
+    existingTags: [],
+    existingReleases: [],
+  });
+  assert.equal(dryDispatch.shouldBuild, true);
+  assert.equal(dryDispatch.shouldRelease, false);
+  assert.equal(dryDispatch.tag, null);
+
+  // 6. Verify .github/workflows/release-dmg.yml triggers automatically on main branch pushes and marks releases --latest.
+  const projectRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const workflowYaml = fs.readFileSync(
+    path.join(projectRoot, ".github", "workflows", "release-dmg.yml"),
+    "utf8",
+  );
+  assert.match(workflowYaml, /branches:\s*\n\s*-\s*main/);
+  assert.match(workflowYaml, /scripts\/resolve-release-target\.ts/);
+  assert.match(workflowYaml, /--require-bundled-oauth --version "\$RELEASE_VERSION"/);
+  assert.match(workflowYaml, /--latest/);
 });

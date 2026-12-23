@@ -1,19 +1,34 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MergedCalendarEvent, TimeSlotRange } from "../../types/calendar";
 import {
   ALL_DAY_COLLAPSE_THRESHOLD,
   type CalendarDayColumn,
   DEFAULT_HOUR_HEIGHT_PX,
   type DateHorizonRange,
+  type EventDragBaseline,
+  type EventDragDropPayload,
+  type EventDragStartCheckResult,
+  type TimedEventGrabContext,
+  type TrailingClickShield,
+  type VisibleTimelineMinuteRange,
   addMinutesToIso,
+  canDragMergedEventCard,
+  clampPointerYToVisibleTimeline,
   computeAllDayBannerLayout,
+  computeTimedEventGrabContext,
   computeTimedEventLayout,
+  createTrailingClickShield,
   formatCompactTime,
   getTimeZoneShortName,
   gridSlotToIso,
+  hasExceededDragThreshold,
+  hexToRgba,
   isoToWallClockMinutes,
+  normalizeHexColor,
+  resolveDayShiftEventDrop,
+  resolveTimedEventDrop,
 } from "../../client/layout";
 import { EventCard } from "./EventCard";
 
@@ -33,6 +48,14 @@ export interface TimeGridProps {
     event: MergedCalendarEvent,
     e: React.PointerEvent<HTMLButtonElement>
   ) => void;
+  canStartEventDrag?: (
+    event: MergedCalendarEvent,
+    timeGridSurface?: "timed" | "banner"
+  ) => EventDragStartCheckResult<EventDragBaseline>;
+  onEventDragRejected?: (message: string) => void;
+  onEventDragActiveChange?: (active: boolean) => void;
+  onEventDrop?: (payload: EventDragDropPayload<EventDragBaseline>) => void;
+  registerCancelEventDrag?: (cancelFn: (() => void) | null) => void;
   onSlotClick?: (slot: TimeSlotRange) => void;
   onSlotRangeSelect?: (slot: TimeSlotRange) => void;
   interactionMode?: "default" | "slots" | "disabled";
@@ -193,8 +216,76 @@ interface ActiveSlotDrag {
   moved: boolean;
 }
 
+type PendingTimeGridEventGesture = {
+  engaged: false;
+  kind: "timed" | "banner";
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  lastClientX: number;
+  lastClientY: number;
+  event: MergedCalendarEvent;
+  initialDateKey: string;
+  initialPointerMinute: number;
+  trackIndex: number;
+};
+
+type EngagedTimeGridEventGesture =
+  | {
+      engaged: true;
+      kind: "timed";
+      pointerId: number;
+      startClientX: number;
+      startClientY: number;
+      lastClientX: number;
+      lastClientY: number;
+      event: MergedCalendarEvent;
+      baseline: EventDragBaseline;
+      grab: TimedEventGrabContext;
+    }
+  | {
+      engaged: true;
+      kind: "banner";
+      pointerId: number;
+      startClientX: number;
+      startClientY: number;
+      lastClientX: number;
+      lastClientY: number;
+      event: MergedCalendarEvent;
+      baseline: EventDragBaseline;
+      timingEvent: MergedCalendarEvent;
+      grabDateKey: string;
+      trackIndex: number;
+    };
+
+type ActiveTimeGridEventGesture =
+  | PendingTimeGridEventGesture
+  | EngagedTimeGridEventGesture;
+
+type TimeGridEventDragPreview =
+  | {
+      kind: "timed";
+      sourceMergeKey: string;
+      hoverDateKey: string;
+      previewEvent: MergedCalendarEvent;
+      timeRangeLabel: string;
+    }
+  | {
+      kind: "banner";
+      sourceMergeKey: string;
+      trackIndex: number;
+      previewEvent: MergedCalendarEvent;
+      previewLabel: string;
+      targetStartDateKey: string;
+      targetEndDateKeyExclusive: string;
+    };
+
 const HOURS = Array.from({ length: 24 }, (_, hour) => hour);
 const BANNER_ROW_HEIGHT_PX = 26;
+const AUTO_SCROLL_EDGE_PX = 44;
+const AUTO_SCROLL_MAX_STEP_PX = 14;
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function formatHourLabel(hour: number): string {
   if (hour === 0) return "";
@@ -259,6 +350,11 @@ export function TimeGrid({
   onSelectEvent,
   onEventDoubleClick,
   onEventPointerDown,
+  canStartEventDrag,
+  onEventDragRejected,
+  onEventDragActiveChange,
+  onEventDrop,
+  registerCancelEventDrag,
   onSlotClick,
   onSlotRangeSelect,
   interactionMode = "default",
@@ -272,6 +368,7 @@ export function TimeGrid({
 }: TimeGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const columnsWrapperRef = useRef<HTMLDivElement>(null);
+  const allDayStripRef = useRef<HTMLDivElement>(null);
   const hasAutoScrolledToNowRef = useRef<boolean>(false);
   const hasAppliedFallbackScrollRef = useRef<boolean>(false);
   const hadNonZeroViewportRef = useRef<boolean>(false);
@@ -280,11 +377,30 @@ export function TimeGrid({
   const lastProgrammaticScrollTopRef = useRef<number | null>(null);
   const lastHandledRequestSeqRef = useRef<number>(0);
 
+  const eventGestureRef = useRef<ActiveTimeGridEventGesture | null>(null);
+  const isDraggingEventRef = useRef<boolean>(false);
+  const trailingClickShieldRef = useRef<TrailingClickShield | null>(null);
+  const detachWindowDragListenersRef = useRef<(() => void) | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const autoScrollVelocityRef = useRef<number>(0);
+  const savedBodyDragStyleRef = useRef<{ cursor: string; userSelect: string } | null>(
+    null
+  );
+  const refreshEngagedPreviewRef = useRef<() => void>(() => {});
+  const cancelEventDragRef = useRef<() => void>(() => {});
+
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
   const [liveNowMs, setLiveNowMs] = useState<number>(() =>
     nowIso ? Date.parse(nowIso) : Date.now()
   );
   const [activeDrag, setActiveDrag] = useState<ActiveSlotDrag | null>(null);
+  const [eventDragPreview, setEventDragPreview] =
+    useState<TimeGridEventDragPreview | null>(null);
+
+  const isEventDragging = eventDragPreview !== null;
+  const eventDragEnabled = Boolean(
+    interactionMode === "default" && canStartEventDrag && onEventDrop
+  );
 
   const isAllDayExpanded = controlledAllDayExpanded ?? uncontrolledExpanded;
   const totalGridHeightPx = 24 * hourHeightPx;
@@ -430,6 +546,8 @@ export function TimeGrid({
 
       if (
         activeDrag === null &&
+        !isEventDragging &&
+        !isDraggingEventRef.current &&
         (!userHasManuallyScrolledRef.current || wasCurrentTimeInViewRef.current)
       ) {
         const inView = isCurrentTimeLineInView({
@@ -467,6 +585,7 @@ export function TimeGrid({
     currentTimeTopPx,
     fallbackStickyHeaderPx,
     hourHeightPx,
+    isEventDragging,
     scrollToHour,
     totalGridHeightPx,
   ]);
@@ -478,7 +597,7 @@ export function TimeGrid({
     if (!el || typeof ResizeObserver === "undefined") return;
 
     const observer = new ResizeObserver(() => {
-      if (el.clientHeight <= 0) return;
+      if (el.clientHeight <= 0 || isDraggingEventRef.current) return;
       const ctx = latestScrollContextRef.current;
       if (ctx.scrollToHour !== undefined || ctx.currentTimeTopPx === null) return;
 
@@ -534,6 +653,7 @@ export function TimeGrid({
   // Respond to explicit Today / app-open / tab-visible / window-focus scroll requests,
   // refreshing `liveNowMs` immediately so background-throttled timers never use a stale clock.
   useEffect(() => {
+    if (isEventDragging || isDraggingEventRef.current) return;
     if (!scrollCurrentTimeRequest || scrollToHour !== undefined) return;
     if (scrollCurrentTimeRequest.seq === lastHandledRequestSeqRef.current) return;
     lastHandledRequestSeqRef.current = scrollCurrentTimeRequest.seq;
@@ -585,12 +705,345 @@ export function TimeGrid({
   }, [
     fallbackStickyHeaderPx,
     hourHeightPx,
+    isEventDragging,
     nowIso,
     range,
     scrollCurrentTimeRequest,
     scrollToHour,
     totalGridHeightPx,
   ]);
+
+  const getTrailingClickShield = (): TrailingClickShield => {
+    if (!trailingClickShieldRef.current) {
+      trailingClickShieldRef.current = createTrailingClickShield();
+    }
+    return trailingClickShieldRef.current;
+  };
+
+  const setGlobalDragCursor = (active: boolean) => {
+    if (typeof document === "undefined") return;
+    if (active) {
+      if (!savedBodyDragStyleRef.current) {
+        savedBodyDragStyleRef.current = {
+          cursor: document.body.style.cursor,
+          userSelect: document.body.style.userSelect,
+        };
+      }
+      document.body.style.cursor = "grabbing";
+      document.body.style.userSelect = "none";
+    } else if (savedBodyDragStyleRef.current) {
+      document.body.style.cursor = savedBodyDragStyleRef.current.cursor;
+      document.body.style.userSelect = savedBodyDragStyleRef.current.userSelect;
+      savedBodyDragStyleRef.current = null;
+    }
+  };
+
+  const stopAutoScrollLoop = () => {
+    autoScrollVelocityRef.current = 0;
+    if (
+      autoScrollRafRef.current !== null &&
+      typeof window !== "undefined" &&
+      typeof window.cancelAnimationFrame === "function"
+    ) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  };
+
+  const latestDragCallbacksRef = useRef({
+    range,
+    hourHeightPx,
+    totalGridHeightPx,
+    fallbackStickyHeaderPx,
+    slotStepMinutes,
+    currentTimeTopPx,
+    canStartEventDrag,
+    onEventDragRejected,
+    onEventDragActiveChange,
+    onEventDrop,
+  });
+  latestDragCallbacksRef.current = {
+    range,
+    hourHeightPx,
+    totalGridHeightPx,
+    fallbackStickyHeaderPx,
+    slotStepMinutes,
+    currentTimeTopPx,
+    canStartEventDrag,
+    onEventDragRejected,
+    onEventDragActiveChange,
+    onEventDrop,
+  };
+
+  const resolveTimedPointerPosition = (
+    clientX: number,
+    clientY: number
+  ): {
+    dateKey: string;
+    pointerMinute: number;
+    visibleMinuteRange?: VisibleTimelineMinuteRange;
+  } | null => {
+    const columnsEl = columnsWrapperRef.current;
+    const ctx = latestDragCallbacksRef.current;
+    if (!columnsEl || ctx.range.days.length === 0) return null;
+
+    const colsRect = columnsEl.getBoundingClientRect();
+    const dayCount = ctx.range.days.length;
+    const rawCol = Math.floor(
+      ((clientX - colsRect.left) / Math.max(1, colsRect.width)) * dayCount
+    );
+    const colIndex = Math.max(0, Math.min(dayCount - 1, rawCol));
+
+    let effectiveY = clientY;
+    let visibleMinuteRange: VisibleTimelineMinuteRange | undefined;
+    const scrollEl = scrollContainerRef.current;
+    if (scrollEl) {
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const stickyPx = measureStickyHeaderHeightPx(
+        scrollEl,
+        columnsEl,
+        ctx.fallbackStickyHeaderPx
+      );
+      effectiveY = clampPointerYToVisibleTimeline({
+        clientY,
+        scrollRectTop: scrollRect.top,
+        scrollRectBottom: scrollRect.bottom,
+        stickyHeaderHeightPx: stickyPx,
+      });
+      if (scrollRect.height > 0) {
+        const visibleTopY = scrollRect.top + Math.max(0, stickyPx);
+        const visibleBottomY = Math.max(visibleTopY, scrollRect.bottom);
+        const minVisibleOffsetPx = Math.max(
+          0,
+          Math.min(ctx.totalGridHeightPx, visibleTopY - colsRect.top)
+        );
+        const maxVisibleOffsetPx = Math.max(
+          minVisibleOffsetPx,
+          Math.min(ctx.totalGridHeightPx, visibleBottomY - colsRect.top)
+        );
+        visibleMinuteRange = {
+          minVisibleMinute: (minVisibleOffsetPx / Math.max(1, ctx.hourHeightPx)) * 60,
+          maxVisibleMinute: (maxVisibleOffsetPx / Math.max(1, ctx.hourHeightPx)) * 60,
+        };
+      }
+    }
+
+    const offsetY = Math.max(
+      0,
+      Math.min(ctx.totalGridHeightPx - 0.01, effectiveY - colsRect.top)
+    );
+    const pointerMinute = (offsetY / Math.max(1, ctx.hourHeightPx)) * 60;
+    return {
+      dateKey: ctx.range.days[colIndex].dateKey,
+      pointerMinute,
+      visibleMinuteRange,
+    };
+  };
+
+  const resolveBannerPointerDateKey = (clientX: number): string | null => {
+    const ctx = latestDragCallbacksRef.current;
+    if (ctx.range.days.length === 0) return null;
+    const stripEl = allDayStripRef.current ?? columnsWrapperRef.current;
+    if (!stripEl) return ctx.range.days[0].dateKey;
+    const rect = stripEl.getBoundingClientRect();
+    const dayCount = ctx.range.days.length;
+    const rawCol = Math.floor(
+      ((clientX - rect.left) / Math.max(1, rect.width)) * dayCount
+    );
+    const colIndex = Math.max(0, Math.min(dayCount - 1, rawCol));
+    return ctx.range.days[colIndex].dateKey;
+  };
+
+  refreshEngagedPreviewRef.current = () => {
+    const gesture = eventGestureRef.current;
+    if (!gesture || !gesture.engaged) return;
+    const ctx = latestDragCallbacksRef.current;
+
+    if (gesture.kind === "timed") {
+      const pos = resolveTimedPointerPosition(
+        gesture.lastClientX,
+        gesture.lastClientY
+      );
+      if (!pos) return;
+      const drop = resolveTimedEventDrop({
+        grab: gesture.grab,
+        hoverDateKey: pos.dateKey,
+        hoverPointerMinute: pos.pointerMinute,
+        slotStepMinutes: ctx.slotStepMinutes,
+        timeZone: ctx.range.timeZone,
+        visibleMinuteRange: pos.visibleMinuteRange,
+      });
+      setEventDragPreview({
+        kind: "timed",
+        sourceMergeKey: gesture.event.mergeKey,
+        hoverDateKey: drop.targetDateKey,
+        previewEvent: drop.previewEvent,
+        timeRangeLabel: drop.timeRangeLabel,
+      });
+      return;
+    }
+
+    const hoverDateKey = resolveBannerPointerDateKey(gesture.lastClientX);
+    if (!hoverDateKey) return;
+    const drop = resolveDayShiftEventDrop({
+      event: gesture.timingEvent,
+      grabDateKey: gesture.grabDateKey,
+      hoverDateKey,
+      timeZone: ctx.range.timeZone,
+    });
+    if (!drop) return;
+    setEventDragPreview({
+      kind: "banner",
+      sourceMergeKey: gesture.event.mergeKey,
+      trackIndex: gesture.trackIndex,
+      previewEvent: drop.previewEvent,
+      previewLabel: drop.previewLabel,
+      targetStartDateKey: drop.targetStartDateKey,
+      targetEndDateKeyExclusive: drop.targetEndDateKeyExclusive,
+    });
+  };
+
+  const updateTimedAutoScroll = (rawClientY: number) => {
+    const scrollEl = scrollContainerRef.current;
+    const columnsEl = columnsWrapperRef.current;
+    const ctx = latestDragCallbacksRef.current;
+    if (!scrollEl || typeof window === "undefined") {
+      stopAutoScrollLoop();
+      return;
+    }
+
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const stickyPx = measureStickyHeaderHeightPx(
+      scrollEl,
+      columnsEl,
+      ctx.fallbackStickyHeaderPx
+    );
+    const visibleTop = scrollRect.top + stickyPx;
+    const visibleBottom = scrollRect.bottom;
+    const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+
+    let velocity = 0;
+    if (rawClientY < visibleTop + AUTO_SCROLL_EDGE_PX && scrollEl.scrollTop > 0) {
+      const ratio = Math.min(
+        1,
+        Math.max(0, (visibleTop + AUTO_SCROLL_EDGE_PX - rawClientY) / AUTO_SCROLL_EDGE_PX)
+      );
+      velocity = -Math.max(2, Math.round(ratio * AUTO_SCROLL_MAX_STEP_PX));
+    } else if (
+      rawClientY > visibleBottom - AUTO_SCROLL_EDGE_PX &&
+      scrollEl.scrollTop < maxScrollTop
+    ) {
+      const ratio = Math.min(
+        1,
+        Math.max(
+          0,
+          (rawClientY - (visibleBottom - AUTO_SCROLL_EDGE_PX)) / AUTO_SCROLL_EDGE_PX
+        )
+      );
+      velocity = Math.max(2, Math.round(ratio * AUTO_SCROLL_MAX_STEP_PX));
+    }
+
+    autoScrollVelocityRef.current = velocity;
+    if (velocity === 0) {
+      stopAutoScrollLoop();
+      return;
+    }
+
+    if (
+      autoScrollRafRef.current === null &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      const stepFrame = () => {
+        autoScrollRafRef.current = null;
+        const active = eventGestureRef.current;
+        const container = scrollContainerRef.current;
+        const vel = autoScrollVelocityRef.current;
+        if (
+          !active ||
+          !active.engaged ||
+          active.kind !== "timed" ||
+          !container ||
+          vel === 0
+        ) {
+          stopAutoScrollLoop();
+          return;
+        }
+
+        const prevTop = container.scrollTop;
+        const limitTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        const nextTop = Math.max(0, Math.min(limitTop, prevTop + vel));
+        if (nextTop !== prevTop) {
+          container.scrollTop = nextTop;
+          userHasManuallyScrolledRef.current = true;
+          const liveCtx = latestDragCallbacksRef.current;
+          if (liveCtx.currentTimeTopPx !== null && container.clientHeight > 0) {
+            const headerPx = measureStickyHeaderHeightPx(
+              container,
+              columnsWrapperRef.current,
+              liveCtx.fallbackStickyHeaderPx
+            );
+            wasCurrentTimeInViewRef.current = isCurrentTimeLineInView({
+              currentTimeTopPx: liveCtx.currentTimeTopPx,
+              scrollTopPx: container.scrollTop,
+              hourHeightPx: liveCtx.hourHeightPx,
+              totalGridHeightPx: liveCtx.totalGridHeightPx,
+              clientHeightPx: container.clientHeight,
+              stickyHeaderHeightPx: headerPx,
+            });
+          }
+          refreshEngagedPreviewRef.current();
+          if (
+            (vel < 0 && container.scrollTop > 0) ||
+            (vel > 0 && container.scrollTop < limitTop)
+          ) {
+            autoScrollRafRef.current = window.requestAnimationFrame(stepFrame);
+          }
+        }
+      };
+      autoScrollRafRef.current = window.requestAnimationFrame(stepFrame);
+    }
+  };
+
+  cancelEventDragRef.current = () => {
+    const existing = eventGestureRef.current;
+    const wasEngaged = Boolean(existing?.engaged || isDraggingEventRef.current);
+    eventGestureRef.current = null;
+    isDraggingEventRef.current = false;
+    stopAutoScrollLoop();
+    detachWindowDragListenersRef.current?.();
+    detachWindowDragListenersRef.current = null;
+    setGlobalDragCursor(false);
+    setEventDragPreview(null);
+    if (wasEngaged) {
+      latestDragCallbacksRef.current.onEventDragActiveChange?.(false);
+    }
+  };
+
+  useEffect(() => {
+    registerCancelEventDrag?.(() => cancelEventDragRef.current());
+    return () => {
+      registerCancelEventDrag?.(null);
+    };
+  }, [registerCancelEventDrag]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (interactionMode !== "default") {
+      cancelEventDragRef.current();
+    }
+  }, [interactionMode]);
+
+  // Cancel any in-progress gesture synchronously during DOM commit if the visible horizon or timezone changes mid-drag.
+  useIsomorphicLayoutEffect(() => {
+    cancelEventDragRef.current();
+  }, [range.mode, range.rangeStartKey, range.rangeEndKey, range.timeZone]);
+
+  useEffect(() => {
+    return () => {
+      cancelEventDragRef.current();
+      trailingClickShieldRef.current?.dispose();
+      trailingClickShieldRef.current = null;
+    };
+  }, []);
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
@@ -616,7 +1069,262 @@ export function TimeGrid({
         stickyHeaderHeightPx: stickyHeaderPx,
       });
     }
+
+    if (eventGestureRef.current?.engaged && eventGestureRef.current.kind === "timed") {
+      refreshEngagedPreviewRef.current();
+    }
   };
+
+  const beginTimeGridEventGesture = (
+    kind: "timed" | "banner",
+    event: MergedCalendarEvent,
+    e: React.PointerEvent<HTMLButtonElement>,
+    options: { initialDateKey: string; trackIndex?: number }
+  ) => {
+    onEventPointerDown?.(event, e);
+    if (
+      interactionMode !== "default" ||
+      e.button !== 0 ||
+      !canStartEventDrag ||
+      !onEventDrop ||
+      eventGestureRef.current !== null ||
+      activeDrag !== null ||
+      typeof window === "undefined"
+    ) {
+      return;
+    }
+
+    const initialPos =
+      kind === "timed"
+        ? resolveTimedPointerPosition(e.clientX, e.clientY)
+        : null;
+    const initialDateKey = initialPos?.dateKey ?? options.initialDateKey;
+    const initialPointerMinute = initialPos?.pointerMinute ?? 0;
+
+    eventGestureRef.current = {
+      engaged: false,
+      kind,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
+      event,
+      initialDateKey,
+      initialPointerMinute,
+      trackIndex: options.trackIndex ?? 0,
+    };
+
+    const handleWindowPointerMove = (ev: PointerEvent) => {
+      const current = eventGestureRef.current;
+      if (!current || ev.pointerId !== current.pointerId) return;
+      current.lastClientX = ev.clientX;
+      current.lastClientY = ev.clientY;
+
+      const ctx = latestDragCallbacksRef.current;
+      if (!current.engaged) {
+        if (
+          !hasExceededDragThreshold(
+            current.startClientX,
+            current.startClientY,
+            ev.clientX,
+            ev.clientY
+          )
+        ) {
+          return;
+        }
+
+        // Arm capture-phase click/dblclick suppression immediately through pointer release.
+        getTrailingClickShield().armForPointer(current.pointerId);
+        try {
+          window.getSelection?.()?.removeAllRanges?.();
+        } catch {
+          // Ignore selection cleanup failures in headless environments.
+        }
+
+        const check = ctx.canStartEventDrag?.(current.event, current.kind);
+        if (!check || !check.ok) {
+          eventGestureRef.current = null;
+          detachWindowListeners();
+          if (check && !check.silent && check.message) {
+            ctx.onEventDragRejected?.(check.message);
+          }
+          return;
+        }
+
+        const timingEvent: MergedCalendarEvent = {
+          ...current.event,
+          startIso: check.baseline.startIso,
+          endIso: check.baseline.endIso,
+          isAllDay: check.baseline.isAllDay,
+        };
+
+        if (current.kind === "timed") {
+          const grab = computeTimedEventGrabContext({
+            event: timingEvent,
+            grabDateKey: current.initialDateKey,
+            grabPointerMinute: current.initialPointerMinute,
+            timeZone: ctx.range.timeZone,
+          });
+          if (!grab) {
+            eventGestureRef.current = null;
+            detachWindowListeners();
+            return;
+          }
+          eventGestureRef.current = {
+            engaged: true,
+            kind: "timed",
+            pointerId: current.pointerId,
+            startClientX: current.startClientX,
+            startClientY: current.startClientY,
+            lastClientX: ev.clientX,
+            lastClientY: ev.clientY,
+            event: current.event,
+            baseline: check.baseline,
+            grab,
+          };
+        } else {
+          eventGestureRef.current = {
+            engaged: true,
+            kind: "banner",
+            pointerId: current.pointerId,
+            startClientX: current.startClientX,
+            startClientY: current.startClientY,
+            lastClientX: ev.clientX,
+            lastClientY: ev.clientY,
+            event: current.event,
+            baseline: check.baseline,
+            timingEvent,
+            grabDateKey: current.initialDateKey,
+            trackIndex: current.trackIndex,
+          };
+        }
+
+        isDraggingEventRef.current = true;
+        setGlobalDragCursor(true);
+        ctx.onEventDragActiveChange?.(true);
+      }
+
+      refreshEngagedPreviewRef.current();
+      if (eventGestureRef.current?.engaged && eventGestureRef.current.kind === "timed") {
+        updateTimedAutoScroll(ev.clientY);
+      }
+    };
+
+    const handleWindowPointerUp = (ev: PointerEvent) => {
+      const current = eventGestureRef.current;
+      if (!current || ev.pointerId !== current.pointerId) return;
+
+      eventGestureRef.current = null;
+      stopAutoScrollLoop();
+      detachWindowListeners();
+      setGlobalDragCursor(false);
+
+      if (!current.engaged) {
+        return;
+      }
+
+      getTrailingClickShield().markPointerReleased(ev.pointerId);
+      isDraggingEventRef.current = false;
+      setEventDragPreview(null);
+      const ctx = latestDragCallbacksRef.current;
+      ctx.onEventDragActiveChange?.(false);
+
+      // Recompute final destination freshly against the latest scroll position and DOM rects.
+      if (current.kind === "timed") {
+        const finalPos = resolveTimedPointerPosition(ev.clientX, ev.clientY);
+        if (!finalPos) return;
+        const drop = resolveTimedEventDrop({
+          grab: current.grab,
+          hoverDateKey: finalPos.dateKey,
+          hoverPointerMinute: finalPos.pointerMinute,
+          slotStepMinutes: ctx.slotStepMinutes,
+          timeZone: ctx.range.timeZone,
+          visibleMinuteRange: finalPos.visibleMinuteRange,
+        });
+        if (drop.changed) {
+          ctx.onEventDrop?.({
+            event: current.event,
+            baseline: current.baseline,
+            nextStartIso: drop.nextStartIso,
+            nextEndIso: drop.nextEndIso,
+          });
+        }
+        return;
+      }
+
+      const finalHoverDateKey = resolveBannerPointerDateKey(ev.clientX);
+      if (!finalHoverDateKey) return;
+      const drop = resolveDayShiftEventDrop({
+        event: current.timingEvent,
+        grabDateKey: current.grabDateKey,
+        hoverDateKey: finalHoverDateKey,
+        timeZone: ctx.range.timeZone,
+      });
+      if (drop?.changed) {
+        ctx.onEventDrop?.({
+          event: current.event,
+          baseline: current.baseline,
+          nextStartIso: drop.nextStartIso,
+          nextEndIso: drop.nextEndIso,
+        });
+      }
+    };
+
+    const handleWindowCancelOrBlur = (ev?: Event) => {
+      const current = eventGestureRef.current;
+      if (!current) return;
+      if (
+        ev &&
+        "pointerId" in ev &&
+        typeof (ev as PointerEvent).pointerId === "number" &&
+        (ev as PointerEvent).pointerId !== current.pointerId
+      ) {
+        return;
+      }
+      cancelEventDragRef.current();
+    };
+
+    function detachWindowListeners() {
+      window.removeEventListener("pointermove", handleWindowPointerMove, true);
+      window.removeEventListener("pointerup", handleWindowPointerUp, true);
+      window.removeEventListener("pointercancel", handleWindowCancelOrBlur, true);
+      window.removeEventListener("blur", handleWindowCancelOrBlur);
+      if (detachWindowDragListenersRef.current === detachWindowListeners) {
+        detachWindowDragListenersRef.current = null;
+      }
+    }
+
+    detachWindowDragListenersRef.current = detachWindowListeners;
+    window.addEventListener("pointermove", handleWindowPointerMove, true);
+    window.addEventListener("pointerup", handleWindowPointerUp, true);
+    window.addEventListener("pointercancel", handleWindowCancelOrBlur, true);
+    window.addEventListener("blur", handleWindowCancelOrBlur);
+  };
+
+  const timedPreviewSlicesByDay = useMemo(() => {
+    if (!eventDragPreview || eventDragPreview.kind !== "timed") {
+      return null;
+    }
+    return range.days.map((day, idx) =>
+      computeTimedEventLayout([eventDragPreview.previewEvent], day, idx, {
+        hourHeightPx,
+        timeZone: range.timeZone,
+      })
+    );
+  }, [eventDragPreview, hourHeightPx, range.days, range.timeZone]);
+
+  const bannerPreviewItem = useMemo(() => {
+    if (!eventDragPreview || eventDragPreview.kind !== "banner") {
+      return null;
+    }
+    const layout = computeAllDayBannerLayout(
+      [eventDragPreview.previewEvent],
+      range.days,
+      range.timeZone
+    );
+    return layout.items[0] ?? null;
+  }, [eventDragPreview, range.days, range.timeZone]);
 
   const primaryTzLabel = getTimeZoneShortName(range.timeZone, range.rangeStartMs);
   const referenceDateKey = range.days[0]?.dateKey ?? range.anchorDateKey;
@@ -852,6 +1560,7 @@ export function TimeGrid({
 
           {bannerLayout.trackCount > 0 ? (
             <div
+              ref={allDayStripRef}
               className="relative min-w-0 overflow-hidden border-t border-white/10 bg-[#0b0d12]/80"
               style={{ height: `${bannerStripHeightPx}px` }}
               data-allday-strip="true"
@@ -860,15 +1569,31 @@ export function TimeGrid({
                 className="pointer-events-none absolute inset-0 grid"
                 style={{ gridTemplateColumns: `repeat(${range.days.length}, minmax(0, 1fr))` }}
               >
-                {range.days.map((day) => (
-                  <div key={day.dateKey} className="border-l border-white/5 first:border-l-0" />
-                ))}
+                {range.days.map((day) => {
+                  const isBannerDropDay =
+                    eventDragPreview?.kind === "banner" &&
+                    day.dateKey >= eventDragPreview.targetStartDateKey &&
+                    day.dateKey < eventDragPreview.targetEndDateKeyExclusive;
+                  return (
+                    <div
+                      key={day.dateKey}
+                      data-allday-drop-highlight={isBannerDropDay ? "true" : undefined}
+                      className={`border-l border-white/5 first:border-l-0 ${
+                        isBannerDropDay ? "bg-blue-500/15" : ""
+                      }`}
+                    />
+                  );
+                })}
               </div>
 
               {visibleBanners.map((banner) => {
                 const leftPct = (banner.startCol / range.days.length) * 100;
                 const widthPct = (banner.spanCols / range.days.length) * 100;
                 const topPx = 4 + banner.trackIndex * BANNER_ROW_HEIGHT_PX;
+                const isBannerDraggable =
+                  eventDragEnabled && canDragMergedEventCard(banner.event);
+                const isDraggingSource =
+                  eventDragPreview?.sourceMergeKey === banner.event.mergeKey;
                 return (
                   <div
                     key={banner.bannerKey}
@@ -885,6 +1610,8 @@ export function TimeGrid({
                       variant="banner"
                       continuesBefore={banner.continuesBefore}
                       continuesAfter={banner.continuesAfter}
+                      isDraggable={isBannerDraggable}
+                      isDraggingSource={isDraggingSource}
                       isSelected={selectedEventKey === banner.event.mergeKey}
                       isFocused={focusedEventKey === banner.event.mergeKey}
                       onClick={interactionMode === "default" ? onSelectEvent : undefined}
@@ -892,12 +1619,67 @@ export function TimeGrid({
                         interactionMode === "default" ? onEventDoubleClick : undefined
                       }
                       onPointerDown={
-                        interactionMode === "default" ? onEventPointerDown : undefined
+                        interactionMode === "default"
+                          ? (ev, pointerEv) => {
+                              const grabDateKey =
+                                resolveBannerPointerDateKey(pointerEv.clientX) ??
+                                range.days[banner.startCol]?.dateKey ??
+                                range.anchorDateKey;
+                              beginTimeGridEventGesture("banner", ev, pointerEv, {
+                                initialDateKey: grabDateKey,
+                                trackIndex: banner.trackIndex,
+                              });
+                            }
+                          : undefined
                       }
                     />
                   </div>
                 );
               })}
+
+              {eventDragPreview?.kind === "banner" && bannerPreviewItem ? (
+                <div
+                  data-event-drag-preview="true"
+                  data-preview-label={eventDragPreview.previewLabel}
+                  className="pointer-events-none z-40"
+                  style={{
+                    position: "absolute",
+                    top: `${
+                      4 +
+                      Math.min(
+                        eventDragPreview.trackIndex,
+                        Math.max(0, visibleTrackLimit - 1)
+                      ) *
+                        BANNER_ROW_HEIGHT_PX
+                    }px`,
+                    left: `calc(${(bannerPreviewItem.startCol / range.days.length) * 100}% + 2px)`,
+                    width: `calc(${(bannerPreviewItem.spanCols / range.days.length) * 100}% - 4px)`,
+                  }}
+                >
+                  <div
+                    style={{
+                      backgroundColor: hexToRgba(
+                        normalizeHexColor(bannerPreviewItem.event.primaryColorHex),
+                        0.36
+                      ),
+                      borderColor: normalizeHexColor(
+                        bannerPreviewItem.event.primaryColorHex
+                      ),
+                      borderLeftWidth: "3px",
+                    }}
+                    className="flex h-[22px] w-full items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-1.5 text-[11px] font-semibold text-white shadow-2xl shadow-black/80 ring-2 ring-white/90"
+                  >
+                    <span className="truncate">
+                      {bannerPreviewItem.continuesBefore ? "◀ " : ""}
+                      {bannerPreviewItem.event.title || "(No title)"}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-white/90">
+                      {eventDragPreview.previewLabel}
+                      {bannerPreviewItem.continuesAfter ? " ▶" : ""}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
 
               {bannerLayout.trackCount > ALL_DAY_COLLAPSE_THRESHOLD ? (
                 <button
@@ -967,6 +1749,10 @@ export function TimeGrid({
           {/* Day Columns */}
           {range.days.map((day, dayIndex) => {
             const items = timedLayoutsByDay[dayIndex] ?? [];
+            const previewSlices = timedPreviewSlicesByDay?.[dayIndex] ?? [];
+            const isTimedDropColumn =
+              eventDragPreview?.kind === "timed" &&
+              eventDragPreview.hoverDateKey === day.dateKey;
             const isDraggingThisDay = activeDrag?.dayIndex === dayIndex;
             const dragStartMin = isDraggingThisDay
               ? Math.min(activeDrag.anchorMinute, activeDrag.currentMinute)
@@ -979,12 +1765,17 @@ export function TimeGrid({
               <div
                 key={day.dateKey}
                 data-day-column={day.dateKey}
+                data-timed-drop-highlight={isTimedDropColumn ? "true" : undefined}
                 onPointerDown={(e) => handleColumnPointerDown(dayIndex, day.dateKey, e)}
                 onPointerMove={handleColumnPointerMove}
                 onPointerUp={handleColumnPointerUp}
                 onPointerCancel={handleColumnPointerCancel}
                 className={`relative border-l border-white/[0.07] first:border-l-0 ${
-                  day.isToday ? "bg-blue-500/[0.025]" : ""
+                  isTimedDropColumn
+                    ? "bg-blue-500/[0.06]"
+                    : day.isToday
+                      ? "bg-blue-500/[0.025]"
+                      : ""
                 }`}
               >
                 {isDraggingThisDay ? (
@@ -1003,32 +1794,87 @@ export function TimeGrid({
                   </div>
                 ) : null}
 
-                {items.map((item) => (
-                  <EventCard
-                    key={item.sliceKey}
-                    event={item.event}
-                    timeZone={range.timeZone}
-                    variant="timed"
-                    heightPx={item.heightPx}
-                    continuesBefore={item.continuesBefore}
-                    continuesAfter={item.continuesAfter}
-                    isSelected={selectedEventKey === item.event.mergeKey}
-                    isFocused={focusedEventKey === item.event.mergeKey}
-                    onClick={interactionMode === "default" ? onSelectEvent : undefined}
-                    onDoubleClick={
-                      interactionMode === "default" ? onEventDoubleClick : undefined
-                    }
-                    onPointerDown={
-                      interactionMode === "default" ? onEventPointerDown : undefined
-                    }
-                    style={{
-                      top: `${item.topPx}px`,
-                      height: `${item.heightPx}px`,
-                      left: `calc(${item.leftPct}% + 2px)`,
-                      width: `calc(${item.widthPct}% - 4px)`,
-                    }}
-                  />
-                ))}
+                {items.map((item) => {
+                  const isTimedDraggable =
+                    eventDragEnabled && canDragMergedEventCard(item.event);
+                  const isDraggingSource =
+                    eventDragPreview?.sourceMergeKey === item.event.mergeKey;
+                  return (
+                    <EventCard
+                      key={item.sliceKey}
+                      event={item.event}
+                      timeZone={range.timeZone}
+                      variant="timed"
+                      heightPx={item.heightPx}
+                      continuesBefore={item.continuesBefore}
+                      continuesAfter={item.continuesAfter}
+                      isDraggable={isTimedDraggable}
+                      isDraggingSource={isDraggingSource}
+                      isSelected={selectedEventKey === item.event.mergeKey}
+                      isFocused={focusedEventKey === item.event.mergeKey}
+                      onClick={interactionMode === "default" ? onSelectEvent : undefined}
+                      onDoubleClick={
+                        interactionMode === "default" ? onEventDoubleClick : undefined
+                      }
+                      onPointerDown={
+                        interactionMode === "default"
+                          ? (ev, pointerEv) =>
+                              beginTimeGridEventGesture("timed", ev, pointerEv, {
+                                initialDateKey: day.dateKey,
+                              })
+                          : undefined
+                      }
+                      style={{
+                        top: `${item.topPx}px`,
+                        height: `${item.heightPx}px`,
+                        left: `calc(${item.leftPct}% + 2px)`,
+                        width: `calc(${item.widthPct}% - 4px)`,
+                      }}
+                    />
+                  );
+                })}
+
+                {eventDragPreview?.kind === "timed"
+                  ? previewSlices.map((previewSlice) => {
+                      const primaryHex = normalizeHexColor(
+                        previewSlice.event.primaryColorHex
+                      );
+                      const isCompactPreview = previewSlice.heightPx < 36;
+                      return (
+                        <div
+                          key={`drag-preview-${previewSlice.sliceKey}`}
+                          data-event-drag-preview="true"
+                          data-preview-time-range={eventDragPreview.timeRangeLabel}
+                          style={{
+                            top: `${previewSlice.topPx}px`,
+                            height: `${previewSlice.heightPx}px`,
+                            left: "2px",
+                            right: "2px",
+                            backgroundColor: hexToRgba(primaryHex, 0.36),
+                            borderColor: primaryHex,
+                            borderLeftWidth: "3px",
+                          }}
+                          className="pointer-events-none absolute z-40 flex flex-col justify-start overflow-hidden rounded-[5px] border px-1.5 py-0.5 text-left text-white shadow-2xl shadow-black/80 ring-2 ring-white/90"
+                        >
+                          <div className="flex w-full min-w-0 items-center justify-between gap-1">
+                            <span className="truncate text-[11px] font-semibold leading-tight">
+                              {previewSlice.event.title || "(No title)"}
+                            </span>
+                            {isCompactPreview ? (
+                              <span className="shrink-0 font-mono text-[10px] font-semibold text-white/95">
+                                {eventDragPreview.timeRangeLabel}
+                              </span>
+                            ) : null}
+                          </div>
+                          {!isCompactPreview ? (
+                            <span className="mt-0.5 truncate font-mono text-[10px] font-semibold leading-tight text-white/95">
+                              {eventDragPreview.timeRangeLabel}
+                            </span>
+                          ) : null}
+                        </div>
+                      );
+                    })
+                  : null}
 
                 {renderDayOverlay ? renderDayOverlay(day, hourHeightPx) : null}
               </div>

@@ -255,6 +255,7 @@ export class CalendarCacheStore {
   private confirmedVersion = 0;
   private syncGeneration = 0;
   private resetEpoch = 0;
+  private verifiedAccountSyncSeq = new Map<string, number>();
   private nextOpSeq = 1;
   private initPromise: Promise<void> | null = null;
   private syncChain: Promise<unknown> = Promise.resolve();
@@ -302,6 +303,9 @@ export class CalendarCacheStore {
   getSyncGeneration = (): number => this.syncGeneration;
 
   getResetEpoch = (): number => this.resetEpoch;
+
+  getVerifiedAccountSyncSeq = (accountId: string): number =>
+    this.verifiedAccountSyncSeq.get(accountId) ?? 0;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -693,6 +697,7 @@ export class CalendarCacheStore {
     this.confirmedEvents.clear();
     this.confirmedSortedEvents = null;
     this.eventTombstones.clear();
+    this.verifiedAccountSyncSeq.clear();
     this.pendingOps = [];
     this.accountsRev += 1;
     this.calendarsRev += 1;
@@ -1189,47 +1194,114 @@ export class CalendarCacheStore {
     }
   }
 
-  syncNow(triggerServerSync = false): Promise<void> {
+  syncNow(
+    triggerServerSync = false,
+    options?: { accountId?: string },
+  ): Promise<void> {
     return this.enqueueSync(async () => {
-      if (triggerServerSync) {
-        const startGeneration = this.syncGeneration;
-        this.isSyncing = true;
-        this.syncError = null;
-        this.commitSnapshotChange();
+      await this.executeServerSyncAndPullDeltas(triggerServerSync, options?.accountId);
+    });
+  }
 
-        try {
-          const res = await this.fetcher("/api/sync", {
-            method: "POST",
-            credentials: "include",
-            headers: { Accept: "application/json" },
-          });
+  /**
+   * Triggers an authoritative provider sync for `accountId` initiated at call time
+   * followed by a cache delta refresh, returning `true` only when the server confirmed
+   * `status === "synced"` for `accountId` AND the paired delta refresh succeeded.
+   */
+  reconcileAccount(accountId: string): Promise<boolean> {
+    return this.enqueueSync(async () => {
+      const baselineSeq = this.getVerifiedAccountSyncSeq(accountId);
+      await this.executeServerSyncAndPullDeltas(true, accountId);
+      return this.getVerifiedAccountSyncSeq(accountId) > baselineSeq;
+    });
+  }
 
-          if (this.syncGeneration !== startGeneration) {
-            return;
-          }
-          if (res.status === 401 || res.status === 403) {
-            this.handleAuthFailure();
-            return;
-          }
-          if (!res.ok) {
-            this.syncError = await readErrorMessage(res);
-            this.isSyncing = false;
-            this.commitSnapshotChange();
-            return;
-          }
-        } catch (error) {
-          if (this.syncGeneration === startGeneration) {
-            this.syncError =
-              error instanceof Error ? error.message : "Sync request failed";
-            this.isSyncing = false;
-            this.commitSnapshotChange();
-          }
+  private async executeServerSyncAndPullDeltas(
+    triggerServerSync: boolean,
+    targetAccountId?: string,
+  ): Promise<void> {
+    const startGeneration = this.syncGeneration;
+    let confirmedSyncedAccountIds: string[] = [];
+
+    if (triggerServerSync) {
+      this.isSyncing = true;
+      this.syncError = null;
+      this.commitSnapshotChange();
+
+      try {
+        const headers: Record<string, string> = { Accept: "application/json" };
+        let body: string | undefined;
+        if (targetAccountId) {
+          headers["Content-Type"] = "application/json";
+          body = JSON.stringify({ accountId: targetAccountId });
+        }
+
+        const res = await this.fetcher("/api/sync", {
+          method: "POST",
+          credentials: "include",
+          headers,
+          ...(body ? { body } : {}),
+        });
+
+        if (this.syncGeneration !== startGeneration) {
           return;
         }
-      }
+        if (res.status === 401 || res.status === 403) {
+          this.handleAuthFailure();
+          return;
+        }
+        if (!res.ok) {
+          this.syncError = await readErrorMessage(res);
+          this.isSyncing = false;
+          this.commitSnapshotChange();
+          return;
+        }
 
-      await this.runPullDeltas();
-    });
+        const syncPayload = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          results?: Array<{ accountId?: unknown; status?: unknown }>;
+        } | null;
+
+        if (Array.isArray(syncPayload?.results)) {
+          for (const entry of syncPayload.results) {
+            if (
+              typeof entry?.accountId === "string" &&
+              entry.accountId.length > 0 &&
+              entry.status === "synced"
+            ) {
+              confirmedSyncedAccountIds.push(entry.accountId);
+            }
+          }
+        }
+      } catch (error) {
+        if (this.syncGeneration === startGeneration) {
+          this.syncError =
+            error instanceof Error ? error.message : "Sync request failed";
+          this.isSyncing = false;
+          this.commitSnapshotChange();
+        }
+        return;
+      }
+    }
+
+    const deltas = await this.runPullDeltas();
+    if (
+      triggerServerSync &&
+      confirmedSyncedAccountIds.length > 0 &&
+      deltas !== null &&
+      this.syncGeneration === startGeneration &&
+      this.syncError === null &&
+      !this.isResetting &&
+      !this.authRequired
+    ) {
+      for (const accId of confirmedSyncedAccountIds) {
+        this.verifiedAccountSyncSeq.set(
+          accId,
+          (this.verifiedAccountSyncSeq.get(accId) ?? 0) + 1,
+        );
+      }
+      this.commitSnapshotChange();
+    }
   }
 
   private removePendingOp(opId: string): PendingMutation | undefined {

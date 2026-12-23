@@ -26,7 +26,9 @@ export {
 } from "./shortcuts";
 
 export {
+  computeEventMergeKey,
   mergeCrossAccountEvents,
+  type ComputeEventMergeKeyInput,
   type MergeCrossAccountEventsInput,
 } from "./mergeEvents";
 

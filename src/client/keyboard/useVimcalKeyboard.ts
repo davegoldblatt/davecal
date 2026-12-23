@@ -33,6 +33,8 @@ export interface UseVimcalKeyboardOptions {
   activeOverlay: ActiveOverlay;
   isModalOpen?: boolean;
   isSlotsActive?: boolean;
+  isEventDragActive?: boolean;
+  onCancelEventDrag?: () => void;
   onStepPeriod?: (nextAnchorDate: Date, direction: -1 | 1) => void;
   onFocusEvent?: (event: MergedCalendarEvent) => void;
   onToday?: () => void;
@@ -176,6 +178,11 @@ function executeAction(
     case "sync":
       opts.onSync?.();
       break;
+    case "cancel-event-drag":
+      opts.onCancelEventDrag?.();
+      break;
+    case "suppress-during-drag":
+      break;
   }
 }
 
@@ -237,6 +244,7 @@ export function useVimcalKeyboard(options: UseVimcalKeyboardOptions): void {
         isInteractiveControl: interactiveControl,
         isModalOpen: opts.isModalOpen,
         isSlotsActive: opts.isSlotsActive,
+        isEventDragActive: opts.isEventDragActive,
       });
 
       if (!action) return;

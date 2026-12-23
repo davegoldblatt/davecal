@@ -34,10 +34,22 @@ function resolveWorktreeTracingRoot(): string | undefined {
 }
 
 const worktreeTracingRoot = resolveWorktreeTracingRoot();
+const resolvedBuildId =
+  process.env.NODE_ENV === "production"
+    ? (
+        process.env.NEXT_PUBLIC_DAVECAL_BUILD_ID?.trim() ||
+        process.env.VERCEL_DEPLOYMENT_ID?.trim() ||
+        process.env.VERCEL_GIT_COMMIT_SHA?.trim() ||
+        `build-${Date.now()}`
+      )
+    : "dev";
 
 const nextConfig: NextConfig = {
   output: "standalone",
   serverExternalPackages: ["@electric-sql/pglite", "pg"],
+  env: {
+    NEXT_PUBLIC_DAVECAL_BUILD_ID: resolvedBuildId,
+  },
   ...(worktreeTracingRoot ? { outputFileTracingRoot: worktreeTracingRoot } : {}),
 };
 

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type {
   CalendarEventRecord,
   CalendarViewMode,
@@ -17,6 +18,9 @@ import {
 import {
   DEFAULT_HOUR_HEIGHT_PX,
   type DateHorizonRange,
+  type EventDragBaseline,
+  type EventDragDropPayload,
+  type EventDragStartCheckResult,
   buildDateRange,
   formatDateKeyInTimeZone,
   getDefaultTimeZone,
@@ -41,6 +45,8 @@ import {
   addEditFormAttendees,
   buildChangedUpdatePayload,
   buildOptimisticEditedAttendees,
+  canReleaseUnreconciledMoveGuard,
+  collectRecurringSeriesLockKeys,
   createClientIdempotencyKey,
   createEditFormState,
   filterEventsForActiveHorizon,
@@ -50,13 +56,19 @@ import {
   removeEditFormAttendee,
   resolveDefaultWriteAccountId,
   resolveEventAnchorDate,
+  resolveEventDragTarget,
+  resolveSurvivingSelectionMergeKey,
   resolveTargetParticipationFailClosed,
   shouldAdvanceHorizonOnDayRollover,
   shouldScrollCurrentTimeOnAppView,
+  shouldTriggerIdleBuildReload,
   toggleEditFormAllDay,
   updateEditFormEndLocal,
   updateEditFormStartLocal,
+  validateEventDragCommit,
+  type DragTargetBaselineSnapshot,
   type EditEventFormState,
+  type UnreconciledMoveLockGuard,
 } from "../client/workspace/workspaceHelpers";
 import { AccountBar } from "./AccountBar";
 import { CalendarGrid } from "./grid/CalendarGrid";
@@ -102,6 +114,15 @@ declare global {
 const GHOST_MERGE_KEY = "__quick_create_ghost__";
 // Deterministic SSR anchor date updated immediately on client mount to avoid build-week SSR hydration drift.
 const SSR_FALLBACK_ANCHOR = new Date("2026-01-01T12:00:00.000Z");
+const CLIENT_BUILD_ID = process.env.NEXT_PUBLIC_DAVECAL_BUILD_ID?.trim() || "dev";
+const AUTO_RELOAD_BUILD_STORAGE_KEY = "davecal:auto-reloaded-build-id";
+
+function runAtomicUiCommit<T>(fn: () => T): T {
+  if (typeof window === "undefined") {
+    return fn();
+  }
+  return flushSync(fn);
+}
 
 export function DavecalWorkspace() {
   const cache = useCalendarCache({ autoInit: true });
@@ -211,6 +232,76 @@ export function DavecalWorkspace() {
   const [activeParticipation, setActiveParticipation] =
     useState<MergedAccountParticipation | null>(null);
   const [pinnedParticipationKey, setPinnedParticipationKey] = useState<string | null>(null);
+  const [isExplicitParticipationPin, setIsExplicitParticipationPin] =
+    useState<boolean>(false);
+  const [isEventDragActive, setIsEventDragActive] = useState<boolean>(false);
+  const cancelActiveGridDragRef = useRef<(() => void) | null>(null);
+  const inFlightMutationEventIdsRef = useRef<Set<string>>(new Set());
+  const inFlightSeriesKeysRef = useRef<Set<string>>(new Set());
+  const unreconciledGuardsRef = useRef<
+    Array<UnreconciledMoveLockGuard & { release: () => void }>
+  >([]);
+
+  // Release held uncertain-outcome or pending-tombstone locks once the cache confirms deletion or completes a verified account sync.
+  useEffect(() => {
+    if (unreconciledGuardsRef.current.length === 0) return;
+    const currentResetEpoch = cache.getResetEpoch();
+    const liveSnap = cache.getLiveSnapshot();
+    const remaining: typeof unreconciledGuardsRef.current = [];
+    for (const guard of unreconciledGuardsRef.current) {
+      if (
+        canReleaseUnreconciledMoveGuard(guard, {
+          currentResetEpoch,
+          currentVerifiedSyncSeq: cache.getVerifiedAccountSyncSeq(guard.accountId),
+          authRequired: liveSnap.authRequired,
+          liveEvents: liveSnap.events,
+        })
+      ) {
+        guard.release();
+      } else {
+        remaining.push(guard);
+      }
+    }
+    unreconciledGuardsRef.current = remaining;
+  }, [cache]);
+
+  const hasInFlightConflictForRecords = useCallback(
+    (records: readonly CalendarEventRecord[]): boolean => {
+      for (const rec of records) {
+        if (inFlightMutationEventIdsRef.current.has(rec.id)) {
+          return true;
+        }
+      }
+      const seriesKeys = collectRecurringSeriesLockKeys(records);
+      return seriesKeys.some((key) => inFlightSeriesKeysRef.current.has(key));
+    },
+    [],
+  );
+
+  const acquireInFlightMutationLocks = useCallback(
+    (eventIds: readonly string[], seriesKeys: readonly string[] = []): (() => void) => {
+      const lockedIds = Array.from(new Set(eventIds));
+      const lockedSeries = Array.from(new Set(seriesKeys));
+      for (const id of lockedIds) {
+        inFlightMutationEventIdsRef.current.add(id);
+      }
+      for (const key of lockedSeries) {
+        inFlightSeriesKeysRef.current.add(key);
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        for (const id of lockedIds) {
+          inFlightMutationEventIdsRef.current.delete(id);
+        }
+        for (const key of lockedSeries) {
+          inFlightSeriesKeysRef.current.delete(key);
+        }
+      };
+    },
+    [],
+  );
 
   // Overlays & Modes
   const [commandCenterOpen, setCommandCenterOpen] = useState<boolean>(false);
@@ -235,6 +326,104 @@ export function DavecalWorkspace() {
   const [editAttendeeHighlight, setEditAttendeeHighlight] = useState<number>(0);
   const [editDismissedAttendeeQuery, setEditDismissedAttendeeQuery] = useState<string | null>(null);
   const editEpochRef = useRef<number>(0);
+  const [pendingServerBuildId, setPendingServerBuildId] = useState<string | null>(null);
+
+  const isWorkspaceBusyForAutoReload =
+    quickCreateOpen ||
+    quickCreateSubmitting ||
+    editModal !== null ||
+    editSubmitting ||
+    popoverOpen ||
+    commandCenterOpen ||
+    searchOpen ||
+    shortcutHudOpen ||
+    slotsActive ||
+    tzPickerOpen ||
+    isEventDragActive;
+
+  // Poll /api/health in production builds so long-lived desktop/web windows auto-pick-up new deployments when idle
+  useEffect(() => {
+    if (!isClientMounted || typeof window === "undefined") return;
+    if (!CLIENT_BUILD_ID || CLIENT_BUILD_ID === "dev") return;
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const checkServerBuild = async () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      inFlight = true;
+      try {
+        const res = await window.fetch("/api/health", { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const payload = (await res.json()) as { buildId?: unknown };
+        if (typeof payload.buildId === "string" && payload.buildId.trim().length > 0 && !cancelled) {
+          const nextId = payload.buildId.trim();
+          if (nextId !== CLIENT_BUILD_ID && nextId !== "dev") {
+            setPendingServerBuildId((prev) => (prev === nextId ? prev : nextId));
+          }
+        }
+      } catch {
+        // Ignore transient offline/network errors during background build check.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void checkServerBuild();
+    const intervalId = window.setInterval(() => {
+      void checkServerBuild();
+    }, 60_000);
+    const onVisibleOrFocus = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void checkServerBuild();
+      }
+    };
+    window.addEventListener("focus", onVisibleOrFocus);
+    document.addEventListener("visibilitychange", onVisibleOrFocus);
+    const unsubDesktopShown = window.davecalDesktop?.onWindowShown?.(() => {
+      void checkServerBuild();
+    });
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onVisibleOrFocus);
+      document.removeEventListener("visibilitychange", onVisibleOrFocus);
+      unsubDesktopShown?.();
+    };
+  }, [isClientMounted]);
+
+  useEffect(() => {
+    if (!pendingServerBuildId || typeof window === "undefined") return;
+    const busyNow =
+      isWorkspaceBusyForAutoReload ||
+      isGridPointerDownRef.current ||
+      inFlightMutationEventIdsRef.current.size > 0 ||
+      inFlightSeriesKeysRef.current.size > 0;
+    let alreadyReloaded: string | null = null;
+    try {
+      alreadyReloaded = window.sessionStorage.getItem(AUTO_RELOAD_BUILD_STORAGE_KEY);
+    } catch {
+      alreadyReloaded = null;
+    }
+    const decision = shouldTriggerIdleBuildReload({
+      clientBuildId: CLIENT_BUILD_ID,
+      serverBuildId: pendingServerBuildId,
+      alreadyReloadedBuildId: alreadyReloaded,
+      isBusy: busyNow,
+    });
+    if (decision.action === "reload") {
+      try {
+        window.sessionStorage.setItem(AUTO_RELOAD_BUILD_STORAGE_KEY, decision.targetBuildId);
+      } catch {
+        // Proceed with reload even if sessionStorage is restricted.
+      }
+      window.location.reload();
+    } else if (decision.action === "none") {
+      setPendingServerBuildId(null);
+    }
+  }, [pendingServerBuildId, isWorkspaceBusyForAutoReload, cache.events]);
 
   // Changing Solo account resets any stale manual Quick Create target override
   useEffect(() => {
@@ -491,6 +680,7 @@ export function DavecalWorkspace() {
       setSelectedMergeKey((prev) => {
         if (prev !== ev.mergeKey) {
           setPinnedParticipationKey(null);
+          setIsExplicitParticipationPin(false);
           setActiveParticipation(null);
         }
         return ev.mergeKey;
@@ -736,6 +926,7 @@ export function DavecalWorkspace() {
       setPopoverOpen(false);
       setSelectedMergeKey(null);
       setPinnedParticipationKey(null);
+      setIsExplicitParticipationPin(false);
       setActiveParticipation(null);
     }
   }, [activeRange, selectedEvent, selectedMergeKey]);
@@ -866,7 +1057,33 @@ export function DavecalWorkspace() {
       accountId: string,
       responseStatus: RsvpResponseChoice,
     ) => {
+      if (inFlightMutationEventIdsRef.current.has(eventId)) {
+        showToast("Please wait for the current event update to finish");
+        return;
+      }
       const existing = cache.events.find((e) => e.id === eventId);
+      const rsvpSiblings = existing
+        ? findSiblingCachedEventRecords({
+            targetRecord: existing,
+            events: cache.events,
+            calendars: cache.calendars,
+            accounts: cache.accounts,
+          })
+        : [];
+      const rsvpAffectedRecords = existing
+        ? [existing, ...rsvpSiblings.map((s) => s.record)]
+        : [];
+      if (
+        rsvpAffectedRecords.length > 0 &&
+        hasInFlightConflictForRecords(rsvpAffectedRecords)
+      ) {
+        showToast("Please wait for the current event update to finish");
+        return;
+      }
+      const releaseLocks = acquireInFlightMutationLocks([
+        eventId,
+        ...rsvpSiblings.map((s) => s.record.id),
+      ]);
       const account = cache.accounts.find((a) => a.id === accountId);
       const mutation = existing
         ? cache.applyOptimisticEventUpsert({
@@ -917,9 +1134,11 @@ export function DavecalWorkspace() {
       } catch (err) {
         mutation?.rollback();
         showToast(err instanceof Error ? err.message : "Failed to update RSVP");
+      } finally {
+        releaseLocks();
       }
     },
-    [cache, showToast],
+    [acquireInFlightMutationLocks, cache, hasInFlightConflictForRecords, showToast],
   );
 
   // Open Edit Modal: loads only from target account's raw CalendarEventRecord, abort safely on disappeared copy
@@ -949,6 +1168,21 @@ export function DavecalWorkspace() {
         showToast("Selected calendar copy is no longer in local cache");
         return;
       }
+      const editSiblings = findSiblingCachedEventRecords({
+        targetRecord: rawRecord,
+        events: cache.events,
+        calendars: cache.calendars,
+        accounts: cache.accounts,
+      });
+      if (
+        hasInFlightConflictForRecords([
+          rawRecord,
+          ...editSiblings.map((s) => s.record),
+        ])
+      ) {
+        showToast("Please wait for the current event update to finish");
+        return;
+      }
       editEpochRef.current += 1;
       const formState = createEditFormState({
         modalEpoch: editEpochRef.current,
@@ -966,7 +1200,16 @@ export function DavecalWorkspace() {
       setEditDismissedAttendeeQuery(null);
       setEditModal(formState);
     },
-    [cache.events, closeTransientDialogs, pinnedParticipationKey, primaryTimeZone, showToast],
+    [
+      cache.accounts,
+      cache.calendars,
+      cache.events,
+      closeTransientDialogs,
+      hasInFlightConflictForRecords,
+      pinnedParticipationKey,
+      primaryTimeZone,
+      showToast,
+    ],
   );
 
   const handleSaveEdit = useCallback(
@@ -985,10 +1228,34 @@ export function DavecalWorkspace() {
       }
 
       const submitEpoch = editModal.modalEpoch;
-      setEditSubmitting(true);
-
       // Always read the latest cached record at submit time so retries after a 409 refresh carry the fresh etag.
       const liveExisting = cache.events.find((ev) => ev.id === editModal.eventId) ?? null;
+      const siblingTargets =
+        liveExisting && editModal.scope !== "following"
+          ? findSiblingCachedEventRecords({
+              targetRecord: liveExisting,
+              events: cache.events,
+              calendars: cache.calendars,
+              accounts: cache.accounts,
+            })
+          : [];
+      const editLockRecords = liveExisting
+        ? [liveExisting, ...siblingTargets.map((s) => s.record)]
+        : [];
+      if (
+        inFlightMutationEventIdsRef.current.has(editModal.eventId) ||
+        (editLockRecords.length > 0 && hasInFlightConflictForRecords(editLockRecords))
+      ) {
+        showToast("Please wait for the current event update to finish");
+        return;
+      }
+
+      const releaseLocks = acquireInFlightMutationLocks(
+        [editModal.eventId, ...siblingTargets.map((s) => s.record.id)],
+        collectRecurringSeriesLockKeys(editLockRecords),
+      );
+      setEditSubmitting(true);
+
       const nowIso = new Date().toISOString();
       const buildProjectedRecord = (
         base: CalendarEventRecord,
@@ -1034,15 +1301,6 @@ export function DavecalWorkspace() {
 
       const mutationGen = cache.getSyncGeneration();
       const mutationResetEpoch = cache.getResetEpoch();
-      const siblingTargets =
-        liveExisting && editModal.scope !== "following"
-          ? findSiblingCachedEventRecords({
-              targetRecord: liveExisting,
-              events: cache.events,
-              calendars: cache.calendars,
-              accounts: cache.accounts,
-            })
-          : [];
       const { mutation, siblingMutations } = cache.batchMutations(() => ({
         mutation: liveExisting
           ? cache.applyOptimisticEventUpsert(buildProjectedRecord(liveExisting))
@@ -1078,7 +1336,7 @@ export function DavecalWorkspace() {
           currentEvent?: CalendarEventRecord;
           error?: string;
         };
-        if (!res.ok) {
+        if (!res.ok || !data.event) {
           settledHandles = true;
           cache.batchMutations(() => {
             mutation?.rollback();
@@ -1144,12 +1402,20 @@ export function DavecalWorkspace() {
         }
         showToast(err instanceof Error ? err.message : "Failed to update event");
       } finally {
+        releaseLocks();
         if (editEpochRef.current === submitEpoch) {
           setEditSubmitting(false);
         }
       }
     },
-    [cache, editModal, primaryTimeZone, showToast],
+    [
+      acquireInFlightMutationLocks,
+      cache,
+      editModal,
+      hasInFlightConflictForRecords,
+      primaryTimeZone,
+      showToast,
+    ],
   );
 
   // Delete Event handler: abort safely if pinned participation copy disappeared on sync.
@@ -1175,13 +1441,6 @@ export function DavecalWorkspace() {
         return;
       }
       const existing = cache.events.find((e) => e.id === target.eventId);
-      setPopoverOpen(false);
-      if (selectedMergeKey === event.mergeKey) {
-        setSelectedMergeKey(null);
-        setPinnedParticipationKey(null);
-      }
-      const mutationGen = cache.getSyncGeneration();
-      const mutationResetEpoch = cache.getResetEpoch();
       const siblingDeleteTargets = existing
         ? findSiblingCachedEventRecords({
             targetRecord: existing,
@@ -1190,6 +1449,29 @@ export function DavecalWorkspace() {
             accounts: cache.accounts,
           })
         : [];
+      const deleteLockRecords = existing
+        ? [existing, ...siblingDeleteTargets.map((s) => s.record)]
+        : [];
+      if (
+        inFlightMutationEventIdsRef.current.has(target.eventId) ||
+        (deleteLockRecords.length > 0 && hasInFlightConflictForRecords(deleteLockRecords))
+      ) {
+        showToast("Please wait for the current event update to finish");
+        return;
+      }
+      const releaseLocks = acquireInFlightMutationLocks(
+        [target.eventId, ...siblingDeleteTargets.map((s) => s.record.id)],
+        collectRecurringSeriesLockKeys(deleteLockRecords),
+      );
+      setPopoverOpen(false);
+      if (selectedMergeKey === event.mergeKey) {
+        setSelectedMergeKey(null);
+        setPinnedParticipationKey(null);
+        setIsExplicitParticipationPin(false);
+        setActiveParticipation(null);
+      }
+      const mutationGen = cache.getSyncGeneration();
+      const mutationResetEpoch = cache.getResetEpoch();
       const { mutation, siblingDeleteMutations } = cache.batchMutations(() => ({
         mutation: cache.applyOptimisticEventDelete(target.eventId),
         siblingDeleteMutations: siblingDeleteTargets.map(({ record }) => ({
@@ -1270,9 +1552,350 @@ export function DavecalWorkspace() {
           });
         }
         showToast(err instanceof Error ? err.message : "Failed to delete event");
+      } finally {
+        releaseLocks();
       }
     },
-    [cache, pinnedParticipationKey, selectedMergeKey, showToast],
+    [
+      acquireInFlightMutationLocks,
+      cache,
+      hasInFlightConflictForRecords,
+      pinnedParticipationKey,
+      selectedMergeKey,
+      showToast,
+    ],
+  );
+
+  // Drag-and-drop start gate: resolves authoritative target copy & baseline snapshot once pointer passes 5px threshold
+  const handleCanStartEventDrag = useCallback(
+    (
+      event: MergedCalendarEvent,
+      timeGridSurface?: "timed" | "banner",
+    ): EventDragStartCheckResult<EventDragBaseline> => {
+      const targetResult = resolveEventDragTarget({
+        event,
+        expectedTimeGridSurface: timeGridSurface,
+        events: cache.events,
+        accounts: cache.accounts,
+        calendars: cache.calendars,
+        selectedMergeKey,
+        pinnedParticipationKey,
+        isExplicitParticipationPin,
+        inFlightEventIds: inFlightMutationEventIdsRef.current,
+        inFlightSeriesKeys: inFlightSeriesKeysRef.current,
+        ghostMergeKey: GHOST_MERGE_KEY,
+      });
+      if (!targetResult.ok) {
+        return {
+          ok: false,
+          silent: targetResult.silent,
+          message: targetResult.message,
+        };
+      }
+      return {
+        ok: true,
+        baseline: targetResult.baseline,
+      };
+    },
+    [
+      cache.accounts,
+      cache.calendars,
+      cache.events,
+      isExplicitParticipationPin,
+      pinnedParticipationKey,
+      selectedMergeKey,
+    ],
+  );
+
+  const handleEventDragActiveChange = useCallback((active: boolean) => {
+    setIsEventDragActive(active);
+    if (active) {
+      setPopoverOpen(false);
+    }
+  }, []);
+
+  const handleCancelEventDrag = useCallback(() => {
+    cancelActiveGridDragRef.current?.();
+    setIsEventDragActive(false);
+  }, []);
+
+  // Drag-and-drop drop commit: validates live record ETag/timing & recurring collision, applies atomic optimistic move + selection sync, and settles PATCH
+  const handleEventDrop = useCallback(
+    async (payload: EventDragDropPayload<EventDragBaseline>) => {
+      const baseline = payload.baseline as DragTargetBaselineSnapshot;
+      const validation = validateEventDragCommit({
+        baseline,
+        nextStartIso: payload.nextStartIso,
+        nextEndIso: payload.nextEndIso,
+        events: cache.events,
+        accounts: cache.accounts,
+        calendars: cache.calendars,
+        inFlightEventIds: inFlightMutationEventIdsRef.current,
+        inFlightSeriesKeys: inFlightSeriesKeysRef.current,
+      });
+      if (!validation.ok) {
+        showToast(validation.message);
+        return;
+      }
+
+      const { liveRecord, siblings, affectedIds, seriesKeys } = validation;
+      if (
+        payload.nextStartIso === liveRecord.startIso &&
+        payload.nextEndIso === liveRecord.endIso
+      ) {
+        return;
+      }
+
+      const releaseLocks = acquireInFlightMutationLocks(affectedIds, seriesKeys);
+      let retainedGuard: UnreconciledMoveLockGuard | null = null;
+      const nowIso = new Date().toISOString();
+      const idempotencyKey = createClientIdempotencyKey();
+      const mutationGen = cache.getSyncGeneration();
+      const mutationResetEpoch = cache.getResetEpoch();
+
+      const buildMovedRecord = (
+        base: CalendarEventRecord,
+        accessRole?: string,
+      ): CalendarEventRecord => {
+        if (accessRole === "freeBusyReader") {
+          return {
+            ...base,
+            title: "(No title)",
+            startIso: payload.nextStartIso,
+            endIso: payload.nextEndIso,
+            updatedAt: nowIso,
+          };
+        }
+        return {
+          ...base,
+          startIso: payload.nextStartIso,
+          endIso: payload.nextEndIso,
+          updatedAt: nowIso,
+        };
+      };
+
+      const originalMergeKey = resolveSurvivingSelectionMergeKey(liveRecord);
+      const optimisticRecord = buildMovedRecord(liveRecord);
+      const optimisticMergeKey = resolveSurvivingSelectionMergeKey(optimisticRecord);
+      const movedParticipation = baseline.participation;
+
+      const { mutation, siblingMutations } = runAtomicUiCommit(() =>
+        cache.batchMutations(() => {
+          const primaryHandle = cache.applyOptimisticEventUpsert(optimisticRecord);
+          const siblingHandles = siblings.map(({ record, accessRole }) => ({
+            id: record.id,
+            handle: cache.applyOptimisticEventUpsert(
+              buildMovedRecord(record, accessRole),
+            ),
+          }));
+          setPopoverOpen(false);
+          setSelectedMergeKey(optimisticMergeKey);
+          setFocusedMergeKey(optimisticMergeKey);
+          setActiveParticipation(movedParticipation);
+          setPinnedParticipationKey(baseline.participationKey);
+          setIsExplicitParticipationPin(baseline.isExplicitPin);
+          return {
+            mutation: primaryHandle,
+            siblingMutations: siblingHandles,
+          };
+        }),
+      );
+
+      const transitionSelectionFromOptimistic = (nextKey: string | null) => {
+        if (!optimisticMergeKey) return;
+        setSelectedMergeKey((curr) => {
+          if (curr !== optimisticMergeKey) return curr;
+          if (nextKey === null) {
+            setPopoverOpen(false);
+            setPinnedParticipationKey(null);
+            setIsExplicitParticipationPin(false);
+            setActiveParticipation(null);
+          }
+          return nextKey;
+        });
+        setFocusedMergeKey((curr) => (curr === optimisticMergeKey ? nextKey : curr));
+      };
+
+      let settledHandles = false;
+      try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        };
+        if (liveRecord.etag) {
+          headers["If-Match"] = liveRecord.etag;
+        }
+        const patchBody: {
+          startIso: string;
+          endIso: string;
+          scope?: "single";
+        } = {
+          startIso: payload.nextStartIso,
+          endIso: payload.nextEndIso,
+          ...(liveRecord.recurringEventId ? { scope: "single" } : {}),
+        };
+
+        const res = await fetch(
+          `/api/events/${encodeURIComponent(liveRecord.id)}`,
+          {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify(patchBody),
+          },
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          event?: CalendarEventRecord;
+          updatedEvents?: CalendarEventRecord[];
+          deletedEventIds?: string[];
+          deletedChangeSeq?: string | null;
+          currentEvent?: CalendarEventRecord;
+          error?: string;
+        };
+
+        if (!res.ok || !data.event) {
+          settledHandles = true;
+          const deletedConflict =
+            res.status === 404 || (res.status === 409 && !data.currentEvent);
+          const survivingMergeKey = data.currentEvent
+            ? resolveSurvivingSelectionMergeKey(data.currentEvent)
+            : deletedConflict
+              ? null
+              : originalMergeKey;
+
+          runAtomicUiCommit(() => {
+            cache.batchMutations(() => {
+              mutation.rollback();
+              for (const sib of siblingMutations) {
+                sib.handle.rollback();
+              }
+              if (data.currentEvent) {
+                cache.applyConfirmedServerChanges({
+                  expectedGeneration: mutationGen,
+                  expectedResetEpoch: mutationResetEpoch,
+                  upsertEvents: [data.currentEvent],
+                });
+              }
+              transitionSelectionFromOptimistic(survivingMergeKey);
+            });
+          });
+
+          if (res.status === 409 && !data.currentEvent) {
+            const deltas = await cache.pullDeltas();
+            const tombstoneApplied =
+              deltas !== null &&
+              !cache.getLiveSnapshot().events.some((e) => e.id === liveRecord.id);
+            if (!tombstoneApplied) {
+              retainedGuard = {
+                kind: "pending-tombstone",
+                accountId: liveRecord.accountId,
+                eventId: liveRecord.id,
+                postFailureVerifiedSyncSeq: cache.getVerifiedAccountSyncSeq(
+                  liveRecord.accountId,
+                ),
+                resetEpoch: mutationResetEpoch,
+              };
+            }
+          } else if (res.status === 404 || res.status >= 500 || res.ok) {
+            const reconciled = await cache.reconcileAccount(liveRecord.accountId);
+            if (!reconciled) {
+              retainedGuard = {
+                kind: "uncertain-sync",
+                accountId: liveRecord.accountId,
+                eventId: liveRecord.id,
+                postFailureVerifiedSyncSeq: cache.getVerifiedAccountSyncSeq(
+                  liveRecord.accountId,
+                ),
+                resetEpoch: mutationResetEpoch,
+              };
+            }
+          }
+
+          throw new Error(data.error || `Failed to move event (${res.status})`);
+        }
+
+        settledHandles = true;
+        const confirmedEvent = data.event;
+        const confirmedMergeKey = resolveSurvivingSelectionMergeKey(confirmedEvent);
+
+        runAtomicUiCommit(() => {
+          cache.batchMutations(() => {
+            mutation.commit(confirmedEvent);
+            const returnedById = new Map(
+              (data.updatedEvents ?? []).map((rec) => [rec.id, rec]),
+            );
+            const handledIds = new Set<string>([confirmedEvent.id]);
+            for (const sib of siblingMutations) {
+              const confirmedSibling = returnedById.get(sib.id);
+              if (confirmedSibling) {
+                sib.handle.commit(confirmedSibling);
+                handledIds.add(sib.id);
+              } else {
+                sib.handle.rollback();
+              }
+            }
+            const extraUpserts = (data.updatedEvents ?? []).filter(
+              (rec) => !handledIds.has(rec.id),
+            );
+            const extraDeletes = data.deletedEventIds ?? [];
+            if (extraUpserts.length > 0 || extraDeletes.length > 0) {
+              cache.applyConfirmedServerChanges({
+                expectedGeneration: mutationGen,
+                expectedResetEpoch: mutationResetEpoch,
+                upsertEvents: extraUpserts,
+                deletedEventIds: extraDeletes,
+                deletedChangeSeq:
+                  data.deletedChangeSeq ?? confirmedEvent.changeSeq ?? null,
+              });
+            }
+            if (confirmedMergeKey !== optimisticMergeKey) {
+              transitionSelectionFromOptimistic(confirmedMergeKey);
+            }
+          });
+        });
+
+        showToast(`Moved "${confirmedEvent.title || payload.event.title || "event"}"`);
+        void cache.pullDeltas();
+      } catch (err) {
+        if (!settledHandles) {
+          runAtomicUiCommit(() => {
+            cache.batchMutations(() => {
+              mutation.rollback();
+              for (const sib of siblingMutations) {
+                sib.handle.rollback();
+              }
+              transitionSelectionFromOptimistic(originalMergeKey);
+            });
+          });
+          // Provider acceptance is uncertain when a network error occurs mid-request; hold locks through verified account sync.
+          const reconciled = await cache.reconcileAccount(liveRecord.accountId);
+          if (!reconciled) {
+            retainedGuard = {
+              kind: "uncertain-sync",
+              accountId: liveRecord.accountId,
+              eventId: liveRecord.id,
+              postFailureVerifiedSyncSeq: cache.getVerifiedAccountSyncSeq(
+                liveRecord.accountId,
+              ),
+              resetEpoch: mutationResetEpoch,
+            };
+          }
+        }
+        showToast(
+          err instanceof Error ? err.message : "Failed to move event",
+          "error",
+        );
+      } finally {
+        if (retainedGuard) {
+          unreconciledGuardsRef.current.push({
+            ...retainedGuard,
+            release: releaseLocks,
+          });
+        } else {
+          releaseLocks();
+        }
+      }
+    },
+    [acquireInFlightMutationLocks, cache, showToast],
   );
 
   // Active overlay priority for Vimcal keyboard controller
@@ -1303,6 +1926,7 @@ export function DavecalWorkspace() {
     activeRange,
     activeOverlay,
     selectedMergeKey,
+    isEventDragActive,
   });
   latestViewContextRef.current = {
     isClientMounted,
@@ -1310,6 +1934,7 @@ export function DavecalWorkspace() {
     activeRange,
     activeOverlay,
     selectedMergeKey,
+    isEventDragActive,
   };
 
   const syncTodayKeyAndRollover = useCallback(() => {
@@ -1369,7 +1994,7 @@ export function DavecalWorkspace() {
           viewMode: ctx.viewMode,
           activeOverlay: ctx.activeOverlay,
           selectedMergeKey: ctx.selectedMergeKey,
-          isGridPointerDown: isGridPointerDownRef.current,
+          isGridPointerDown: isGridPointerDownRef.current || ctx.isEventDragActive,
         })
       ) {
         requestScrollToCurrentTime("if-out-of-view");
@@ -1433,12 +2058,15 @@ export function DavecalWorkspace() {
     activeOverlay,
     isModalOpen: Boolean(editModal || tzPickerOpen),
     isSlotsActive: slotsActive,
+    isEventDragActive,
+    onCancelEventDrag: handleCancelEventDrag,
     onStepPeriod: (nextDate) => setAnchorDate(nextDate),
     onFocusEvent: (ev) => {
       setFocusedMergeKey(ev.mergeKey);
       setSelectedMergeKey((prev) => {
         if (prev !== ev.mergeKey) {
           setPinnedParticipationKey(null);
+          setIsExplicitParticipationPin(false);
           setActiveParticipation(null);
         }
         return ev.mergeKey;
@@ -1512,6 +2140,7 @@ export function DavecalWorkspace() {
       setPopoverOpen(false);
       setSelectedMergeKey(null);
       setPinnedParticipationKey(null);
+      setIsExplicitParticipationPin(false);
       setActiveParticipation(null);
     },
     onClearFocus: () => setFocusedMergeKey(null),
@@ -1812,6 +2441,13 @@ export function DavecalWorkspace() {
             if (ev.mergeKey === GHOST_MERGE_KEY) return;
             handleOpenEdit(ev);
           }}
+          canStartEventDrag={handleCanStartEventDrag}
+          onEventDragRejected={(msg) => showToast(msg)}
+          onEventDragActiveChange={handleEventDragActiveChange}
+          onEventDrop={(payload) => void handleEventDrop(payload)}
+          registerCancelEventDrag={(fn) => {
+            cancelActiveGridDragRef.current = fn;
+          }}
           onSlotClick={(slot) => {
             if (!slotsActive) {
               openQuickCreate(slot);
@@ -1844,13 +2480,17 @@ export function DavecalWorkspace() {
         subCalendars={cache.calendars}
         timeZone={primaryTimeZone}
         isOpen={popoverOpen && Boolean(selectedEvent)}
+        initialSelectedParticipationKey={pinnedParticipationKey}
         anchorRect={popoverAnchorRect}
         triggerElement={popoverTriggerEl}
         onClose={() => setPopoverOpen(false)}
-        onSelectedParticipationChange={(p) => {
+        onSelectedParticipationChange={(p, meta) => {
           setActiveParticipation(p);
           if (p) {
             setPinnedParticipationKey(getParticipationKey(p));
+            if (meta?.isExplicit) {
+              setIsExplicitParticipationPin(true);
+            }
           }
         }}
         onJoinMeeting={(url) => void handleOpenMeetingUrl(url)}

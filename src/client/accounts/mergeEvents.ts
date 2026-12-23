@@ -272,6 +272,27 @@ function maxUpdatedAt(ranked: readonly CandidateParticipation[]): string {
   return best;
 }
 
+export interface ComputeEventMergeKeyInput {
+  iCalUid: string | null;
+  eventId: string;
+  startIso: string;
+  isAllDay: boolean;
+}
+
+/**
+ * Computes the canonical `MergedCalendarEvent.mergeKey` for an event copy.
+ * Shared across `mergeCrossAccountEvents`, drag-and-drop optimistic selection tracking,
+ * and recurring-series destination collision checks so keys never drift.
+ */
+export function computeEventMergeKey(input: ComputeEventMergeKeyInput): string {
+  const normalizedUid = normalizeICalUid(input.iCalUid);
+  if (normalizedUid !== null) {
+    const startInfo = computeCanonicalStartKeyAndSortMs(input.startIso, input.isAllDay);
+    return `uid:${normalizedUid}::${startInfo.startKey}`;
+  }
+  return `event:${input.eventId}`;
+}
+
 export function mergeCrossAccountEvents(
   input: MergeCrossAccountEventsInput,
 ): MergedCalendarEvent[] {
@@ -327,16 +348,16 @@ export function mergeCrossAccountEvents(
     }
 
     const normalizedUid = normalizeICalUid(event.iCalUid);
-    let mergeKey: string;
-    let startSortMs: number;
-    if (normalizedUid !== null) {
-      const startInfo = computeCanonicalStartKeyAndSortMs(event.startIso, event.isAllDay);
-      mergeKey = `uid:${normalizedUid}::${startInfo.startKey}`;
-      startSortMs = startInfo.sortMs;
-    } else {
-      mergeKey = `event:${event.id}`;
-      startSortMs = getCanonicalSortTimeMs(event.startIso, event.isAllDay);
-    }
+    const mergeKey = computeEventMergeKey({
+      iCalUid: event.iCalUid,
+      eventId: event.id,
+      startIso: event.startIso,
+      isAllDay: event.isAllDay,
+    });
+    const startSortMs =
+      normalizedUid !== null
+        ? computeCanonicalStartKeyAndSortMs(event.startIso, event.isAllDay).sortMs
+        : getCanonicalSortTimeMs(event.startIso, event.isAllDay);
 
     let group = groups.get(mergeKey);
     if (!group) {

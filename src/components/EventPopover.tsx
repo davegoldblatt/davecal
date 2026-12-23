@@ -38,7 +38,10 @@ export interface EventPopoverProps {
   onEdit?: (event: MergedCalendarEvent, participation: MergedAccountParticipation) => void;
   onDelete?: (event: MergedCalendarEvent, participation: MergedAccountParticipation) => void;
   onJoinMeeting?: (url: string, event: MergedCalendarEvent) => void;
-  onSelectedParticipationChange?: (participation: MergedAccountParticipation | null) => void;
+  onSelectedParticipationChange?: (
+    participation: MergedAccountParticipation | null,
+    meta?: { isExplicit: boolean }
+  ) => void;
   className?: string;
 }
 
@@ -242,10 +245,12 @@ export function EventPopover({
   const [selectedParticipationKey, setSelectedParticipationKey] = useState<string | null>(
     initialSelectedParticipationKey
   );
+  const [hasExplicitUserSelection, setHasExplicitUserSelection] = useState(false);
   const [showAllAttendees, setShowAllAttendees] = useState(false);
 
   useEffect(() => {
     setSelectedParticipationKey(initialSelectedParticipationKey ?? null);
+    setHasExplicitUserSelection(false);
     setShowAllAttendees(false);
   }, [event?.mergeKey, initialSelectedParticipationKey]);
 
@@ -255,8 +260,17 @@ export function EventPopover({
   }, [event, selectedParticipationKey]);
 
   useEffect(() => {
-    onSelectedParticipationChange?.(activeParticipation);
-  }, [activeParticipation, onSelectedParticipationChange]);
+    if (!visible || !event) return;
+    onSelectedParticipationChange?.(activeParticipation, {
+      isExplicit: hasExplicitUserSelection,
+    });
+  }, [
+    activeParticipation,
+    event,
+    hasExplicitUserSelection,
+    onSelectedParticipationChange,
+    visible,
+  ]);
 
   const activeParticipationKey = activeParticipation
     ? getParticipationKey(activeParticipation)
@@ -472,7 +486,10 @@ export function EventPopover({
                     data-participation-key={key}
                     data-selected-participation={isActiveTarget ? "true" : "false"}
                     aria-pressed={isActiveTarget}
-                    onClick={() => setSelectedParticipationKey(key)}
+                    onClick={() => {
+                      setHasExplicitUserSelection(true);
+                      setSelectedParticipationKey(key);
+                    }}
                     style={{
                       backgroundColor: isActiveTarget ? hexToRgba(dotColor, 0.16) : undefined,
                       borderColor: isActiveTarget ? hexToRgba(dotColor, 0.45) : undefined,

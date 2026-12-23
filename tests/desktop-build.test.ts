@@ -83,6 +83,20 @@ test("parseBuildArgs, resolveBuildTargets, and createMacBuilderConfig enforce ar
     targets: ["dir"],
   });
   assert.equal("extraResources" in thinConfig, false);
+  assert.equal("version" in thinConfig.extraMetadata, false);
+
+  const versionedArgs = parseBuildArgs(["--dmg", "--version", "v0.4.2"]);
+  assert.equal(versionedArgs.versionOverride, "0.4.2");
+  assert.throws(() => parseBuildArgs(["--version", "not-a-version"]), /valid semver/);
+
+  const versionedConfig = createMacBuilderConfig({
+    projectRoot: "/tmp/davecal-test",
+    outDir: "release",
+    iconPath: "/tmp/davecal-test/dist-electron/assets/icon.icns",
+    targets: ["dir", "dmg", "zip"],
+    versionOverride: versionedArgs.versionOverride,
+  });
+  assert.equal(versionedConfig.extraMetadata.version, "0.4.2");
 });
 
 test("compileElectronTypeScript auto-discovers sorted electron/*.ts files and emits plain-Node .mjs modules", async () => {

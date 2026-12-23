@@ -134,6 +134,63 @@ export function runRepoHygieneCheck(repoRoot: string = process.cwd()) {
   return { ok: violations.length === 0, scannedFiles, violations };
 }
 
+export function runTreeHygieneCheck(repoRoot: string, treeish: string) {
+  const lsTreeRaw = execFileSync("git", ["ls-tree", "-r", "-z", treeish], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  const entries: Array<{ blobSha: string; relPath: string }> = [];
+  for (const record of lsTreeRaw.split("\0")) {
+    if (!record) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const meta = record.slice(0, tabIdx).trim().split(/\s+/);
+    const relPath = record.slice(tabIdx + 1).trim();
+    const mode = meta[0] ?? "";
+    const objType = meta[1] ?? "";
+    const blobSha = meta[2] ?? "";
+    // Skip symlinks (120000) and submodules (160000), matching lstatSync().isFile() on disk.
+    if (objType !== "blob" || mode === "120000" || !blobSha || !relPath) continue;
+    entries.push({ blobSha, relPath });
+  }
+
+  const violations: HygieneViolation[] = [];
+  if (entries.length === 0) {
+    return { ok: true, scannedFiles: 0, violations };
+  }
+
+  const batchInput = `${entries.map((e) => e.blobSha).join("\n")}\n`;
+  const batchBuf = execFileSync("git", ["cat-file", "--batch"], {
+    cwd: repoRoot,
+    input: batchInput,
+    maxBuffer: 128 * 1024 * 1024,
+  });
+
+  let offset = 0;
+  for (const entry of entries) {
+    const headerEnd = batchBuf.indexOf(0x0a, offset);
+    if (headerEnd === -1) {
+      throw new Error(`Unexpected EOF reading git cat-file header for ${entry.relPath}`);
+    }
+    const header = batchBuf.subarray(offset, headerEnd).toString("utf8");
+    const parts = header.trim().split(/\s+/);
+    const size = Number(parts[2]);
+    if (parts[1] !== "blob" || !Number.isFinite(size) || size < 0) {
+      throw new Error(`Unexpected git cat-file header for ${entry.relPath}: ${header}`);
+    }
+    const contentStart = headerEnd + 1;
+    const contentEnd = contentStart + size;
+    if (contentEnd > batchBuf.length) {
+      throw new Error(`Truncated git cat-file blob output for ${entry.relPath}`);
+    }
+    const content = batchBuf.subarray(contentStart, contentEnd).toString("utf8");
+    violations.push(...scanFileContentForHygiene(entry.relPath, content));
+    offset = contentEnd + 1; // Advance past trailing newline after blob payload.
+  }
+
+  return { ok: violations.length === 0, scannedFiles: entries.length, violations };
+}
+
 if (typeof process.argv[1] === "string" && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const report = runRepoHygieneCheck(process.cwd());
   if (!report.ok) {

@@ -4,7 +4,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { publishOssSnapshot } from "../scripts/publish-oss";
+import { installGitHooks } from "../scripts/install-git-hooks.mjs";
+import {
+  deriveCleanOssCommitMessage,
+  publishOssSnapshot,
+} from "../scripts/publish-oss";
 
 function git(cwd: string, args: string[], env?: Record<string, string>): string {
   return execFileSync("git", args, {
@@ -21,7 +25,7 @@ test("publishOssSnapshot publishes parent-isolated orphan root + incremental sna
     const privateWork = path.join(tmpDir, "private-work");
     const publicBare = path.join(tmpDir, "public-bare.git");
 
-    git(tmpDir, ["init", "--bare", publicBare]);
+    git(tmpDir, ["init", "--bare", "-b", "main", publicBare]);
     git(tmpDir, ["init", "-b", "main", privateWork]);
     git(privateWork, ["config", "user.name", "Private Dev"]);
     git(privateWork, ["config", "user.email", "private.person" + "@" + "unapproved-corp.io"]);
@@ -56,10 +60,10 @@ test("publishOssSnapshot publishes parent-isolated orphan root + incremental sna
     assert.equal(first.parentSha, null);
     assert.equal(git(publicBare, ["rev-list", "--all", "--count"]), "1");
     assert.equal(
-      git(publicBare, ["log", "-1", "--format=%an <%ae>"]),
+      git(publicBare, ["log", "main", "-1", "--format=%an <%ae>"]),
       "OSS Maintainer <1000+maintainer@example.com>",
     );
-    assert.equal(git(publicBare, ["log", "-p"]).includes("unapproved-corp.io"), false);
+    assert.equal(git(publicBare, ["log", "main", "-p"]).includes("unapproved-corp.io"), false);
 
     // 2. Re-running with identical tree is an idempotent no-op.
     const noop = publishOssSnapshot({
@@ -128,6 +132,105 @@ test("publishOssSnapshot publishes parent-isolated orphan root + incremental sna
           message: "should fail hygiene",
         }),
       /OSS hygiene check failed/,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("deriveCleanOssCommitMessage preserves clean subjects and scrubs internal ticket/model tokens", () => {
+  assert.equal(
+    deriveCleanOssCommitMessage("feat(ui): make Quick Create time badge clickable"),
+    "feat(ui): make Quick Create time badge clickable",
+  );
+  const ticketToken = "DAV-" + "560";
+  const modelToken = "ast" + "ra";
+  assert.equal(
+    deriveCleanOssCommitMessage(`feat(ui): ${ticketToken} support 15m time stepping (${ticketToken})`),
+    "feat(ui): support 15m time stepping",
+  );
+  assert.equal(
+    deriveCleanOssCommitMessage(`fix: address ${modelToken} review feedback on time badge`),
+    "fix: address review feedback on time badge",
+  );
+  assert.equal(
+    deriveCleanOssCommitMessage(`${ticketToken}`),
+    "chore: sync open-source snapshot",
+  );
+});
+
+test("pre-push hook auto-publishes clean OSS snapshot on git push origin main while blocking direct private history pushes to public", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "davecal-pre-push-auto-"));
+  try {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const originBare = path.join(tmpDir, "origin-private.git");
+    const publicBare = path.join(tmpDir, "public-oss.git");
+    const workRepo = path.join(tmpDir, "work");
+
+    git(tmpDir, ["init", "--bare", "-b", "main", originBare]);
+    git(tmpDir, ["init", "--bare", "-b", "main", publicBare]);
+    git(tmpDir, ["init", "-b", "main", workRepo]);
+    git(workRepo, ["config", "user.name", "Private Dev"]);
+    git(workRepo, ["config", "user.email", "private.dev@example.com"]);
+
+    // Copy real scripts + symlink node_modules so the real pre-push hook runs end-to-end under git push.
+    execFileSync("cp", ["-R", path.join(repoRoot, "scripts"), path.join(workRepo, "scripts")]);
+    execFileSync("ln", ["-s", path.join(repoRoot, "node_modules"), path.join(workRepo, "node_modules")]);
+    writeFileSync(path.join(workRepo, ".gitignore"), "node_modules\n");
+
+    // Commit #1 contains legacy private data (becomes forbiddenAncestor).
+    writeFileSync(
+      path.join(workRepo, "calendar.ts"),
+      `export const legacy = "${"secret" + "@" + "unapproved-corp.io"}";\n`,
+    );
+    git(workRepo, ["add", ".gitignore", "calendar.ts", "scripts"]);
+    git(workRepo, ["commit", "-m", "legacy private commit"]);
+    const forbiddenSha = git(workRepo, ["rev-parse", "HEAD"]);
+
+    // Commit #2 scrubs the file to clean OSS state.
+    writeFileSync(path.join(workRepo, "calendar.ts"), 'export const clean = "ok@example.com";\n');
+    git(workRepo, ["add", "calendar.ts"]);
+    git(workRepo, ["commit", "-m", "feat(ui): clean initial calendar view"]);
+
+    git(workRepo, ["remote", "add", "origin", originBare]);
+    git(workRepo, ["remote", "add", "public", publicBare]);
+    git(workRepo, ["config", "oss.authorName", "OSS Maintainer"]);
+    git(workRepo, ["config", "oss.authorEmail", "1000+maintainer@example.com"]);
+    git(workRepo, ["config", "oss.forbiddenAncestor", forbiddenSha]);
+
+    const hookInstall = installGitHooks(workRepo);
+    assert.equal(hookInstall.installed, true);
+
+    // Leave an untracked scratch file in working tree: --source-rev must inspect committed git tree and still succeed.
+    writeFileSync(path.join(workRepo, "local-scratch.txt"), "untracked local note\n");
+
+    // 1. Pushing main to origin automatically publishes parent-isolated snapshot to public/main!
+    git(workRepo, ["push", "origin", "main"]);
+    assert.equal(git(originBare, ["rev-list", "main", "--count"]), "2");
+    assert.equal(git(publicBare, ["rev-list", "main", "--count"]), "1");
+    assert.equal(
+      git(publicBare, ["log", "main", "-1", "--format=%s"]),
+      "feat(ui): clean initial calendar view",
+    );
+    assert.equal(
+      git(publicBare, ["rev-parse", "main^{tree}"]),
+      git(originBare, ["rev-parse", "main^{tree}"]),
+    );
+    assert.throws(() => git(publicBare, ["cat-file", "-e", forbiddenSha]));
+
+    // 2. Pushing a non-main feature branch to origin does NOT publish to public/main.
+    git(workRepo, ["checkout", "-b", "feat/wip"]);
+    writeFileSync(path.join(workRepo, "wip.ts"), "export const wip = 1;\n");
+    git(workRepo, ["add", "wip.ts"]);
+    git(workRepo, ["commit", "-m", "wip branch commit"]);
+    git(workRepo, ["push", "origin", "feat/wip"]);
+    assert.equal(git(publicBare, ["rev-list", "main", "--count"]), "1");
+
+    // 3. Attempting to push private history directly to public remote is still blocked by pre-push.
+    git(workRepo, ["checkout", "main"]);
+    assert.throws(
+      () => git(workRepo, ["push", "--force", "public", "main"]),
+      /Refusing to push/,
     );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });

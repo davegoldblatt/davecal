@@ -34,6 +34,7 @@ export interface BuildCliOptions {
   help: boolean;
   outDir: string;
   applicationsDir: string;
+  versionOverride?: string;
 }
 
 export interface MacBuilderConfigOptions {
@@ -43,6 +44,7 @@ export interface MacBuilderConfigOptions {
   targets: MacTargetType[];
   standaloneStageRoot?: string;
   bundledOAuthStageRoot?: string;
+  versionOverride?: string;
 }
 
 export interface BundledOAuthBuildCredentials {
@@ -100,6 +102,12 @@ export function parseBuildArgs(argv: readonly string[]): BuildCliOptions {
       const next = argv[++i];
       if (!next) throw new Error("--applications-dir requires a path value.");
       options.applicationsDir = next;
+    } else if (arg === "--version") {
+      const next = (argv[++i] ?? "").trim().replace(/^v/, "");
+      if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/.test(next)) {
+        throw new Error(`--version requires a valid semver version (got "${next}").`);
+      }
+      options.versionOverride = next;
     } else {
       throw new Error(`Unknown flag: ${arg}`);
     }
@@ -213,6 +221,7 @@ export function createMacBuilderConfig(opts: MacBuilderConfigOptions) {
     },
     extraMetadata: {
       main: "electron/main.mjs",
+      ...(opts.versionOverride ? { version: opts.versionOverride } : {}),
     },
     asar: true,
     npmRebuild: false,
@@ -864,7 +873,7 @@ export function readBundleIdentifier(appBundlePath: string): string {
 
 export function verifyBuiltAppBundle(
   appBundlePath: string,
-  options: { thin?: boolean; expectBundledOAuth?: boolean } = {},
+  options: { thin?: boolean; expectBundledOAuth?: boolean; expectedVersion?: string } = {},
 ): {
   bundleId: string;
   asarEntries: string[];
@@ -922,10 +931,16 @@ export function verifyBuiltAppBundle(
 
   const manifestJson = JSON.parse(asar.extractFile(asarPath, "package.json").toString("utf8")) as {
     main?: string;
+    version?: string;
   };
   if (manifestJson.main !== "electron/main.mjs") {
     throw new Error(
       `Packaged package.json main is "${manifestJson.main}", expected "electron/main.mjs"`,
+    );
+  }
+  if (options.expectedVersion && manifestJson.version !== options.expectedVersion) {
+    throw new Error(
+      `Packaged package.json version is "${manifestJson.version}", expected "${options.expectedVersion}"`,
     );
   }
 
@@ -1065,7 +1080,7 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
   const options = parseBuildArgs(argv);
   if (options.help) {
     console.log(
-      "Usage: node --import tsx scripts/build-mac-app.ts [--dir] [--dmg] [--thin] [--require-bundled-oauth] [--skip-next-build] [--stage-only] [--install] [--out-dir <dir>] [--applications-dir <dir>] [--skip-compile]",
+      "Usage: node --import tsx scripts/build-mac-app.ts [--dir] [--dmg] [--thin] [--require-bundled-oauth] [--version <semver>] [--skip-next-build] [--stage-only] [--install] [--out-dir <dir>] [--applications-dir <dir>] [--skip-compile]",
     );
     return { appBundlePath: "", installedPath: null };
   }
@@ -1132,6 +1147,7 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
       targets,
       standaloneStageRoot: tempStageRoot,
       bundledOAuthStageRoot,
+      versionOverride: options.versionOverride,
     });
 
     const require = createRequire(import.meta.url);
@@ -1169,6 +1185,7 @@ export async function runBuildMacApp(argv: readonly string[] = process.argv.slic
     verifyBuiltAppBundle(appBundlePath, {
       thin: options.thin,
       expectBundledOAuth: Boolean(bundledOAuthStageRoot),
+      expectedVersion: options.versionOverride,
     });
 
     let installedPath: string | null = null;

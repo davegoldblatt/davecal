@@ -19,6 +19,8 @@ export interface EventCardProps {
   isFocused?: boolean;
   continuesBefore?: boolean;
   continuesAfter?: boolean;
+  isDraggable?: boolean;
+  isDraggingSource?: boolean;
   onClick?: (event: MergedCalendarEvent, element: HTMLElement) => void;
   onDoubleClick?: (event: MergedCalendarEvent, element: HTMLElement) => void;
   onPointerDown?: (
@@ -62,6 +64,8 @@ export function EventCard({
   isFocused = false,
   continuesBefore = false,
   continuesAfter = false,
+  isDraggable = false,
+  isDraggingSource = false,
   onClick,
   onDoubleClick,
   onPointerDown,
@@ -94,9 +98,13 @@ export function EventCard({
 
   const stateClasses = [
     isDeclined ? "opacity-55 text-gray-400" : isMuted ? "opacity-65 text-gray-300" : "text-gray-100",
-    isSelected || isFocused
-      ? "ring-2 ring-white/85 ring-offset-1 ring-offset-[#0b0d12] z-20 shadow-lg shadow-black/50"
-      : "hover:brightness-110 z-10",
+    isDraggingSource
+      ? "opacity-35 ring-1 ring-dashed ring-white/35 z-10 cursor-grabbing select-none"
+      : isSelected || isFocused
+        ? `ring-2 ring-white/85 ring-offset-1 ring-offset-[#0b0d12] z-20 shadow-lg shadow-black/50 ${
+            isDraggable ? "cursor-grab select-none" : ""
+          }`
+        : `hover:brightness-110 z-10 ${isDraggable ? "cursor-grab select-none" : ""}`,
   ].join(" ");
 
   const cornerRounding = [
@@ -126,6 +134,8 @@ export function EventCard({
     "data-declined": isDeclined ? "true" : "false",
     "data-tentative": isTentative ? "true" : "false",
     "data-muted": isMuted ? "true" : "false",
+    "data-draggable": isDraggable ? "true" : "false",
+    ...(isDraggingSource ? { "data-dragging-source": "true" } : {}),
     "aria-selected": isSelected,
     onClick: handleClick,
     onDoubleClick: handleDoubleClick,
