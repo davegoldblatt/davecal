@@ -37,13 +37,18 @@ import {
 } from "./googleCalendarWrite";
 import {
   buildSplitRecurrenceRules,
+  countScheduledRruleSlotsBefore,
   getGoogleDateComparableMs,
   parseOriginalStartMsFromGoogleInstanceId,
   parseRruleCount,
+  shiftRecurrenceRulesForNewStart,
+  UnsupportedRecurrenceDayShiftError,
   type GoogleDateField,
 } from "./recurrence";
 
-const WRITABLE_ACCESS_ROLES = new Set(["owner", "writer"]);
+const MAX_GOOGLE_EXTENDED_PROP_VALUE_LENGTH = 1024;
+
+const WRITABLE_ACCESS_ROLES = new Set(["owner", "writer", "writerWithoutPrivateAccess"]);
 
 export class WritebackError extends Error {
   readonly status: 400 | 403 | 404 | 409 | 502;
@@ -69,6 +74,7 @@ export class WritebackError extends Error {
 export interface WritebackOptions {
   idempotencyKey?: string | null;
   expectedEtag?: string | null;
+  disableFuzzyDuplicatePropagation?: boolean;
   fetchFn?: typeof fetch;
   envelopeKey?: string;
   clientId?: string;
@@ -230,11 +236,11 @@ interface ResolvedCreateVideoCall {
 function resolveCreateVideoCall(req: CreateEventRequest): ResolvedCreateVideoCall {
   if (req.videoCallMode === "custom_url") {
     const normalized = normalizeCustomConferenceUrl(req.customConferenceUrl);
-    if (!normalized) {
+    if (!normalized || normalized.length > MAX_GOOGLE_EXTENDED_PROP_VALUE_LENGTH) {
       throw new WritebackError(
         400,
         "INVALID_CONFERENCE_URL",
-        "Enter a valid https:// video call link",
+        "Enter a valid https:// video call link (up to 1,024 characters)",
       );
     }
     return { mode: "custom_url", customUrl: normalized };
@@ -309,6 +315,143 @@ function computeCreateFingerprint(req: CreateEventRequest, timeZone: string): st
     attendeeEmails: (normalizeEmailList(req.attendeeEmails) ?? []).slice().sort(),
     createMeetLink: video.mode === "google_meet",
     ...(video.mode === "custom_url" ? { customConferenceUrl: video.customUrl } : {}),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
+}
+
+function normalizeSplitTimingHashToken(field?: {
+  date?: string | null;
+  dateTime?: string | null;
+}): string {
+  if (!field) return "";
+  if (field.date && !field.dateTime) {
+    return `d:${field.date.slice(0, 10)}`;
+  }
+  if (field.dateTime) {
+    const parsed = Date.parse(field.dateTime);
+    return Number.isFinite(parsed) ? `t:${parsed}` : `t:${field.dateTime}`;
+  }
+  return "";
+}
+
+function resolveComparableConferenceIdentity(item: {
+  conferenceData?: GoogleConferencePayload | null;
+  hangoutLink?: string | null;
+  extendedProperties?: {
+    shared?: Record<string, string>;
+  };
+}): string {
+  const custom = (
+    item.extendedProperties?.shared?.[DAVECAL_CONFERENCE_URL_PROP] ?? ""
+  ).trim();
+  if (custom) {
+    return `custom:${custom}`;
+  }
+  const videoEntryUri =
+    item.conferenceData?.entryPoints
+      ?.find((ep) => ep.entryPointType === "video" && Boolean(ep.uri?.trim()))
+      ?.uri?.trim() ??
+    item.conferenceData?.entryPoints
+      ?.find((ep) => Boolean(ep.uri?.trim()))
+      ?.uri?.trim() ??
+    null;
+  if (videoEntryUri) {
+    return `uri:${videoEntryUri}`;
+  }
+  if (item.conferenceData?.conferenceId?.trim()) {
+    return `id:${item.conferenceData.conferenceId.trim()}`;
+  }
+  if (item.hangoutLink?.trim()) {
+    return `uri:${item.hangoutLink.trim()}`;
+  }
+  if (item.conferenceData?.createRequest) {
+    return `pending:${item.conferenceData.createRequest.conferenceSolutionKey.type}`;
+  }
+  return "none";
+}
+
+function isConferenceIdentityCompatibleWithStored(params: {
+  storedIdentity: string | undefined;
+  liveItem: {
+    conferenceData?: GoogleConferencePayload | null;
+    hangoutLink?: string | null;
+    extendedProperties?: { shared?: Record<string, string> };
+  };
+  expectedMeetRequestId?: string;
+}): boolean {
+  if (!params.storedIdentity) {
+    return true;
+  }
+  const liveIdentity = resolveComparableConferenceIdentity(params.liveItem);
+  const liveReqId = params.liveItem.conferenceData?.createRequest?.requestId;
+  if (
+    params.expectedMeetRequestId &&
+    liveReqId &&
+    liveReqId !== params.expectedMeetRequestId
+  ) {
+    return false;
+  }
+  if (params.storedIdentity === "pending:hangoutsMeet") {
+    return (
+      liveIdentity === "pending:hangoutsMeet" ||
+      liveIdentity.toLowerCase().startsWith("uri:https://meet.google.com/")
+    );
+  }
+  return liveIdentity === params.storedIdentity;
+}
+
+function computeSplitComparableContentHash(item: {
+  summary?: string | null;
+  location?: string | null;
+  description?: string | null;
+  start?: { date?: string | null; dateTime?: string | null };
+  end?: { date?: string | null; dateTime?: string | null };
+  attendees?: GoogleEventAttendee[];
+  conferenceData?: GoogleConferencePayload | null;
+  hangoutLink?: string | null;
+  extendedProperties?: {
+    shared?: Record<string, string>;
+  };
+}): string {
+  const canonical = {
+    summary: (item.summary ?? "").trim(),
+    location: (item.location ?? "").trim(),
+    description: item.description ?? "",
+    start: normalizeSplitTimingHashToken(item.start),
+    end: normalizeSplitTimingHashToken(item.end),
+    attendees: (item.attendees ?? [])
+      .map((a) => (a.email ?? "").trim().toLowerCase())
+      .filter(Boolean)
+      .sort(),
+    hasNativeMeet: Boolean(item.conferenceData || item.hangoutLink),
+    customConferenceUrl: (
+      item.extendedProperties?.shared?.[DAVECAL_CONFERENCE_URL_PROP] ?? ""
+    ).trim(),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
+}
+
+function computeSplitRequestFingerprint(
+  eventId: string,
+  request: UpdateEventRequest,
+  timeZone: string,
+): string {
+  const canonical = {
+    eventId,
+    scope: request.scope ?? "following",
+    timeZone,
+    title: request.title !== undefined ? request.title.trim() : null,
+    isAllDay: request.isAllDay ?? null,
+    startIso: request.startIso ?? null,
+    endIso: request.endIso ?? null,
+    location: request.location !== undefined ? request.location.trim() || null : undefined,
+    description: request.description ?? undefined,
+    attendeeEmails:
+      request.attendeeEmails !== undefined
+        ? (normalizeEmailList(request.attendeeEmails) ?? []).slice().sort()
+        : undefined,
+    videoCallMode: request.videoCallMode ?? null,
+    customConferenceUrl: request.customConferenceUrl?.trim() ?? null,
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
 }
@@ -462,19 +605,32 @@ function isPrivateOrConfidentialVisibility(visibility: string | undefined): bool
 function projectGoogleItemForCalendarRole(
   item: GoogleEventWithRecurrence,
   accessRole: string,
+  options?: {
+    stripSelf?: boolean;
+    isCrossAccountMirror?: boolean;
+    destinationAccountEmail?: string;
+  },
 ): GoogleEventItem | null {
-  if (accessRole === "none") {
+  if (
+    accessRole !== "owner" &&
+    accessRole !== "writer" &&
+    accessRole !== "writerWithoutPrivateAccess" &&
+    accessRole !== "reader" &&
+    accessRole !== "freeBusyReader"
+  ) {
     return null;
   }
   if (
     accessRole === "freeBusyReader" ||
-    (accessRole === "reader" && isPrivateOrConfidentialVisibility(item.visibility))
+    ((accessRole === "reader" || accessRole === "writerWithoutPrivateAccess") &&
+      isPrivateOrConfidentialVisibility(item.visibility))
   ) {
     return {
       id: item.id,
       iCalUID: item.iCalUID,
       status: item.status,
       summary: "(No title)",
+      visibility: item.visibility,
       start: item.start,
       end: item.end,
       recurringEventId: item.recurringEventId,
@@ -482,11 +638,29 @@ function projectGoogleItemForCalendarRole(
       updated: item.updated,
     };
   }
+  let nextAttendees = item.attendees;
+  if (nextAttendees) {
+    if (options?.isCrossAccountMirror && item.guestsCanSeeOtherGuests === false) {
+      const destLower = options.destinationAccountEmail?.trim().toLowerCase() ?? "";
+      const orgLower = item.organizer?.email?.trim().toLowerCase() ?? "";
+      nextAttendees = nextAttendees.filter((att) => {
+        const emailLower = att.email?.trim().toLowerCase() ?? "";
+        if (!emailLower) return false;
+        return Boolean(att.organizer) || emailLower === orgLower || emailLower === destLower;
+      });
+    }
+    if (options?.stripSelf ?? true) {
+      nextAttendees = nextAttendees.map(({ self: _self, ...rest }) => rest);
+    }
+  }
   return {
     ...item,
-    ...(item.attendees
+    ...(nextAttendees !== undefined ? { attendees: nextAttendees } : {}),
+    ...(options?.isCrossAccountMirror && item.extendedProperties?.private
       ? {
-          attendees: item.attendees.map(({ self: _self, ...rest }) => rest),
+          extendedProperties: item.extendedProperties.shared
+            ? { shared: item.extendedProperties.shared }
+            : undefined,
         }
       : {}),
   };
@@ -530,6 +704,34 @@ async function mirrorUpsertsAcrossSameGoogleCalendar(
 
   return db.withTransaction(async (tx) => {
     await acquireGlobalSeqLock(tx);
+    const sourceIds = Array.from(
+      new Set(items.map((item) => item.id).filter(Boolean)),
+    );
+    if (sourceIds.length === 0) return [];
+    const liveSourcesRes = await tx.query<{
+      google_event_id: string;
+      etag: string | null;
+      deleted_at: string | Date | null;
+    }>(
+      `SELECT google_event_id, etag, deleted_at
+       FROM events
+       WHERE sub_calendar_id = $1
+         AND google_event_id = ANY($2::text[])`,
+      [excludeSubCalendarId, sourceIds],
+    );
+    const liveSourceByGoogleId = new Map(
+      liveSourcesRes.rows.map((r) => [r.google_event_id, r]),
+    );
+    const freshItems = items.filter((item) => {
+      const liveSource = liveSourceByGoogleId.get(item.id);
+      return (
+        Boolean(liveSource) &&
+        liveSource!.deleted_at === null &&
+        liveSource!.etag === (item.etag ?? null)
+      );
+    });
+    if (freshItems.length === 0) return [];
+
     // Re-resolve destination permissions inside the global lock so a concurrent access downgrade
     // cannot be overwritten with stale pre-lock details.
     const mirrors = await findSameGoogleCalendarMirrors(tx, googleCalendarId, excludeSubCalendarId);
@@ -537,8 +739,12 @@ async function mirrorUpsertsAcrossSameGoogleCalendar(
 
     const batchInputs: NormalizedGoogleEventWriteInput[] = [];
     for (const mirror of mirrors) {
-      for (const item of items) {
-        const projected = projectGoogleItemForCalendarRole(item, mirror.access_role);
+      for (const item of freshItems) {
+        const projected = projectGoogleItemForCalendarRole(item, mirror.access_role, {
+          stripSelf: true,
+          isCrossAccountMirror: true,
+          destinationAccountEmail: mirror.account_email,
+        });
         if (!projected) continue;
         batchInputs.push({
           accountId: mirror.account_id,
@@ -597,6 +803,8 @@ async function propagateOrganizerICalUidUpdate(
 
   const selectSiblingsSql = `
     SELECT e.google_event_id,
+           e.recurring_event_id,
+           e.html_link,
            e.etag,
            e.sub_calendar_id,
            e.account_id,
@@ -625,8 +833,28 @@ async function propagateOrganizerICalUidUpdate(
 
   return db.withTransaction(async (tx) => {
     await acquireGlobalSeqLock(tx);
+    const liveSourceRes = await tx.query<{
+      etag: string | null;
+      deleted_at: string | Date | null;
+    }>(
+      `SELECT etag, deleted_at
+       FROM events
+       WHERE sub_calendar_id = $1 AND google_event_id = $2
+       LIMIT 1`,
+      [row.sub_calendar_id, updatedItem.id],
+    );
+    const liveSource = liveSourceRes.rows[0];
+    if (
+      !liveSource ||
+      liveSource.deleted_at !== null ||
+      liveSource.etag !== (updatedItem.etag ?? null)
+    ) {
+      return [];
+    }
     const siblingRows = await tx.query<{
       google_event_id: string;
+      recurring_event_id: string | null;
+      html_link: string | null;
       etag: string | null;
       sub_calendar_id: string;
       account_id: string;
@@ -641,9 +869,16 @@ async function propagateOrganizerICalUidUpdate(
         {
           ...updatedItem,
           id: sib.google_event_id,
+          recurringEventId: sib.recurring_event_id ?? undefined,
+          htmlLink: sib.html_link ?? undefined,
           etag: sib.etag ?? undefined,
         },
         sib.access_role,
+        {
+          stripSelf: true,
+          isCrossAccountMirror: true,
+          destinationAccountEmail: sib.account_email,
+        },
       );
       if (!projected) continue;
       batchInputs.push({
@@ -856,7 +1091,10 @@ async function upsertEventWithConcurrencyGuard(
   startWatermarkCursor: string,
   options: WritebackOptions,
   overrideSelfResponseStatus?: ResponseStatus,
-): Promise<CalendarEventRecord> {
+): Promise<{
+  record: CalendarEventRecord;
+  itemToMirror: GoogleEventWithRecurrence | null;
+}> {
   const startSeqBig = BigInt(startWatermarkCursor);
 
   const upsertWithSelfOverride = async (
@@ -882,20 +1120,45 @@ async function upsertEventWithConcurrencyGuard(
 
   const firstAttempt = await db.withTransaction(async (tx) => {
     await acquireGlobalSeqLock(tx);
-    await assertSubCalendarAccessInTx(tx, target.subCalendarId, { requireWritable: true });
+    const liveRole = await assertSubCalendarAccessInTx(tx, target.subCalendarId, {
+      requireWritable: true,
+    });
     const existing = await selectExistingEventInTx(tx, target.subCalendarId, item.id);
     if (existing && existing.changeSeqBig > startSeqBig) {
       if (existing.etag === (item.etag ?? null) && existing.deletedAt === null) {
-        return { kind: "done" as const, record: existing.record };
+        return {
+          kind: "done" as const,
+          record: existing.record,
+          itemToMirror: null,
+        };
       }
       return { kind: "stale_race" as const, existing };
     }
-    const saved = await upsertWithSelfOverride(tx, item);
-    return { kind: "done" as const, record: saved };
+    const projected = projectGoogleItemForCalendarRole(
+      item as GoogleEventWithRecurrence,
+      liveRole,
+      { stripSelf: false },
+    );
+    if (!projected) {
+      throw new WritebackError(
+        403,
+        "CALENDAR_ACCESS_REVOKED",
+        "Calendar access was revoked while saving event",
+      );
+    }
+    const saved = await upsertWithSelfOverride(tx, projected);
+    return {
+      kind: "done" as const,
+      record: saved,
+      itemToMirror: item as GoogleEventWithRecurrence,
+    };
   });
 
   if (firstAttempt.kind === "done") {
-    return firstAttempt.record;
+    return {
+      record: firstAttempt.record,
+      itemToMirror: firstAttempt.itemToMirror,
+    };
   }
 
   // A concurrent write or sync committed to this row while our write was in flight:
@@ -928,19 +1191,49 @@ async function upsertEventWithConcurrencyGuard(
 
   return db.withTransaction(async (tx) => {
     await acquireGlobalSeqLock(tx);
-    await assertSubCalendarAccessInTx(tx, target.subCalendarId, { requireWritable: true });
+    const liveRole = await assertSubCalendarAccessInTx(tx, target.subCalendarId, {
+      requireWritable: true,
+    });
     const current = await selectExistingEventInTx(tx, target.subCalendarId, item.id);
     if (cancelledOnGoogle) {
       await tombstoneEvent(tx, target.subCalendarId, item.id);
+      await mirrorTombstonesAcrossSameGoogleCalendarInTx(
+        tx,
+        target.googleCalendarId,
+        target.subCalendarId,
+        [item.id],
+      );
       if (current) {
-        return { ...current.record, status: "cancelled", deletedAt: new Date().toISOString() };
+        return {
+          record: {
+            ...current.record,
+            status: "cancelled",
+            deletedAt: new Date().toISOString(),
+          },
+          itemToMirror: null,
+        };
       }
       throw new WritebackError(404, "EVENT_NOT_FOUND", "Event was deleted concurrently");
     }
     if (current && current.etag === (authoritative!.etag ?? null) && current.deletedAt === null) {
-      return current.record;
+      return {
+        record: current.record,
+        itemToMirror: authoritative!,
+      };
     }
-    const authAttendees = authoritative!.attendees ?? [];
+    const projectedAuth = projectGoogleItemForCalendarRole(
+      authoritative!,
+      liveRole,
+      { stripSelf: false },
+    );
+    if (!projectedAuth) {
+      throw new WritebackError(
+        403,
+        "CALENDAR_ACCESS_REVOKED",
+        "Calendar access was revoked while saving event",
+      );
+    }
+    const authAttendees = projectedAuth.attendees ?? [];
     const authSelfIdx = resolveSingleParticipantIndex(
       authAttendees,
       target.accountEmail,
@@ -955,7 +1248,7 @@ async function upsertEventWithConcurrencyGuard(
       accountEmail: target.accountEmail,
       subCalendarId: target.subCalendarId,
       calendarTimeZone: target.calendarTimeZone,
-      item: authoritative!,
+      item: projectedAuth,
     });
     if (
       authSelfStatus &&
@@ -969,9 +1262,15 @@ async function upsertEventWithConcurrencyGuard(
         saved.id,
         authSelfStatus,
       ]);
-      return { ...saved, selfResponseStatus: authSelfStatus };
+      return {
+        record: { ...saved, selfResponseStatus: authSelfStatus },
+        itemToMirror: authoritative!,
+      };
     }
-    return saved;
+    return {
+      record: saved,
+      itemToMirror: authoritative!,
+    };
   });
 }
 
@@ -1119,7 +1418,8 @@ export async function createCalendarEvent(
       ? appendVideoCallLineToDescription(request.description, video.customUrl)
       : request.description;
 
-  const insertPayload: GoogleEventWritePayload = {
+  const meetRequestId = idempotencyKey || randomUUID();
+  const baseInsertPayload: GoogleEventWritePayload = {
     ...(deterministicId ? { id: deterministicId } : {}),
     summary: request.title.trim(),
     ...timing,
@@ -1130,28 +1430,42 @@ export async function createCalendarEvent(
     ...(attendeeEmails !== undefined
       ? { attendees: buildAttendeesFromEmails(attendeeEmails) }
       : {}),
-    extendedProperties: {
-      private: {
-        davecalReqHash: reqFingerprint,
-      },
-      ...(video.mode === "custom_url" && video.customUrl
-        ? {
+    ...(video.mode === "custom_url" && video.customUrl
+      ? {
+          extendedProperties: {
             shared: {
               [DAVECAL_CONFERENCE_URL_PROP]: video.customUrl,
             },
-          }
-        : {}),
-    },
+          },
+        }
+      : {}),
     ...(video.mode === "google_meet"
       ? {
           conferenceData: {
             createRequest: {
-              requestId: idempotencyKey || randomUUID(),
+              requestId: meetRequestId,
               conferenceSolutionKey: { type: "hangoutsMeet" },
             },
           },
         }
       : {}),
+  };
+  const initialCreateContentHash =
+    computeSplitComparableContentHash(baseInsertPayload);
+  const initialCreateConfIdentity =
+    resolveComparableConferenceIdentity(baseInsertPayload);
+  const insertPayload: GoogleEventWritePayload = {
+    ...baseInsertPayload,
+    extendedProperties: {
+      private: {
+        davecalReqHash: reqFingerprint,
+        davecalCreateContentHash: initialCreateContentHash,
+        davecalCreateConfIdentity: initialCreateConfIdentity,
+      },
+      ...(baseInsertPayload.extendedProperties?.shared
+        ? { shared: baseInsertPayload.extendedProperties.shared }
+        : {}),
+    },
   };
 
   let replayed = false;
@@ -1188,17 +1502,42 @@ export async function createCalendarEvent(
               return existing;
             }
 
+            // Revised draft retry: verify the event on Google was not modified externally since creation.
+            const storedCreateContentHash =
+              existing.extendedProperties?.private?.davecalCreateContentHash;
+            const storedCreateConfIdentity =
+              existing.extendedProperties?.private?.davecalCreateConfIdentity;
+            const liveCreateContentHash =
+              computeSplitComparableContentHash(existing);
+            if (
+              !priorFingerprint ||
+              (storedCreateContentHash &&
+                storedCreateContentHash !== liveCreateContentHash) ||
+              !isConferenceIdentityCompatibleWithStored({
+                storedIdentity: storedCreateConfIdentity,
+                liveItem: existing,
+                expectedMeetRequestId: meetRequestId,
+              })
+            ) {
+              throw new WritebackError(
+                409,
+                "ETAG_CONFLICT",
+                "Event was modified on Google Calendar before retry; refresh and retry",
+              );
+            }
+
             // User deliberately edited draft fields before retrying: apply full updated payload,
             // including explicit attendee removals (attendees: []) and video call transitions.
             const existingHasNativeMeet = Boolean(
               existing.conferenceData || existing.hangoutLink,
             );
             const wantMeet = video.mode === "google_meet";
+            const retryMeetReqId = `${idempotencyKey ?? deterministicId}-meet`;
             const patchConference =
               wantMeet && !existingHasNativeMeet
                 ? {
                     createRequest: {
-                      requestId: `${idempotencyKey ?? deterministicId}-meet`,
+                      requestId: retryMeetReqId,
                       conferenceSolutionKey: { type: "hangoutsMeet" as const },
                     },
                   }
@@ -1206,28 +1545,52 @@ export async function createCalendarEvent(
                   ? null
                   : undefined;
 
-            const patchPayload: GoogleEventWritePayload = {
+            const candidateTiming = buildGoogleTimingFields({
+              startIso: request.startIso,
+              endIso: request.endIso,
+              isAllDay,
+              timeZone,
+              clearOpposite: true,
+            });
+            const candidateAttendees = buildAttendeesFromEmails(attendeeEmails ?? []);
+            const candidateSharedProps = {
+              ...(existing.extendedProperties?.shared ?? {}),
+              [DAVECAL_CONFERENCE_URL_PROP]:
+                video.mode === "custom_url" && video.customUrl ? video.customUrl : "",
+            };
+            const projectedRetryState = {
               summary: request.title.trim(),
-              ...buildGoogleTimingFields({
-                startIso: request.startIso,
-                endIso: request.endIso,
-                isAllDay,
-                timeZone,
-                clearOpposite: true,
-              }),
+              ...candidateTiming,
               location: effectiveCreateLocation,
               description: effectiveCreateDescription ?? null,
-              attendees: buildAttendeesFromEmails(attendeeEmails ?? []),
+              attendees: candidateAttendees,
+              conferenceData:
+                patchConference === null
+                  ? undefined
+                  : (patchConference ?? existing.conferenceData),
+              hangoutLink:
+                patchConference === null ? undefined : existing.hangoutLink,
+              extendedProperties: { shared: candidateSharedProps },
+            };
+            const nextCreateContentHash =
+              computeSplitComparableContentHash(projectedRetryState);
+            const nextCreateConfIdentity =
+              resolveComparableConferenceIdentity(projectedRetryState);
+
+            const patchPayload: GoogleEventWritePayload = {
+              summary: request.title.trim(),
+              ...candidateTiming,
+              location: effectiveCreateLocation,
+              description: effectiveCreateDescription ?? null,
+              attendees: candidateAttendees,
               extendedProperties: {
                 private: {
                   ...(existing.extendedProperties?.private ?? {}),
                   davecalReqHash: reqFingerprint,
+                  davecalCreateContentHash: nextCreateContentHash,
+                  davecalCreateConfIdentity: nextCreateConfIdentity,
                 },
-                shared: {
-                  ...(existing.extendedProperties?.shared ?? {}),
-                  [DAVECAL_CONFERENCE_URL_PROP]:
-                    video.mode === "custom_url" && video.customUrl ? video.customUrl : "",
-                },
+                shared: candidateSharedProps,
               },
               ...(patchConference !== undefined ? { conferenceData: patchConference } : {}),
             };
@@ -1251,7 +1614,7 @@ export async function createCalendarEvent(
     throw mapGoogleWriteError(err);
   }
 
-  const event = await upsertEventWithConcurrencyGuard(
+  const { record: event, itemToMirror } = await upsertEventWithConcurrencyGuard(
     db,
     {
       accountId: request.accountId,
@@ -1265,12 +1628,14 @@ export async function createCalendarEvent(
     options,
   );
 
-  await mirrorUpsertsAcrossSameGoogleCalendar(
-    db,
-    target.google_calendar_id,
-    target.sub_calendar_id,
-    [savedGoogleItem],
-  );
+  if (itemToMirror) {
+    await mirrorUpsertsAcrossSameGoogleCalendar(
+      db,
+      target.google_calendar_id,
+      target.sub_calendar_id,
+      [itemToMirror],
+    );
+  }
 
   return { event, replayed };
 }
@@ -1363,11 +1728,11 @@ function buildUpdatePayloadFromRequest(
       conferenceDataVersion = 1;
     } else if (request.videoCallMode === "custom_url") {
       const customUrl = normalizeCustomConferenceUrl(request.customConferenceUrl);
-      if (!customUrl) {
+      if (!customUrl || customUrl.length > MAX_GOOGLE_EXTENDED_PROP_VALUE_LENGTH) {
         throw new WritebackError(
           400,
           "INVALID_CONFERENCE_URL",
-          "Enter a valid https:// video call link",
+          "Enter a valid https:// video call link (up to 1,024 characters)",
         );
       }
       payload.conferenceData = null;
@@ -1513,7 +1878,14 @@ function toSafeCreateFromMasterAndPatch(
       },
     };
   } else if (request.videoCallMode === "google_meet") {
-    if (!conferenceData) {
+    const isExistingMeet = Boolean(
+      conferenceData?.createRequest?.conferenceSolutionKey?.type === "hangoutsMeet" ||
+        conferenceData?.conferenceSolution?.key?.type === "hangoutsMeet" ||
+        conferenceData?.entryPoints?.some((ep) =>
+          ep.uri?.toLowerCase().includes("meet.google.com"),
+        ),
+    );
+    if (!conferenceData || !isExistingMeet) {
       conferenceData = {
         createRequest: {
           requestId: `${splitSeriesId}-meet`,
@@ -1540,11 +1912,11 @@ function toSafeCreateFromMasterAndPatch(
     };
   } else if (request.videoCallMode === "custom_url") {
     const customUrl = normalizeCustomConferenceUrl(request.customConferenceUrl);
-    if (!customUrl) {
+    if (!customUrl || customUrl.length > MAX_GOOGLE_EXTENDED_PROP_VALUE_LENGTH) {
       throw new WritebackError(
         400,
         "INVALID_CONFERENCE_URL",
-        "Enter a valid https:// video call link",
+        "Enter a valid https:// video call link (up to 1,024 characters)",
       );
     }
     conferenceData = undefined;
@@ -1703,7 +2075,9 @@ export async function updateCalendarEvent(
     if (row.deleted_at !== null) {
       throw new WritebackError(404, "EVENT_NOT_FOUND", `Event ${eventId} not found`);
     }
-    const duplicateSiblings = await findWritableDuplicateAppointments(db, row);
+    const duplicateSiblings = options.disableFuzzyDuplicatePropagation
+      ? []
+      : await findWritableDuplicateAppointments(db, row);
     const { payload: patchPayload, conferenceDataVersion } = buildUpdatePayloadFromRequest(
       request,
       row,
@@ -1734,7 +2108,7 @@ export async function updateCalendarEvent(
       throw mapGoogleWriteError(err);
     }
 
-    const saved = await upsertEventWithConcurrencyGuard(
+    const { record: saved, itemToMirror } = await upsertEventWithConcurrencyGuard(
       db,
       {
         accountId: row.account_id,
@@ -1748,13 +2122,17 @@ export async function updateCalendarEvent(
       options,
     );
 
-    const sameCalendarMirrors = await mirrorUpsertsAcrossSameGoogleCalendar(
-      db,
-      row.google_calendar_id,
-      row.sub_calendar_id,
-      [updatedItem],
-    );
-    const organizerICalMirrors = await propagateOrganizerICalUidUpdate(db, row, updatedItem);
+    const sameCalendarMirrors = itemToMirror
+      ? await mirrorUpsertsAcrossSameGoogleCalendar(
+          db,
+          row.google_calendar_id,
+          row.sub_calendar_id,
+          [itemToMirror],
+        )
+      : [];
+    const organizerICalMirrors = itemToMirror
+      ? await propagateOrganizerICalUidUpdate(db, row, itemToMirror)
+      : [];
 
     const duplicateUpdated: CalendarEventRecord[] = [];
     for (const dup of duplicateSiblings) {
@@ -1781,27 +2159,30 @@ export async function updateCalendarEvent(
               fetchFn,
             }),
         );
-        const dupSaved = await upsertEventWithConcurrencyGuard(
-          db,
-          {
-            accountId: dup.account_id,
-            accountEmail: dup.account_email,
-            subCalendarId: dup.sub_calendar_id,
-            googleCalendarId: dup.google_calendar_id,
-            calendarTimeZone: dup.calendar_time_zone,
-          },
-          dupGoogleItem,
-          startWatermark.cursor,
-          options,
-        );
+        const { record: dupSaved, itemToMirror: dupItemToMirror } =
+          await upsertEventWithConcurrencyGuard(
+            db,
+            {
+              accountId: dup.account_id,
+              accountEmail: dup.account_email,
+              subCalendarId: dup.sub_calendar_id,
+              googleCalendarId: dup.google_calendar_id,
+              calendarTimeZone: dup.calendar_time_zone,
+            },
+            dupGoogleItem,
+            startWatermark.cursor,
+            options,
+          );
         duplicateUpdated.push(dupSaved);
-        const dupMirrors = await mirrorUpsertsAcrossSameGoogleCalendar(
-          db,
-          dup.google_calendar_id,
-          dup.sub_calendar_id,
-          [dupGoogleItem],
-        );
-        duplicateUpdated.push(...dupMirrors);
+        if (dupItemToMirror) {
+          const dupMirrors = await mirrorUpsertsAcrossSameGoogleCalendar(
+            db,
+            dup.google_calendar_id,
+            dup.sub_calendar_id,
+            [dupItemToMirror],
+          );
+          duplicateUpdated.push(...dupMirrors);
+        }
       } catch {
         // Best-effort secondary calendar duplicate propagation: never fail the primary edit.
       }
@@ -1821,6 +2202,7 @@ export async function updateCalendarEvent(
   );
 
   const tz = row.time_zone || row.calendar_time_zone || "UTC";
+  const splitReqFingerprint = computeSplitRequestFingerprint(eventId, request, tz);
   let originalStartBoundaryMs =
     parseOriginalStartMsFromGoogleInstanceId(row.google_event_id, tz) ??
     (row.is_all_day
@@ -1841,6 +2223,102 @@ export async function updateCalendarEvent(
         clientSecret: options.clientSecret,
       },
       async (accessToken, fetchFn) => {
+        const recoverOrPatchExistingSplitSeries = async (
+          existingSplit: GoogleEventWithRecurrence,
+        ): Promise<GoogleEventWithRecurrence> => {
+          const storedReqHash =
+            existingSplit.extendedProperties?.private?.davecalSplitReqHash;
+          if (storedReqHash && storedReqHash === splitReqFingerprint) {
+            return existingSplit;
+          }
+          const storedContentHash =
+            existingSplit.extendedProperties?.private?.davecalSplitContentHash;
+          const storedConfIdentity =
+            existingSplit.extendedProperties?.private?.davecalSplitConfIdentity;
+          const liveContentHash = computeSplitComparableContentHash(existingSplit);
+          if (
+            (storedContentHash && storedContentHash !== liveContentHash) ||
+            !isConferenceIdentityCompatibleWithStored({
+              storedIdentity: storedConfIdentity,
+              liveItem: existingSplit,
+              expectedMeetRequestId: `${splitSeriesId}-meet`,
+            })
+          ) {
+            throw new WritebackError(
+              409,
+              "ETAG_CONFLICT",
+              "Split recurring series was modified on Google Calendar; refresh and retry",
+            );
+          }
+          const prePatch = buildUpdatePayloadFromRequest(
+            request,
+            row,
+            options.idempotencyKey,
+          );
+          const projectedNext = {
+            summary: prePatch.payload.summary ?? existingSplit.summary,
+            location:
+              prePatch.payload.location !== undefined
+                ? prePatch.payload.location
+                : existingSplit.location,
+            description:
+              prePatch.payload.description !== undefined
+                ? prePatch.payload.description
+                : existingSplit.description,
+            start: prePatch.payload.start ?? existingSplit.start,
+            end: prePatch.payload.end ?? existingSplit.end,
+            attendees: prePatch.payload.attendees ?? existingSplit.attendees,
+            conferenceData:
+              prePatch.payload.conferenceData === null
+                ? undefined
+                : (prePatch.payload.conferenceData ?? existingSplit.conferenceData),
+            hangoutLink:
+              prePatch.payload.conferenceData === null
+                ? undefined
+                : existingSplit.hangoutLink,
+            extendedProperties: {
+              shared: {
+                ...(existingSplit.extendedProperties?.shared ?? {}),
+                ...(prePatch.payload.extendedProperties?.shared ?? {}),
+              },
+            },
+          };
+          const nextContentHash = computeSplitComparableContentHash(projectedNext);
+          const nextConfIdentity = resolveComparableConferenceIdentity(projectedNext);
+          const patchPayloadWithHashes: GoogleEventWritePayload = {
+            ...prePatch.payload,
+            extendedProperties: {
+              private: {
+                ...(existingSplit.extendedProperties?.private ?? {}),
+                ...(prePatch.payload.extendedProperties?.private ?? {}),
+                davecalSplitReqHash: splitReqFingerprint,
+                davecalSplitContentHash: nextContentHash,
+                davecalSplitConfIdentity: nextConfIdentity,
+              },
+              ...(existingSplit.extendedProperties?.shared ||
+              prePatch.payload.extendedProperties?.shared
+                ? {
+                    shared: {
+                      ...(existingSplit.extendedProperties?.shared ?? {}),
+                      ...(prePatch.payload.extendedProperties?.shared ?? {}),
+                    },
+                  }
+                : {}),
+            },
+          };
+          return patchGoogleEvent(
+            accessToken,
+            row.google_calendar_id,
+            splitSeriesId,
+            patchPayloadWithHashes,
+            {
+              ifMatch: existingSplit.etag,
+              conferenceDataVersion: prePatch.conferenceDataVersion,
+              fetchFn,
+            },
+          );
+        };
+
         // Check deterministic split series FIRST so recovery succeeds even if Google removed the old occurrence.
         let preExistingSplit: GoogleEventWithRecurrence | null = null;
         try {
@@ -1858,30 +2336,24 @@ export async function updateCalendarEvent(
 
         const masterId = row.recurring_event_id!;
         const { timeMin, timeMax } = computeSyncWindow(now);
-        try {
-          instancesBeforeSplit = await listGoogleEventInstances(
-            accessToken,
-            row.google_calendar_id,
-            masterId,
-            { timeMin, timeMax, showDeleted: true },
-            fetchFn,
-          );
-        } catch {
-          instancesBeforeSplit = [];
-        }
+        const isRecoveringExistingSplit = Boolean(
+          preExistingSplit && preExistingSplit.status !== "cancelled",
+        );
 
-        if (preExistingSplit && preExistingSplit.status !== "cancelled") {
-          const prePatch = buildUpdatePayloadFromRequest(request, row, options.idempotencyKey);
-          createdOrRecoveredSeries = await patchGoogleEvent(
-            accessToken,
-            row.google_calendar_id,
-            splitSeriesId,
-            prePatch.payload,
-            {
-              ifMatch: preExistingSplit.etag,
-              conferenceDataVersion: prePatch.conferenceDataVersion,
+        if (isRecoveringExistingSplit) {
+          try {
+            instancesBeforeSplit = await listGoogleEventInstances(
+              accessToken,
+              row.google_calendar_id,
+              masterId,
+              { timeMin, timeMax, showDeleted: true },
               fetchFn,
-            },
+            );
+          } catch {
+            instancesBeforeSplit = [];
+          }
+          createdOrRecoveredSeries = await recoverOrPatchExistingSplitSeries(
+            preExistingSplit!,
           );
           splitOccurrences = await fetchVerifiedWindowOccurrences(
             accessToken,
@@ -1892,6 +2364,14 @@ export async function updateCalendarEvent(
           );
           return;
         }
+
+        instancesBeforeSplit = await listGoogleEventInstances(
+          accessToken,
+          row.google_calendar_id,
+          masterId,
+          { timeMin, timeMax, showDeleted: true },
+          fetchFn,
+        );
 
         if (row.deleted_at !== null) {
           throw new WritebackError(404, "EVENT_NOT_FOUND", `Event ${eventId} not found`);
@@ -1923,6 +2403,21 @@ export async function updateCalendarEvent(
 
         if (originalStartBoundaryMs <= masterStartMs || !master.recurrence?.length) {
           const directPatch = buildUpdatePayloadFromRequest(request, row, options.idempotencyKey);
+          if (master.recurrence?.length && directPatch.payload.start) {
+            try {
+              directPatch.payload.recurrence = shiftRecurrenceRulesForNewStart({
+                recurrence: master.recurrence,
+                originalStart: master.start ?? originalStart,
+                newStart: directPatch.payload.start,
+                calendarTimeZone: tz,
+              });
+            } catch (err) {
+              if (err instanceof UnsupportedRecurrenceDayShiftError) {
+                throw new WritebackError(400, "UNSUPPORTED_RECURRENCE_DAY_SHIFT", err.message);
+              }
+              throw err;
+            }
+          }
           createdOrRecoveredSeries = await patchGoogleEvent(
             accessToken,
             row.google_calendar_id,
@@ -1945,41 +2440,104 @@ export async function updateCalendarEvent(
         }
 
         let priorCount: number | undefined;
-        if (parseRruleCount(master.recurrence) !== null) {
-          if (instancesBeforeSplit.length === 0) {
-            const instTimeMax = originalStart.dateTime
-              ? new Date(new Date(originalStart.dateTime).getTime() - 1000).toISOString()
-              : `${originalStart.date!.slice(0, 10)}T00:00:00.000Z`;
-            instancesBeforeSplit = await listGoogleEventInstances(
-              accessToken,
-              row.google_calendar_id,
-              resolvedMasterId,
-              { timeMax: instTimeMax, showDeleted: true },
-              fetchFn,
+        const masterCount = parseRruleCount(master.recurrence);
+        if (masterCount !== null) {
+          const scheduledSlots = countScheduledRruleSlotsBefore({
+            masterStart: master.start!,
+            masterRecurrence: master.recurrence ?? [],
+            boundaryMs: originalStartBoundaryMs,
+            calendarTimeZone: tz,
+          });
+          if (scheduledSlots === null || scheduledSlots >= masterCount) {
+            throw new WritebackError(
+              400,
+              "UNSUPPORTED_RECURRENCE_SPLIT",
+              "Finite COUNT recurring rule cannot be split safely at this occurrence.",
             );
           }
-          priorCount = instancesBeforeSplit.filter(
-            (inst) =>
-              getGoogleDateComparableMs(inst.originalStartTime ?? inst.start, tz) <
-              originalStartBoundaryMs,
-          ).length;
+          priorCount = scheduledSlots;
         }
 
-        const { masterRecurrence, splitRecurrence } = buildSplitRecurrenceRules({
-          masterRecurrence: master.recurrence,
-          originalStart,
-          priorOccurrenceCount: priorCount,
-          calendarTimeZone: tz,
-        });
+        // Preserve future cancelled single-deleted instances as EXDATEs so splitting never resurrects them.
+        const activeOrigMsSet = new Set<number>();
+        for (const inst of instancesBeforeSplit) {
+          if (inst.status !== "cancelled") {
+            activeOrigMsSet.add(
+              getGoogleDateComparableMs(inst.originalStartTime ?? inst.start, tz),
+            );
+          }
+        }
+        const synthesizedCancelledExdates: string[] = [];
+        for (const inst of instancesBeforeSplit) {
+          if (inst.status !== "cancelled") continue;
+          const origField = inst.originalStartTime ?? inst.start;
+          if (!origField) continue;
+          const origMs = getGoogleDateComparableMs(origField, tz);
+          if (origMs <= originalStartBoundaryMs || activeOrigMsSet.has(origMs)) {
+            continue;
+          }
+          if (origField.date && !origField.dateTime) {
+            synthesizedCancelledExdates.push(
+              `EXDATE;VALUE=DATE:${origField.date.slice(0, 10).replace(/-/g, "")}`,
+            );
+          } else if (origField.dateTime) {
+            const iso = new Date(origField.dateTime).toISOString();
+            synthesizedCancelledExdates.push(
+              `EXDATE:${iso.replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z")}`,
+            );
+          }
+        }
+        const masterRecurrenceWithCancelled =
+          synthesizedCancelledExdates.length > 0 && master.recurrence
+            ? [...master.recurrence, ...synthesizedCancelledExdates]
+            : master.recurrence;
 
-        const newSeriesPayload = toSafeCreateFromMasterAndPatch(
+        const previewSplitPayload = toSafeCreateFromMasterAndPatch(
           master,
           instance,
           request,
           row,
-          splitRecurrence,
+          master.recurrence ?? [],
           splitSeriesId,
         );
+        let masterRecurrence: string[];
+        let splitRecurrence: string[];
+        try {
+          const splitRes = buildSplitRecurrenceRules({
+            masterRecurrence: masterRecurrenceWithCancelled ?? [],
+            originalStart,
+            newStart: previewSplitPayload.start,
+            priorOccurrenceCount: priorCount,
+            calendarTimeZone: tz,
+          });
+          masterRecurrence = splitRes.masterRecurrence;
+          splitRecurrence = splitRes.splitRecurrence;
+        } catch (err) {
+          if (err instanceof UnsupportedRecurrenceDayShiftError) {
+            throw new WritebackError(400, "UNSUPPORTED_RECURRENCE_DAY_SHIFT", err.message);
+          }
+          throw err;
+        }
+
+        const initialSplitContentHash =
+          computeSplitComparableContentHash(previewSplitPayload);
+        const initialSplitConfIdentity =
+          resolveComparableConferenceIdentity(previewSplitPayload);
+        const newSeriesPayload: GoogleEventWritePayload = {
+          ...previewSplitPayload,
+          recurrence: splitRecurrence,
+          extendedProperties: {
+            private: {
+              ...(previewSplitPayload.extendedProperties?.private ?? {}),
+              davecalSplitReqHash: splitReqFingerprint,
+              davecalSplitContentHash: initialSplitContentHash,
+              davecalSplitConfIdentity: initialSplitConfIdentity,
+            },
+            ...(previewSplitPayload.extendedProperties?.shared
+              ? { shared: { ...previewSplitPayload.extendedProperties.shared } }
+              : {}),
+          },
+        };
 
         // 1) Truncate master recurrence rule up to originalStart - 1
         const truncatedMaster = await patchGoogleEvent(
@@ -2009,21 +2567,8 @@ export async function updateCalendarEvent(
               splitSeriesId,
               fetchFn,
             );
-            const conflictPatch = buildUpdatePayloadFromRequest(
-              request,
-              row,
-              options.idempotencyKey,
-            );
-            createdOrRecoveredSeries = await patchGoogleEvent(
-              accessToken,
-              row.google_calendar_id,
-              splitSeriesId,
-              conflictPatch.payload,
-              {
-                ifMatch: existingSplit.etag,
-                conferenceDataVersion: conflictPatch.conferenceDataVersion,
-                fetchFn,
-              },
+            createdOrRecoveredSeries = await recoverOrPatchExistingSplitSeries(
+              existingSplit,
             );
           } else {
             // Probe Google before deciding whether to restore the truncated master.
@@ -2046,21 +2591,8 @@ export async function updateCalendarEvent(
             }
 
             if (recoveredAfterLostReply && recoveredAfterLostReply.status !== "cancelled") {
-              const recoveredPatch = buildUpdatePayloadFromRequest(
-                request,
-                row,
-                options.idempotencyKey,
-              );
-              createdOrRecoveredSeries = await patchGoogleEvent(
-                accessToken,
-                row.google_calendar_id,
-                splitSeriesId,
-                recoveredPatch.payload,
-                {
-                  ifMatch: recoveredAfterLostReply.etag,
-                  conferenceDataVersion: recoveredPatch.conferenceDataVersion,
-                  fetchFn,
-                },
+              createdOrRecoveredSeries = await recoverOrPatchExistingSplitSeries(
+                recoveredAfterLostReply,
               );
             } else if (confirmedMissing) {
               let masterRestored = false;
@@ -2115,7 +2647,9 @@ export async function updateCalendarEvent(
 
   const savedEvents = await db.withTransaction(async (tx) => {
     await acquireGlobalSeqLock(tx);
-    await assertSubCalendarAccessInTx(tx, row.sub_calendar_id, { requireWritable: true });
+    const liveRole = await assertSubCalendarAccessInTx(tx, row.sub_calendar_id, {
+      requireWritable: true,
+    });
 
     const activeLocalSeries = await tx.query<{
       id: string;
@@ -2175,12 +2709,16 @@ export async function updateCalendarEvent(
         recurringEventId: occ.recurringEventId ?? createdOrRecoveredSeries!.id,
       };
       normalizedSplitItems.push(itemWithSeries);
+      const projectedOcc = projectGoogleItemForCalendarRole(itemWithSeries, liveRole, {
+        stripSelf: false,
+      });
+      if (!projectedOcc) continue;
       batchInputs.push({
         accountId: row.account_id,
         accountEmail: row.account_email,
         subCalendarId: row.sub_calendar_id,
         calendarTimeZone: row.calendar_time_zone,
-        item: itemWithSeries,
+        item: projectedOcc,
       });
     }
     const upserted = await upsertNormalizedGoogleEventsBatch(tx, batchInputs, {
@@ -2382,7 +2920,9 @@ export async function deleteCalendarEvent(
     );
   }
 
-  const duplicateSiblings = await findWritableDuplicateAppointments(db, row);
+  const duplicateSiblings = options.disableFuzzyDuplicatePropagation
+    ? []
+    : await findWritableDuplicateAppointments(db, row);
 
   // Single occurrence or standalone event deletion
   try {
@@ -2554,15 +3094,16 @@ export async function rsvpCalendarEvent(
         }
 
         resolvedSelfStatus = request.responseStatus;
-        const nextAttendees = existingAttendees.map((att, idx) =>
-          idx === targetIdx ? { ...att, responseStatus: request.responseStatus } : att,
-        );
+        const targetAttendee: GoogleEventAttendee = {
+          ...existingAttendees[targetIdx],
+          responseStatus: request.responseStatus,
+        };
 
         return await patchGoogleEvent(
           accessToken,
           row.google_calendar_id,
           row.google_event_id,
-          { attendees: nextAttendees },
+          { attendeesOmitted: true, attendees: [targetAttendee] },
           { ifMatch: options.expectedEtag ?? live.etag ?? row.etag ?? undefined, fetchFn },
         );
       },
@@ -2574,7 +3115,7 @@ export async function rsvpCalendarEvent(
     throw mapGoogleWriteError(err);
   }
 
-  const event = await upsertEventWithConcurrencyGuard(
+  const { record: event, itemToMirror } = await upsertEventWithConcurrencyGuard(
     db,
     {
       accountId: row.account_id,
@@ -2588,11 +3129,13 @@ export async function rsvpCalendarEvent(
     options,
     resolvedSelfStatus,
   );
-  await mirrorUpsertsAcrossSameGoogleCalendar(
-    db,
-    row.google_calendar_id,
-    row.sub_calendar_id,
-    [updatedItem],
-  );
+  if (itemToMirror) {
+    await mirrorUpsertsAcrossSameGoogleCalendar(
+      db,
+      row.google_calendar_id,
+      row.sub_calendar_id,
+      [itemToMirror],
+    );
+  }
   return { event };
 }

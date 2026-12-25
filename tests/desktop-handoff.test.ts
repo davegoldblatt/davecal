@@ -419,3 +419,60 @@ test("multi-instance cloud (VERCEL=1) desktop handoff persists single-use ticket
     await db.close();
   }
 });
+
+test("POST /api/auth/desktop-handoff reports effective oauthCallbackOrigin across trusted aliases and explicit GOOGLE_REDIRECT_URI", async () => {
+  const prevEnv = { ...process.env };
+  resetDesktopHandoffStore();
+
+  try {
+    process.env.DAVECAL_OWNER_SECRET = "owner-secret-super-strong-callback-origin-123";
+    process.env.DAVECAL_APP_ORIGIN = "https://calendar.example.com,https://alias.example.com";
+    delete process.env.GOOGLE_REDIRECT_URI;
+    delete process.env.VERCEL;
+    delete process.env.DATABASE_URL;
+
+    // Request arrives on secondary trusted alias; OAuth callback still resolves to primary origin.
+    const aliasRes = await handoffPost(
+      new Request("https://alias.example.com/api/auth/desktop-handoff", {
+        method: "POST",
+        headers: {
+          host: "alias.example.com",
+          authorization: `Bearer ${process.env.DAVECAL_OWNER_SECRET}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(aliasRes.status, 200);
+    const aliasPayload = (await aliasRes.json()) as {
+      handoffUrl: string;
+      oauthCallbackOrigin: string;
+    };
+    assert.equal(new URL(aliasPayload.handoffUrl).origin, "https://alias.example.com");
+    assert.equal(aliasPayload.oauthCallbackOrigin, "https://calendar.example.com");
+
+    // Explicit GOOGLE_REDIRECT_URI on another host is surfaced via oauthCallbackOrigin.
+    process.env.GOOGLE_REDIRECT_URI = "https://login.example.com/api/accounts/oauth/callback";
+    const redirectOverrideRes = await handoffPost(
+      new Request("https://calendar.example.com/api/auth/desktop-handoff", {
+        method: "POST",
+        headers: {
+          host: "calendar.example.com",
+          authorization: `Bearer ${process.env.DAVECAL_OWNER_SECRET}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(redirectOverrideRes.status, 200);
+    const overridePayload = (await redirectOverrideRes.json()) as {
+      handoffUrl: string;
+      oauthCallbackOrigin: string;
+    };
+    assert.equal(new URL(overridePayload.handoffUrl).origin, "https://calendar.example.com");
+    assert.equal(overridePayload.oauthCallbackOrigin, "https://login.example.com");
+  } finally {
+    resetDesktopHandoffStore();
+    process.env = prevEnv;
+  }
+});

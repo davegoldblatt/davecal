@@ -25,9 +25,12 @@ export interface GoogleEventItem extends ConferenceInput {
   iCalUID?: string;
   status?: string;
   summary?: string;
+  visibility?: string;
+  guestsCanSeeOtherGuests?: boolean;
   htmlLink?: string;
   start?: { date?: string; dateTime?: string; timeZone?: string };
   end?: { date?: string; dateTime?: string; timeZone?: string };
+  originalStartTime?: { date?: string; dateTime?: string; timeZone?: string };
   organizer?: { email?: string; displayName?: string; self?: boolean };
   attendees?: GoogleEventAttendee[];
   recurringEventId?: string;
@@ -37,6 +40,7 @@ export interface GoogleEventItem extends ConferenceInput {
 
 export interface GoogleEventsPage {
   items: GoogleEventItem[];
+  accessRole?: string;
   nextPageToken?: string;
   nextSyncToken?: string;
 }
@@ -193,12 +197,14 @@ export async function listGoogleEventsPage(
 
   const page = await googleGetJson<{
     items?: GoogleEventItem[];
+    accessRole?: string;
     nextPageToken?: string;
     nextSyncToken?: string;
   }>(url.toString(), accessToken, fetchFn);
 
   return {
     items: page.items ?? [],
+    accessRole: page.accessRole,
     nextPageToken: page.nextPageToken,
     nextSyncToken: page.nextSyncToken,
   };

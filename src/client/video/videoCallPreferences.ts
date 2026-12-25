@@ -6,6 +6,7 @@ import {
 } from "../layout/safeLinks";
 
 export const VIDEO_CALL_PREFS_STORAGE_KEY = "davecal:video-call-prefs:v1";
+export const MAX_CONFERENCE_URL_LENGTH = 1024;
 
 export type AutoVideoCallPolicy = "guests" | "always" | "manual";
 
@@ -71,7 +72,13 @@ function sanitizePresets(raw: unknown): VideoCallPreset[] {
     const normalizedUrl = normalizeHttpsConferenceUrl(
       typeof rec.url === "string" ? rec.url : null,
     );
-    if (!normalizedUrl || seenUrls.has(normalizedUrl)) continue;
+    if (
+      !normalizedUrl ||
+      normalizedUrl.length > MAX_CONFERENCE_URL_LENGTH ||
+      seenUrls.has(normalizedUrl)
+    ) {
+      continue;
+    }
     seenUrls.add(normalizedUrl);
     const provider = detectConferenceProvider(normalizedUrl);
     const rawId = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
@@ -93,21 +100,55 @@ function sanitizePresets(raw: unknown): VideoCallPreset[] {
   return out;
 }
 
+export interface KeyValueStorageReader {
+  getItem(key: string): string | null;
+}
+
+export interface KeyValueStorageWriter {
+  setItem(key: string, value: string): void;
+}
+
+export interface KeyValueStorageLike extends KeyValueStorageReader, KeyValueStorageWriter {}
+
+export function createSyncKeyValueStorageAdapter(syncStore: {
+  getItemSync(key: string): string | null;
+  setItemSync(key: string, value: string): void;
+}): KeyValueStorageLike {
+  return {
+    getItem(key: string): string | null {
+      return syncStore.getItemSync(key);
+    },
+    setItem(key: string, value: string): void {
+      syncStore.setItemSync(key, value);
+    },
+  };
+}
+
+function resolveDefaultLocalStorage(): KeyValueStorageLike | null {
+  try {
+    const globals = globalThis as unknown as {
+      window?: { localStorage?: Partial<KeyValueStorageLike> };
+      localStorage?: Partial<KeyValueStorageLike>;
+    };
+    const candidate = globals.window?.localStorage ?? globals.localStorage;
+    if (
+      candidate &&
+      typeof candidate.getItem === "function" &&
+      typeof candidate.setItem === "function"
+    ) {
+      return candidate as KeyValueStorageLike;
+    }
+  } catch {
+    // Ignore restricted storage access.
+  }
+  return null;
+}
+
 export function loadVideoCallPreferences(
-  storage?: Pick<Storage, "getItem"> | null,
+  storage?: KeyValueStorageReader | null,
 ): VideoCallPreferences {
   const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== "undefined"
-        ? (() => {
-            try {
-              return window.localStorage;
-            } catch {
-              return null;
-            }
-          })()
-        : null;
+    storage !== undefined ? storage : resolveDefaultLocalStorage();
 
   if (!targetStorage) {
     return { ...DEFAULT_VIDEO_CALL_PREFERENCES };
@@ -145,20 +186,10 @@ export function loadVideoCallPreferences(
 
 export function saveVideoCallPreferences(
   prefs: VideoCallPreferences,
-  storage?: Pick<Storage, "setItem"> | null,
+  storage?: KeyValueStorageWriter | null,
 ): void {
   const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== "undefined"
-        ? (() => {
-            try {
-              return window.localStorage;
-            } catch {
-              return null;
-            }
-          })()
-        : null;
+    storage !== undefined ? storage : resolveDefaultLocalStorage();
 
   if (!targetStorage) return;
   try {
@@ -175,6 +206,12 @@ export function upsertVideoCallPreset(
   const normalizedUrl = normalizeHttpsConferenceUrl(input.url);
   if (!normalizedUrl) {
     return { ok: false, error: "Enter a valid https:// video call link" };
+  }
+  if (normalizedUrl.length > MAX_CONFERENCE_URL_LENGTH) {
+    return {
+      ok: false,
+      error: "Custom video call link exceeds Google Calendar's 1,024-character limit",
+    };
   }
   const provider = detectConferenceProvider(normalizedUrl);
   const existingIdx = prefs.presets.findIndex((p) => p.url === normalizedUrl);
@@ -204,9 +241,10 @@ export function upsertVideoCallPreset(
     };
   }
 
+  const cryptoObj = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
   const id =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID().slice(0, 8)
+    cryptoObj && typeof cryptoObj.randomUUID === "function"
+      ? cryptoObj.randomUUID().slice(0, 8)
       : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const preset: VideoCallPreset = {
     id,
@@ -215,15 +253,21 @@ export function upsertVideoCallPreset(
     provider,
   };
   const nextPresets = [...prefs.presets, preset].slice(-10);
+  const candidatePreferred = input.makePreferred
+    ? `preset:${preset.id}`
+    : prefs.preferredProvider;
+  const effectivePreferred =
+    candidatePreferred.startsWith("preset:") &&
+    !nextPresets.some((p) => `preset:${p.id}` === candidatePreferred)
+      ? "google_meet"
+      : candidatePreferred;
   return {
     ok: true,
     preset,
     prefs: {
       ...prefs,
       presets: nextPresets,
-      preferredProvider: input.makePreferred
-        ? `preset:${preset.id}`
-        : prefs.preferredProvider,
+      preferredProvider: effectivePreferred,
     },
   };
 }

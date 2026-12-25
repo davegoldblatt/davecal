@@ -128,19 +128,26 @@ function normalizeAttendees(
   item: GoogleEventItem,
   accountEmail: string,
 ): { attendees: AttendeeRecord[]; selfResponseStatus: ResponseStatus | null } {
-  const lowerAccountEmail = accountEmail.toLowerCase();
+  const lowerAccountEmail = accountEmail.trim().toLowerCase();
+  const validSource = (item.attendees ?? []).filter((att) => Boolean(att.email));
+  const explicitSelfIdx = validSource.findIndex((att) => Boolean(att.self));
+  const chosenSelfIdx =
+    explicitSelfIdx !== -1
+      ? explicitSelfIdx
+      : validSource.findIndex((att) => att.email!.trim().toLowerCase() === lowerAccountEmail);
+
   let selfResponseStatus: ResponseStatus | null = null;
   const attendees: AttendeeRecord[] = [];
 
-  for (const att of item.attendees ?? []) {
-    if (!att.email) continue;
+  for (let idx = 0; idx < validSource.length; idx += 1) {
+    const att = validSource[idx];
     const responseStatus = normalizeResponseStatus(att.responseStatus);
-    const isSelf = Boolean(att.self) || att.email.toLowerCase() === lowerAccountEmail;
+    const isSelf = idx === chosenSelfIdx;
     if (isSelf) {
       selfResponseStatus = responseStatus;
     }
     attendees.push({
-      email: att.email,
+      email: att.email!,
       displayName: att.displayName ?? null,
       self: isSelf || undefined,
       organizer: att.organizer || undefined,

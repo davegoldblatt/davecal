@@ -17,8 +17,11 @@ export type EventStatus = "confirmed" | "tentative" | "cancelled";
 
 export type VideoCallMode = "none" | "google_meet" | "custom_url";
 
+export type CalendarProvider = "google" | "microsoft";
+
 export interface AccountRecord {
   id: string;
+  provider?: CalendarProvider;
   email: string;
   displayName: string;
   shortLabel: string;

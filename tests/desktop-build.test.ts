@@ -82,6 +82,7 @@ test("parseBuildArgs, resolveBuildTargets, and createMacBuilderConfig enforce ar
     iconPath: "/tmp/davecal-test/dist-electron/assets/icon.icns",
     targets: ["dir"],
   });
+  assert.ok(thinConfig.files.includes("!mobile/**/*"));
   assert.equal("extraResources" in thinConfig, false);
   assert.equal("version" in thinConfig.extraMetadata, false);
 
@@ -126,6 +127,88 @@ test("compileElectronTypeScript auto-discovers sorted electron/*.ts files and em
     }
 
     verifyCompiledElectronEntries(tempDir);
+
+    // Prove dist-electron/menubar.mjs executes agenda, HUD, and DesktopCalendarStore in plain Node
+    // from an isolated temp directory where ../src does not exist.
+    const { spawnSync } = await import("node:child_process");
+    const { pathToFileURL } = await import("node:url");
+    const menubarUrl = pathToFileURL(path.join(tempDir, "menubar.mjs")).href;
+    const isolatedProbe = `
+      import * as mb from ${JSON.stringify(menubarUrl)};
+      const store = new mb.DesktopCalendarStore("https://cal.example");
+      const nowMs = Date.parse("2026-12-24T17:00:00.000Z");
+      store.applyPollBootstrap({
+        cursor: "42",
+        serverTimeIso: "2026-12-24T17:00:00.000Z",
+        accounts: [{
+          id: "acc-1",
+          email: "owner@example.com",
+          displayName: "Owner",
+          shortLabel: "OWN",
+          colorHex: "#2563EB",
+          enabled: true,
+          lastSyncedAt: "2026-12-24T17:00:00.000Z",
+          syncError: null,
+          changeSeq: "1",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-12-24T17:00:00.000Z",
+        }],
+        calendars: [{
+          id: "cal-1",
+          accountId: "acc-1",
+          googleCalendarId: "owner@example.com",
+          summary: "Primary",
+          primary: true,
+          accessRole: "owner",
+          visible: true,
+          muted: false,
+          timeZone: "UTC",
+          changeSeq: "2",
+          updatedAt: "2026-12-24T17:00:00.000Z",
+        }],
+        events: [{
+          id: "ev-1",
+          accountId: "acc-1",
+          subCalendarId: "cal-1",
+          googleEventId: "g-1",
+          iCalUid: "uid-1@example.com",
+          status: "confirmed",
+          title: "Standup",
+          description: null,
+          location: null,
+          htmlLink: null,
+          conferenceUrl: "https://meet.google.com/abc-defg-hij",
+          startIso: "2026-12-24T17:00:30.000Z",
+          endIso: "2026-12-24T17:30:00.000Z",
+          isAllDay: false,
+          timeZone: "UTC",
+          organizerEmail: "owner@example.com",
+          selfResponseStatus: "accepted",
+          attendees: [{ email: "owner@example.com", self: true, organizer: true, responseStatus: "accepted" }],
+          recurringEventId: null,
+          etag: "etag-1",
+          deletedAt: null,
+          changeSeq: "3",
+          updatedAt: "2026-12-24T17:00:00.000Z",
+        }],
+      });
+      const invited = store.getInvitedMergedEvents();
+      if (invited.length !== 1) throw new Error("Expected 1 invited merged event, got " + invited.length);
+      const snap = mb.resolveMenuBarSnapshot(invited, nowMs, { timeZone: "UTC", ownEmails: ["owner@example.com"] });
+      if (!snap.nextEvent || snap.nextEvent.title !== "Standup") throw new Error("Unexpected snapshot: " + JSON.stringify(snap));
+      const hud = mb.evaluatePreMeetingHud(invited, mb.createPreMeetingHudTracker(), nowMs, { timeZone: "UTC", ownEmails: ["owner@example.com"] });
+      if (!hud || hud.secondsUntilStart !== 30) throw new Error("Unexpected HUD candidate: " + JSON.stringify(hud));
+    `;
+    const probeRes = spawnSync(process.execPath, ["--input-type=module", "-e", isolatedProbe], {
+      cwd: tempDir,
+      env: { ...process.env, NODE_OPTIONS: "" },
+      encoding: "utf8",
+    });
+    assert.equal(
+      probeRes.status,
+      0,
+      `Isolated dist-electron/menubar.mjs execution failed: ${probeRes.stderr || probeRes.stdout}`,
+    );
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

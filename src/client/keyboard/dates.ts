@@ -37,6 +37,7 @@ function getPartsFormatter(timeZone: string): Intl.DateTimeFormat {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
+      hour12: false,
       hourCycle: "h23",
     });
     formatterCache.set(timeZone, formatter);
@@ -81,8 +82,13 @@ export function getZonedDateParts(date: Date, timeZone?: string): ZonedDateTimeP
   let hour = 0;
   let minute = 0;
   let second = 0;
+  let dayPeriod: string | undefined;
 
   for (const part of parts) {
+    if (part.type === "dayPeriod") {
+      dayPeriod = part.value;
+      continue;
+    }
     const val = Number(part.value);
     if (part.type === "year") year = val;
     else if (part.type === "month") month = val;
@@ -90,6 +96,11 @@ export function getZonedDateParts(date: Date, timeZone?: string): ZonedDateTimeP
     else if (part.type === "hour") hour = val === 24 ? 0 : val;
     else if (part.type === "minute") minute = val;
     else if (part.type === "second") second = val;
+  }
+  if (dayPeriod) {
+    const lower = dayPeriod.trim().toLowerCase();
+    if (lower.startsWith("p") && hour >= 1 && hour <= 11) hour += 12;
+    else if (lower.startsWith("a") && hour === 12) hour = 0;
   }
 
   return { year, month, day, hour, minute, second };

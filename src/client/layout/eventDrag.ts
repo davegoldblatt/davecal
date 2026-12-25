@@ -9,6 +9,7 @@ import {
 } from "./dateGrid";
 import { isBannerEvent } from "./eventLayout";
 import { formatCompactTime } from "./safeLinks";
+import { isWritableParticipationRole } from "../workspace/participations";
 
 export const DRAG_ACTIVATION_THRESHOLD_PX = 5;
 export const FALLBACK_ZERO_DURATION_MS = 15 * 60_000;
@@ -49,11 +50,6 @@ export function hasExceededDragThreshold(
   return Math.hypot(currentX - startX, currentY - startY) >= thresholdPx;
 }
 
-function isWritableRoleHint(accessRole: string): boolean {
-  const normalized = accessRole.trim().toLowerCase();
-  return normalized === "owner" || normalized === "writer";
-}
-
 /**
  * Fast render-time hint for applying `cursor-grab` styling to an `EventCard`.
  * Authoritative account/calendar/in-flight checks run when a drag crosses the movement threshold.
@@ -66,7 +62,7 @@ export function canDragMergedEventCard(
     return false;
   }
   return event.participations.some(
-    (p) => isWritableRoleHint(p.accessRole) && !p.eventId.startsWith("optimistic-"),
+    (p) => isWritableParticipationRole(p.accessRole) && !p.eventId.startsWith("optimistic-"),
   );
 }
 
@@ -501,19 +497,51 @@ export interface TrailingClickShield {
   isBlockingClicks: () => boolean;
 }
 
-export interface TrailingClickShieldTarget {
+export interface TrailingClickShieldListenerOptions {
+  capture?: boolean;
+  once?: boolean;
+  passive?: boolean;
+}
+
+interface TrailingClickShieldEventLike {
+  readonly type: string;
+  readonly detail?: unknown;
+  readonly pointerType?: unknown;
+  readonly pointerId?: number;
+  preventDefault(): void;
+  stopPropagation(): void;
+  stopImmediatePropagation?(): void;
+}
+
+export interface TrailingClickShieldTarget<TTimer = number> {
   addEventListener: (
     type: string,
-    listener: (ev: Event) => void,
-    options?: boolean | AddEventListenerOptions,
+    listener: (ev: any) => void,
+    options?: boolean | TrailingClickShieldListenerOptions,
   ) => void;
   removeEventListener: (
     type: string,
-    listener: (ev: Event) => void,
-    options?: boolean | EventListenerOptions,
+    listener: (ev: any) => void,
+    options?: boolean | TrailingClickShieldListenerOptions,
   ) => void;
-  setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
-  clearTimeout: (id: ReturnType<typeof setTimeout>) => void;
+  setTimeout: (fn: () => void, ms: number) => TTimer;
+  clearTimeout: (id: TTimer) => void;
+}
+
+function resolveDefaultClickShieldHost<TTimer>(): TrailingClickShieldTarget<TTimer> | null {
+  const candidate = (globalThis as unknown as { window?: unknown }).window as
+    | Partial<TrailingClickShieldTarget<TTimer>>
+    | undefined;
+  if (
+    candidate &&
+    typeof candidate.addEventListener === "function" &&
+    typeof candidate.removeEventListener === "function" &&
+    typeof candidate.setTimeout === "function" &&
+    typeof candidate.clearTimeout === "function"
+  ) {
+    return candidate as TrailingClickShieldTarget<TTimer>;
+  }
+  return null;
 }
 
 /**
@@ -524,20 +552,16 @@ export interface TrailingClickShieldTarget {
  *   `pointerup` / `pointercancel` arrives, blocking both `click` and `dblclick`.
  * - Clears immediately on the next genuine `pointerdown` so fast follow-up clicks work seamlessly.
  */
-export function createTrailingClickShield(
-  target?: TrailingClickShieldTarget | null,
+export function createTrailingClickShield<TTimer = number>(
+  target?: TrailingClickShieldTarget<TTimer> | null,
   postReleaseWindowMs = 450,
 ): TrailingClickShield {
-  const host: TrailingClickShieldTarget | null =
-    target !== undefined
-      ? target
-      : typeof window !== "undefined"
-        ? (window as unknown as TrailingClickShieldTarget)
-        : null;
+  const host: TrailingClickShieldTarget<TTimer> | null =
+    target !== undefined ? target : resolveDefaultClickShieldHost<TTimer>();
 
   let activePointerId: number | null = null;
   let postReleaseBlocking = false;
-  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let timerId: TTimer | null = null;
   let listenersAttached = false;
 
   const clearTimer = () => {
@@ -567,16 +591,15 @@ export function createTrailingClickShield(
     }
   };
 
-  const isKeyboardSynthesizedClick = (ev: Event): boolean => {
+  const isKeyboardSynthesizedClick = (ev: TrailingClickShieldEventLike): boolean => {
     if (ev.type !== "click") return false;
-    const mouseLike = ev as { detail?: unknown; pointerType?: unknown };
-    if (typeof mouseLike.detail !== "number" || mouseLike.detail !== 0) {
+    if (typeof ev.detail !== "number" || ev.detail !== 0) {
       return false;
     }
-    return !mouseLike.pointerType;
+    return !ev.pointerType;
   };
 
-  const onCaptureClickOrDblClick = (ev: Event) => {
+  const onCaptureClickOrDblClick = (ev: TrailingClickShieldEventLike) => {
     if (activePointerId !== null || postReleaseBlocking) {
       // Never block legitimate keyboard Enter/Space button activations after pointer release or window blur.
       if (isKeyboardSynthesizedClick(ev)) {
@@ -584,14 +607,14 @@ export function createTrailingClickShield(
       }
       ev.preventDefault();
       ev.stopPropagation();
-      if (typeof (ev as { stopImmediatePropagation?: () => void }).stopImmediatePropagation === "function") {
-        (ev as { stopImmediatePropagation: () => void }).stopImmediatePropagation();
+      if (typeof ev.stopImmediatePropagation === "function") {
+        ev.stopImmediatePropagation();
       }
     }
   };
 
-  const onCapturePointerUpOrCancel = (ev: Event) => {
-    const pid = (ev as { pointerId?: number }).pointerId;
+  const onCapturePointerUpOrCancel = (ev: TrailingClickShieldEventLike) => {
+    const pid = ev.pointerId;
     if (activePointerId !== null && (pid === undefined || pid === activePointerId)) {
       startPostReleaseWindow();
     }
@@ -603,8 +626,8 @@ export function createTrailingClickShield(
     }
   };
 
-  const onCapturePointerDown = (ev: Event) => {
-    const pid = (ev as { pointerId?: number }).pointerId;
+  const onCapturePointerDown = (ev: TrailingClickShieldEventLike) => {
+    const pid = ev.pointerId;
     // A fresh press after release (or a new press by the same mouse pointerId after an off-window blur)
     // immediately clears the previous shield so the new tap works normally.
     if (activePointerId === null && postReleaseBlocking) {

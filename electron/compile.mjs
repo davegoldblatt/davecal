@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * Discover all TypeScript source modules directly under `electron/`
@@ -22,12 +23,12 @@ export function discoverElectronTsEntries(electronDir) {
 }
 
 /**
- * Compile TypeScript modules under `electron/` into standalone `.mjs` ESM files
+ * Bundle TypeScript modules under `electron/` into standalone `.mjs` ESM files
  * in `outDir` (default `<projectRoot>/dist-electron`).
  *
- * Uses `typescript` dynamically so packaged `.app` bundles never import it at runtime.
- * Modules compiled here must use only `import type` for TypeScript-only paths so
- * Node inside Electron 35 can execute the emitted `.mjs` files directly.
+ * Uses `esbuild` dynamically so packaged `.app` bundles never import it at runtime,
+ * while inlining relative `../src/**` helpers so `dist-electron/*.mjs` executes in
+ * plain Node inside `app.asar` when `src/` and `node_modules/` are excluded.
  *
  * @param {{ projectRoot: string; outDir?: string }} options
  * @returns {Promise<{ outDir: string; compiledFiles: string[] }>}
@@ -37,45 +38,53 @@ export async function compileElectronTypeScript(options) {
   const electronDir = path.join(projectRoot, "electron");
   const outDir = path.resolve(options.outDir ?? path.join(projectRoot, "dist-electron"));
 
-  const tsModule = await import("typescript");
-  const ts = tsModule.default ?? tsModule;
+  const esbuildMod = await import("esbuild");
+  const build = esbuildMod.build ?? esbuildMod.default?.build;
+  if (typeof build !== "function") {
+    throw new Error("Failed loading esbuild.build in compileElectronTypeScript.");
+  }
 
   fs.mkdirSync(outDir, { recursive: true });
 
   const tsEntries = discoverElectronTsEntries(electronDir);
-  const compiledFiles = [];
-  for (const fileName of tsEntries) {
-    const srcPath = path.join(electronDir, fileName);
-    const sourceText = fs.readFileSync(srcPath, "utf8");
-    const result = ts.transpileModule(sourceText, {
-      fileName: srcPath,
-      reportDiagnostics: true,
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.ESNext,
-        moduleResolution: ts.ModuleResolutionKind.Bundler,
-        esModuleInterop: true,
-        isolatedModules: true,
-        strict: true,
-        sourceMap: false,
-        inlineSourceMap: false,
-      },
-    });
-
-    const errors = (result.diagnostics ?? []).filter(
-      (d) => d.category === ts.DiagnosticCategory.Error,
-    );
-    if (errors.length > 0) {
-      const formatted = errors
-        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"))
-        .join("; ");
-      throw new Error(`Failed compiling ${fileName}: ${formatted}`);
-    }
-
-    const outPath = path.join(outDir, fileName.replace(/\.ts$/, ".mjs"));
-    fs.writeFileSync(outPath, result.outputText, "utf8");
-    compiledFiles.push(outPath);
+  if (tsEntries.length === 0) {
+    return { outDir, compiledFiles: [] };
   }
 
+  const entryPoints = tsEntries.map((fileName) => path.join(electronDir, fileName));
+  await build({
+    entryPoints,
+    outdir: outDir,
+    outbase: electronDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    splitting: false,
+    platform: "node",
+    format: "esm",
+    target: "es2022",
+    packages: "external",
+    sourcemap: false,
+    logLevel: "silent",
+  });
+
+  const compiledFiles = tsEntries.map((fileName) =>
+    path.join(outDir, fileName.replace(/\.ts$/, ".mjs")),
+  );
   return { outDir, compiledFiles };
+}
+
+const isMainEntrypoint =
+  typeof process.argv[1] === "string" &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainEntrypoint) {
+  const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  compileElectronTypeScript({ projectRoot })
+    .then(({ outDir, compiledFiles }) => {
+      console.log(`Compiled ${compiledFiles.length} Electron entries into ${outDir}`);
+    })
+    .catch((err) => {
+      console.error("Failed compiling Electron TypeScript:", err);
+      process.exit(1);
+    });
 }

@@ -10,22 +10,26 @@ import type {
   UpdateEventRequest,
   VideoCallMode,
 } from "../../types/calendar";
-import type { ActiveOverlay } from "../keyboard";
+import type { ActiveOverlay } from "../keyboard/shortcuts";
 import { computeEventMergeKey } from "../accounts/mergeEvents";
 import {
   doesTimingMatchTimeGridSurface,
   filterMergedEventsForRange,
   normalizeHttpsConferenceUrl,
+  parseDateKey,
+  zonedDateTimeToMs,
+  zonedDayStartMs,
   type DateHorizonRange,
 } from "../layout";
-import { isGoogleMeetConferenceUrl } from "../video";
+import { parseOriginalStartMsFromGoogleInstanceId } from "../../server/writeback/recurrence";
+import { isGoogleMeetConferenceUrl, MAX_CONFERENCE_URL_LENGTH } from "../video";
 import { addDaysToDateKey } from "../slots/timezones";
 import { zonedNoonToDate } from "../keyboard/dates";
 import {
   getParticipationKey,
   isWritableParticipationRole,
   resolveActiveParticipation,
-} from "../../components/EventPopover";
+} from "./participations";
 
 export interface EditAttendeeMeta {
   displayName: string | null;
@@ -40,12 +44,23 @@ export interface EditEventFormState {
   participationKey: string;
   eventId: string;
   accountId: string;
+  isRecurring?: boolean;
+  recurringEventId?: string | null;
+  baselineEtag?: string | null;
+  baselineChangeSeq?: string;
   originalStartIso: string;
   originalEndIso: string;
+  initialStartIso?: string;
+  initialEndIso?: string;
+  initialTimeZone?: string;
   initialTitle: string;
   initialIsAllDay: boolean;
   initialStartLocal: string;
   initialEndLocal: string;
+  initialStartDisambiguate?: "earlier" | "later";
+  initialEndDisambiguate?: "earlier" | "later";
+  startDisambiguate?: "earlier" | "later";
+  endDisambiguate?: "earlier" | "later";
   initialLocation: string;
   initialDescription: string;
   initialConferenceUrl: string | null;
@@ -71,8 +86,9 @@ export interface EditEventFormState {
 }
 
 export function createClientIdempotencyKey(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
+  const cryptoObj = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
   }
   return `dc-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
@@ -110,13 +126,19 @@ function getZonedWallParts(
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
+    hour12: false,
     hourCycle: "h23",
   }).formatToParts(new Date(epochMs));
   const map: Record<string, string> = {};
   for (const p of parts) {
     map[p.type] = p.value;
   }
-  const hourNum = Number(map.hour) === 24 ? 0 : Number(map.hour);
+  let hourNum = Number(map.hour) === 24 ? 0 : Number(map.hour);
+  if (map.dayPeriod) {
+    const lower = map.dayPeriod.trim().toLowerCase();
+    if (lower.startsWith("p") && hourNum >= 1 && hourNum <= 11) hourNum += 12;
+    else if (lower.startsWith("a") && hourNum === 12) hourNum = 0;
+  }
   const ymd = `${map.year}-${map.month}-${map.day}`;
   return {
     year: Number(map.year),
@@ -153,6 +175,114 @@ export function isoToZonedDatetimeLocal(iso: string, timeZone: string): string {
   return `${parts.ymd}T${hh}:${mm}`;
 }
 
+export function isValidCalendarDateKey(ymd: string): boolean {
+  const trimmed = ymd.trim();
+  if (!/^(\d{4})-(\d{2})-(\d{2})$/.test(trimmed)) {
+    return false;
+  }
+  const year = Number(trimmed.slice(0, 4));
+  if (year < 1000) {
+    return false;
+  }
+  try {
+    parseDateKey(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSingleRsvpParticipantIndex(
+  attendees: readonly Pick<AttendeeRecord, "email" | "self">[],
+  accountEmail: string,
+  googleCalendarId?: string | null,
+): number {
+  const selfIdx = attendees.findIndex((att) => Boolean(att.self));
+  if (selfIdx !== -1) {
+    return selfIdx;
+  }
+  const lowerEmail = accountEmail.trim().toLowerCase();
+  if (lowerEmail) {
+    const emailIdx = attendees.findIndex(
+      (att) => Boolean(att.email) && att.email.trim().toLowerCase() === lowerEmail,
+    );
+    if (emailIdx !== -1) {
+      return emailIdx;
+    }
+  }
+  const lowerCalId = googleCalendarId?.trim().toLowerCase() || "";
+  if (lowerCalId) {
+    return attendees.findIndex(
+      (att) => Boolean(att.email) && att.email.trim().toLowerCase() === lowerCalId,
+    );
+  }
+  return -1;
+}
+
+function format12HourForError(hour24: number, minute: number): string {
+  const period = hour24 >= 12 ? "PM" : "AM";
+  const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${h12}:${String(minute).padStart(2, "0")} ${period}`;
+}
+
+export function zonedDatetimeLocalToIsoStrict(
+  localValue: string,
+  timeZone: string,
+  options?: {
+    preferNearEpochMs?: number;
+    disambiguate?: "earlier" | "later";
+  },
+): { ok: true; iso: string } | { ok: false; error: string } {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})$/.exec(localValue.trim());
+  if (!m || !isValidCalendarDateKey(m[1])) {
+    return { ok: false, error: "Please enter valid start and end dates" };
+  }
+  const dateKey = m[1];
+  const hour = Number(m[2]);
+  const minute = Number(m[3]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return { ok: false, error: "Please enter valid start and end times" };
+  }
+
+  const minuteOfDay = hour * 60 + minute;
+  const earlierMs = zonedDateTimeToMs(dateKey, minuteOfDay, timeZone, "earlier");
+  const laterMs = zonedDateTimeToMs(dateKey, minuteOfDay, timeZone, "later");
+  const matchesDesired = (ms: number): boolean => {
+    const p = getZonedWallParts(ms, timeZone);
+    return p.ymd === dateKey && p.hour === hour && p.minute === minute;
+  };
+
+  const valid = Array.from(new Set([earlierMs, laterMs]))
+    .filter(matchesDesired)
+    .sort((a, b) => a - b);
+
+  if (valid.length === 0) {
+    return {
+      ok: false,
+      error: `${format12HourForError(hour, minute)} does not exist on ${dateKey} due to Daylight Saving Time`,
+    };
+  }
+
+  if (valid.length > 1) {
+    if (options?.disambiguate === "earlier") {
+      return { ok: true, iso: new Date(valid[0]).toISOString() };
+    }
+    if (options?.disambiguate === "later") {
+      return { ok: true, iso: new Date(valid[valid.length - 1]).toISOString() };
+    }
+    if (
+      options?.preferNearEpochMs !== undefined &&
+      Number.isFinite(options.preferNearEpochMs)
+    ) {
+      const target = options.preferNearEpochMs;
+      valid.sort((a, b) => Math.abs(a - target) - Math.abs(b - target));
+      return { ok: true, iso: new Date(valid[0]).toISOString() };
+    }
+  }
+
+  return { ok: true, iso: new Date(valid[0]).toISOString() };
+}
+
 /**
  * Converts a `YYYY-MM-DDTHH:mm` wall-clock string in `timeZone` to an ISO-8601 UTC string.
  * When `preferNearEpochMs` is provided, disambiguates repeated Fall-Back DST wall times
@@ -164,7 +294,7 @@ export function zonedDatetimeLocalToIso(
   preferNearEpochMs?: number,
 ): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(localValue.trim());
-  if (!m) {
+  if (!m || !isValidCalendarDateKey(`${m[1]}-${m[2]}-${m[3]}`)) {
     return null;
   }
   const year = Number(m[1]);
@@ -233,14 +363,15 @@ export function zonedDatetimeLocalToIso(
 const DEFAULT_TIMED_DURATION_MS = 60 * 60_000;
 
 function diffDateKeysDays(startYmd: string, endYmd: string): number | null {
-  const sm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startYmd.trim());
-  const em = /^(\d{4})-(\d{2})-(\d{2})$/.exec(endYmd.trim());
-  if (!sm || !em) return null;
-  const sy = Number(sm[1]);
-  const ey = Number(em[1]);
-  if (sy < 1000 || ey < 1000) return null;
-  const startUtc = Date.UTC(sy, Number(sm[2]) - 1, Number(sm[3]));
-  const endUtc = Date.UTC(ey, Number(em[2]) - 1, Number(em[3]));
+  const sTrim = startYmd.trim();
+  const eTrim = endYmd.trim();
+  if (!isValidCalendarDateKey(sTrim) || !isValidCalendarDateKey(eTrim)) {
+    return null;
+  }
+  const sm = parseDateKey(sTrim);
+  const em = parseDateKey(eTrim);
+  const startUtc = Date.UTC(sm.year, sm.month - 1, sm.day);
+  const endUtc = Date.UTC(em.year, em.month - 1, em.day);
   return Math.round((endUtc - startUtc) / 86_400_000);
 }
 
@@ -340,6 +471,19 @@ export function createEditFormState(params: {
   const initialCustomConferenceUrl =
     initialVideoCallMode === "custom_url" && normalizedConfUrl ? normalizedConfUrl : "";
 
+  const resolveInitialDisambiguate = (epochMs: number): "earlier" | "later" | undefined => {
+    if (rawRecord.isAllDay || !Number.isFinite(epochMs)) return undefined;
+    const p = getZonedWallParts(epochMs, timeZone);
+    const minOfDay = p.hour * 60 + p.minute;
+    const earlier = zonedDateTimeToMs(p.ymd, minOfDay, timeZone, "earlier");
+    const later = zonedDateTimeToMs(p.ymd, minOfDay, timeZone, "later");
+    if (earlier === later) return undefined;
+    return Math.abs(epochMs - later) < Math.abs(epochMs - earlier) ? "later" : "earlier";
+  };
+
+  const initialStartDisambiguate = resolveInitialDisambiguate(origStartMs);
+  const initialEndDisambiguate = resolveInitialDisambiguate(origEndMs);
+
   return {
     modalEpoch,
     idempotencyKey: createClientIdempotencyKey(),
@@ -348,12 +492,23 @@ export function createEditFormState(params: {
     participationKey: getParticipationKey(participation),
     eventId: rawRecord.id,
     accountId: rawRecord.accountId,
+    isRecurring: Boolean(rawRecord.recurringEventId),
+    recurringEventId: rawRecord.recurringEventId,
+    baselineEtag: rawRecord.etag,
+    baselineChangeSeq: rawRecord.changeSeq,
     originalStartIso: rawRecord.startIso,
     originalEndIso: rawRecord.endIso,
+    initialStartIso: rawRecord.startIso,
+    initialEndIso: rawRecord.endIso,
+    initialTimeZone: timeZone,
     initialTitle: rawRecord.title,
     initialIsAllDay: rawRecord.isAllDay,
     initialStartLocal: startLocal,
     initialEndLocal: endLocal,
+    initialStartDisambiguate,
+    initialEndDisambiguate,
+    startDisambiguate: initialStartDisambiguate,
+    endDisambiguate: initialEndDisambiguate,
     initialLocation: location,
     initialDescription: description,
     initialConferenceUrl: normalizedConfUrl,
@@ -576,13 +731,13 @@ export function updateEditFormStartLocal(
   state: EditEventFormState,
   nextStartLocal: string,
   timeZone: string,
+  disambiguate?: "earlier" | "later",
 ): EditEventFormState {
   const nextKey = createClientIdempotencyKey();
   const trimmed = nextStartLocal.trim();
 
   if (state.isAllDay) {
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-    if (!m || Number(m[1]) < 1000) {
+    if (!isValidCalendarDateKey(trimmed)) {
       return {
         ...state,
         idempotencyKey: nextKey,
@@ -599,39 +754,60 @@ export function updateEditFormStartLocal(
     };
   }
 
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(trimmed);
-  if (!m || Number(m[1]) < 1000) {
-    return {
-      ...state,
-      idempotencyKey: nextKey,
-      startLocal: nextStartLocal,
-    };
-  }
-
   const origStartMs = Date.parse(state.originalStartIso);
-  const resolvedStartIso = zonedDatetimeLocalToIso(
-    trimmed,
-    timeZone,
-    Number.isFinite(origStartMs) ? origStartMs : undefined,
-  );
-  if (!resolvedStartIso) {
+  const effectiveStartDisambiguate =
+    disambiguate !== undefined
+      ? disambiguate
+      : trimmed === state.startLocal.trim()
+        ? state.startDisambiguate
+        : undefined;
+  const strictStart = zonedDatetimeLocalToIsoStrict(trimmed, timeZone, {
+    preferNearEpochMs: Number.isFinite(origStartMs) ? origStartMs : undefined,
+    disambiguate: effectiveStartDisambiguate,
+  });
+  if (!strictStart.ok) {
     return {
       ...state,
       idempotencyKey: nextKey,
       startLocal: nextStartLocal,
+      startDisambiguate: effectiveStartDisambiguate,
     };
   }
 
-  const nextStartMs = Date.parse(resolvedStartIso);
+  const nextStartMs = Date.parse(strictStart.iso);
+  const startParts = getZonedWallParts(nextStartMs, timeZone);
+  const startMin = startParts.hour * 60 + startParts.minute;
+  const startEarlier = zonedDateTimeToMs(startParts.ymd, startMin, timeZone, "earlier");
+  const startLater = zonedDateTimeToMs(startParts.ymd, startMin, timeZone, "later");
+  const resolvedStartDisambiguate: "earlier" | "later" | undefined =
+    startEarlier !== startLater
+      ? Math.abs(nextStartMs - startLater) < Math.abs(nextStartMs - startEarlier)
+        ? "later"
+        : "earlier"
+      : undefined;
+
   const durationMs = Math.max(60_000, state.timedDurationMs || DEFAULT_TIMED_DURATION_MS);
-  const nextEndIso = new Date(nextStartMs + durationMs).toISOString();
+  const nextEndMs = nextStartMs + durationMs;
+  const nextEndIso = new Date(nextEndMs).toISOString();
   const nextEndLocal = isoToZonedDatetimeLocal(nextEndIso, timeZone);
+  const endParts = getZonedWallParts(nextEndMs, timeZone);
+  const endMin = endParts.hour * 60 + endParts.minute;
+  const endEarlier = zonedDateTimeToMs(endParts.ymd, endMin, timeZone, "earlier");
+  const endLater = zonedDateTimeToMs(endParts.ymd, endMin, timeZone, "later");
+  const nextEndDisambiguate: "earlier" | "later" | undefined =
+    endEarlier !== endLater
+      ? Math.abs(nextEndMs - endLater) < Math.abs(nextEndMs - endEarlier)
+        ? "later"
+        : "earlier"
+      : undefined;
 
   return {
     ...state,
     idempotencyKey: nextKey,
     startLocal: nextStartLocal,
     endLocal: nextEndLocal || state.endLocal,
+    startDisambiguate: resolvedStartDisambiguate,
+    endDisambiguate: nextEndDisambiguate,
   };
 }
 
@@ -643,6 +819,7 @@ export function updateEditFormEndLocal(
   state: EditEventFormState,
   nextEndLocal: string,
   timeZone: string,
+  disambiguate?: "earlier" | "later",
 ): EditEventFormState {
   const nextKey = createClientIdempotencyKey();
   const trimmedEnd = nextEndLocal.trim();
@@ -657,31 +834,46 @@ export function updateEditFormEndLocal(
     };
   }
 
-  const sm = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(state.startLocal.trim());
-  const em = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(trimmedEnd);
-  if (sm && em && Number(sm[1]) >= 1000 && Number(em[1]) >= 1000) {
-    const origStartMs = Date.parse(state.originalStartIso);
-    const origEndMs = Date.parse(state.originalEndIso);
-    const startIso = zonedDatetimeLocalToIso(
-      state.startLocal,
-      timeZone,
-      Number.isFinite(origStartMs) ? origStartMs : undefined,
-    );
-    const endIso = zonedDatetimeLocalToIso(
-      trimmedEnd,
-      timeZone,
-      Number.isFinite(origEndMs) ? origEndMs : undefined,
-    );
-    if (startIso && endIso) {
-      const diffMs = Date.parse(endIso) - Date.parse(startIso);
-      if (Number.isFinite(diffMs) && diffMs > 0) {
-        return {
-          ...state,
-          idempotencyKey: nextKey,
-          endLocal: nextEndLocal,
-          timedDurationMs: diffMs,
-        };
-      }
+  const effectiveEndDisambiguate =
+    disambiguate !== undefined
+      ? disambiguate
+      : trimmedEnd === state.endLocal.trim()
+        ? state.endDisambiguate
+        : undefined;
+  const origStartMs = Date.parse(state.originalStartIso);
+  const origEndMs = Date.parse(state.originalEndIso);
+  const strictStart = zonedDatetimeLocalToIsoStrict(state.startLocal, timeZone, {
+    preferNearEpochMs: Number.isFinite(origStartMs) ? origStartMs : undefined,
+    disambiguate: state.startDisambiguate,
+  });
+  const strictEnd = zonedDatetimeLocalToIsoStrict(trimmedEnd, timeZone, {
+    preferNearEpochMs: Number.isFinite(origEndMs) ? origEndMs : undefined,
+    disambiguate: effectiveEndDisambiguate,
+  });
+  let resolvedEndDisambiguate = effectiveEndDisambiguate;
+  if (strictEnd.ok) {
+    const resolvedEndMs = Date.parse(strictEnd.iso);
+    const endParts = getZonedWallParts(resolvedEndMs, timeZone);
+    const endMin = endParts.hour * 60 + endParts.minute;
+    const endEarlier = zonedDateTimeToMs(endParts.ymd, endMin, timeZone, "earlier");
+    const endLater = zonedDateTimeToMs(endParts.ymd, endMin, timeZone, "later");
+    resolvedEndDisambiguate =
+      endEarlier !== endLater
+        ? Math.abs(resolvedEndMs - endLater) < Math.abs(resolvedEndMs - endEarlier)
+          ? "later"
+          : "earlier"
+        : undefined;
+  }
+  if (strictStart.ok && strictEnd.ok) {
+    const diffMs = Date.parse(strictEnd.iso) - Date.parse(strictStart.iso);
+    if (Number.isFinite(diffMs) && diffMs > 0) {
+      return {
+        ...state,
+        idempotencyKey: nextKey,
+        endLocal: nextEndLocal,
+        endDisambiguate: resolvedEndDisambiguate,
+        timedDurationMs: diffMs,
+      };
     }
   }
 
@@ -689,6 +881,7 @@ export function updateEditFormEndLocal(
     ...state,
     idempotencyKey: nextKey,
     endLocal: nextEndLocal,
+    endDisambiguate: resolvedEndDisambiguate,
   };
 }
 
@@ -707,9 +900,12 @@ export function toggleEditFormAllDay(
   }
 
   if (nextIsAllDay) {
-    const startYmd = /^\d{4}-\d{2}-\d{2}/.exec(state.startLocal)?.[0] ??
-      extractZonedYmd(state.originalStartIso, timeZone);
-    const endCandidate = /^\d{4}-\d{2}-\d{2}/.exec(state.endLocal)?.[0] ?? startYmd;
+    const rawStartPrefix = /^\d{4}-\d{2}-\d{2}/.exec(state.startLocal)?.[0] ?? "";
+    const startYmd = isValidCalendarDateKey(rawStartPrefix)
+      ? rawStartPrefix
+      : extractZonedYmd(state.originalStartIso, timeZone);
+    const rawEndPrefix = /^\d{4}-\d{2}-\d{2}/.exec(state.endLocal)?.[0] ?? "";
+    const endCandidate = isValidCalendarDateKey(rawEndPrefix) ? rawEndPrefix : startYmd;
     const endYmd = endCandidate >= startYmd ? endCandidate : startYmd;
     const span = diffDateKeysDays(startYmd, endYmd);
     return {
@@ -718,16 +914,19 @@ export function toggleEditFormAllDay(
       isAllDay: true,
       startLocal: startYmd,
       endLocal: endYmd,
+      startDisambiguate: undefined,
+      endDisambiguate: undefined,
       allDaySpanDays: span !== null && span >= 0 ? span : state.allDaySpanDays,
     };
   }
 
-  const startYmd = /^\d{4}-\d{2}-\d{2}$/.test(state.startLocal)
-    ? state.startLocal
+  const startYmd = isValidCalendarDateKey(state.startLocal)
+    ? state.startLocal.trim()
     : extractZonedYmd(state.originalStartIso, timeZone);
-  const endYmd = /^\d{4}-\d{2}-\d{2}$/.test(state.endLocal) && state.endLocal >= startYmd
-    ? state.endLocal
-    : startYmd;
+  const endYmd =
+    isValidCalendarDateKey(state.endLocal) && state.endLocal.trim() >= startYmd
+      ? state.endLocal.trim()
+      : startYmd;
 
   // If the event was originally timed and the user toggled All-Day on and right back off on the original dates,
   // restore initial timed inputs directly; if they moved dates first, preserve the new date + initial time/duration.
@@ -741,6 +940,8 @@ export function toggleEditFormAllDay(
         isAllDay: false,
         startLocal: state.initialStartLocal,
         endLocal: state.initialEndLocal,
+        startDisambiguate: state.initialStartDisambiguate,
+        endDisambiguate: state.initialEndDisambiguate,
       };
     }
     const timeSuffix = state.initialStartLocal.slice(10) || "T09:00";
@@ -849,6 +1050,11 @@ export function buildChangedUpdatePayload(
       state.initialVideoCallMode !== "custom_url" ||
       normalizedCustom !== state.initialCustomConferenceUrl
     ) {
+      if (normalizedCustom.length > MAX_CONFERENCE_URL_LENGTH) {
+        return {
+          error: "Custom video call link exceeds Google Calendar's 1,024-character limit",
+        };
+      }
       payload.videoCallMode = "custom_url";
       payload.customConferenceUrl = normalizedCustom;
       hasFieldChange = true;
@@ -865,28 +1071,30 @@ export function buildChangedUpdatePayload(
     }
   }
 
+  const effectiveTimeZone = state.initialTimeZone ?? timeZone;
   const timingEdited =
     state.isAllDay !== state.initialIsAllDay ||
     state.startLocal !== state.initialStartLocal ||
-    state.endLocal !== state.initialEndLocal;
+    state.endLocal !== state.initialEndLocal ||
+    state.startDisambiguate !== state.initialStartDisambiguate ||
+    state.endDisambiguate !== state.initialEndDisambiguate;
 
   let nextStartIso = state.originalStartIso;
   let nextEndIso = state.originalEndIso;
 
   if (timingEdited) {
     if (state.isAllDay) {
-      if (
-        !/^\d{4}-\d{2}-\d{2}$/.test(state.startLocal) ||
-        !/^\d{4}-\d{2}-\d{2}$/.test(state.endLocal)
-      ) {
+      const sTrim = state.startLocal.trim();
+      const eTrim = state.endLocal.trim();
+      if (!isValidCalendarDateKey(sTrim) || !isValidCalendarDateKey(eTrim)) {
         return { error: "Please enter valid start and end dates" };
       }
-      if (state.endLocal < state.startLocal) {
+      if (eTrim < sTrim) {
         return { error: "End date cannot be before start date" };
       }
-      nextStartIso = state.startLocal;
+      nextStartIso = sTrim;
       // Convert inclusive UI date back to Google's exclusive end date.
-      nextEndIso = addDaysToDateKey(state.endLocal, 1);
+      nextEndIso = addDaysToDateKey(eTrim, 1);
       payload.isAllDay = true;
       payload.startIso = nextStartIso;
       payload.endIso = nextEndIso;
@@ -894,24 +1102,33 @@ export function buildChangedUpdatePayload(
     } else {
       const origStartMs = Date.parse(state.originalStartIso);
       const origEndMs = Date.parse(state.originalEndIso);
-      const resolvedStart = zonedDatetimeLocalToIso(
+      const strictStart = zonedDatetimeLocalToIsoStrict(
         state.startLocal,
-        timeZone,
-        Number.isFinite(origStartMs) ? origStartMs : undefined,
+        effectiveTimeZone,
+        {
+          preferNearEpochMs: Number.isFinite(origStartMs) ? origStartMs : undefined,
+          disambiguate: state.startDisambiguate,
+        },
       );
-      const resolvedEnd = zonedDatetimeLocalToIso(
-        state.endLocal,
-        timeZone,
-        Number.isFinite(origEndMs) ? origEndMs : undefined,
-      );
-      if (!resolvedStart || !resolvedEnd) {
-        return { error: "Please enter valid start and end times" };
+      if (!strictStart.ok) {
+        return { error: strictStart.error };
       }
-      if (Date.parse(resolvedEnd) <= Date.parse(resolvedStart)) {
+      const strictEnd = zonedDatetimeLocalToIsoStrict(
+        state.endLocal,
+        effectiveTimeZone,
+        {
+          preferNearEpochMs: Number.isFinite(origEndMs) ? origEndMs : undefined,
+          disambiguate: state.endDisambiguate,
+        },
+      );
+      if (!strictEnd.ok) {
+        return { error: strictEnd.error };
+      }
+      if (Date.parse(strictEnd.iso) <= Date.parse(strictStart.iso)) {
         return { error: "End time must be after start time" };
       }
-      nextStartIso = resolvedStart;
-      nextEndIso = resolvedEnd;
+      nextStartIso = strictStart.iso;
+      nextEndIso = strictEnd.iso;
       if (state.isAllDay !== state.initialIsAllDay) {
         payload.isAllDay = false;
       }
@@ -925,7 +1142,11 @@ export function buildChangedUpdatePayload(
     return { changed: false };
   }
 
-  if (state.event.recurringEventId) {
+  const isTargetRecurring =
+    state.isRecurring !== undefined
+      ? state.isRecurring
+      : Boolean(state.event.recurringEventId);
+  if (isTargetRecurring) {
     payload.scope = state.scope;
   }
 
@@ -1567,10 +1788,34 @@ export function resolveEventDragTarget(
   };
 }
 
+function resolveOriginalOccurrenceStartMs(
+  record: Pick<
+    CalendarEventRecord,
+    "googleEventId" | "startIso" | "isAllDay" | "timeZone" | "subCalendarId"
+  >,
+  calendarTzById?: ReadonlyMap<string, string>,
+): number {
+  const calTz = calendarTzById?.get(record.subCalendarId) || "UTC";
+  const effectiveTz = record.timeZone || calTz;
+  const parsedFromId = parseOriginalStartMsFromGoogleInstanceId(
+    record.googleEventId,
+    calTz,
+  );
+  if (parsedFromId !== null) {
+    return parsedFromId;
+  }
+  return record.isAllDay
+    ? zonedDayStartMs(record.startIso.trim().slice(0, 10), effectiveTz)
+    : Date.parse(record.startIso);
+}
+
 export function hasRecurringDestinationCollision(params: {
   movingRecords: readonly CalendarEventRecord[];
   nextStartIso: string;
+  nextIsAllDay?: boolean;
   events: readonly CalendarEventRecord[];
+  scope?: "single" | "following";
+  calendars?: readonly Pick<SubCalendarRecord, "id" | "timeZone">[];
 }): boolean {
   const movingIds = new Set(params.movingRecords.map((r) => r.id));
   const recurringMoving = params.movingRecords.filter(
@@ -1580,16 +1825,31 @@ export function hasRecurringDestinationCollision(params: {
     return false;
   }
 
+  const moveScope = params.scope ?? "single";
+  const calendarTzById = params.calendars
+    ? new Map(params.calendars.map((c) => [c.id, c.timeZone]))
+    : undefined;
   const nextStartMs = Date.parse(params.nextStartIso);
   const nextStartDateKey = params.nextStartIso.trim().slice(0, 10);
 
   for (const moving of recurringMoving) {
+    const effectiveIsAllDay = params.nextIsAllDay ?? moving.isAllDay;
+    const movingStartDidNotChange =
+      effectiveIsAllDay === moving.isAllDay &&
+      (effectiveIsAllDay
+        ? moving.startIso.trim().slice(0, 10) === nextStartDateKey
+        : Date.parse(moving.startIso) === nextStartMs);
+    if (movingStartDidNotChange) {
+      continue;
+    }
+
     const movingUid = moving.iCalUid?.trim() || "";
+    const movingOrigStartMs = resolveOriginalOccurrenceStartMs(moving, calendarTzById);
     const destMergeKey = computeEventMergeKey({
       iCalUid: moving.iCalUid,
       eventId: moving.id,
       startIso: params.nextStartIso,
-      isAllDay: moving.isAllDay,
+      isAllDay: effectiveIsAllDay,
     });
 
     for (const other of params.events) {
@@ -1612,6 +1872,34 @@ export function hasRecurringDestinationCollision(params: {
         continue;
       }
 
+      const otherOrigStartMs = resolveOriginalOccurrenceStartMs(
+        other,
+        calendarTzById,
+      );
+
+      // Cross-account copy of the exact same occurrence slot is a mirror, not a distinct colliding occurrence.
+      if (
+        !sameCalendarSeries &&
+        sameUidSeries &&
+        Number.isFinite(movingOrigStartMs) &&
+        Number.isFinite(otherOrigStartMs) &&
+        otherOrigStartMs === movingOrigStartMs
+      ) {
+        continue;
+      }
+
+      // Under RFC 5545 "following" series splits, occurrences whose original recurrence
+      // slot is at or after the split occurrence's original recurrence slot are replaced
+      // by the truncated master + new split series (even if previously moved earlier/later).
+      if (moveScope === "following" && Number.isFinite(movingOrigStartMs)) {
+        if (
+          Number.isFinite(otherOrigStartMs) &&
+          otherOrigStartMs >= movingOrigStartMs
+        ) {
+          continue;
+        }
+      }
+
       const otherMergeKey = computeEventMergeKey({
         iCalUid: other.iCalUid,
         eventId: other.id,
@@ -1622,11 +1910,11 @@ export function hasRecurringDestinationCollision(params: {
         return true;
       }
 
-      if (moving.isAllDay && other.isAllDay) {
+      if (effectiveIsAllDay && other.isAllDay) {
         if (other.startIso.trim().slice(0, 10) === nextStartDateKey) {
           return true;
         }
-      } else if (!moving.isAllDay && !other.isAllDay) {
+      } else if (!effectiveIsAllDay && !other.isAllDay) {
         const otherStartMs = Date.parse(other.startIso);
         if (
           Number.isFinite(nextStartMs) &&
@@ -1664,6 +1952,7 @@ export function validateEventDragCommit(params: {
   calendars: readonly SubCalendarRecord[];
   inFlightEventIds: ReadonlySet<string>;
   inFlightSeriesKeys: ReadonlySet<string>;
+  scope?: "single" | "following";
 }): ValidateEventDragCommitResult {
   const { baseline } = params;
   const liveRecord = params.events.find(
@@ -1722,6 +2011,8 @@ export function validateEventDragCommit(params: {
       movingRecords: allRecords,
       nextStartIso: params.nextStartIso,
       events: params.events,
+      scope: params.scope,
+      calendars: params.calendars,
     })
   ) {
     return {

@@ -13,6 +13,7 @@ export {
   buildDayQuarterHourOptions,
   commitPendingQuickCreateTime,
   createManualStartOverrideFromDraft,
+  createSlotReselectionTimingState,
   escapeQuickCreateTimeEditor,
   evaluateQuickCreateTiming,
   formatClock12Hour,
@@ -31,6 +32,7 @@ export {
   type EvaluatedQuickCreateTiming,
   type ParseQuickCreateTimeInputResult,
   type QuarterHourTimeOption,
+  type QuickCreateAllDaySlotOverride,
   type QuickCreateManualStartOverride,
   type QuickCreateTimingState,
 } from "./quickCreateTiming";

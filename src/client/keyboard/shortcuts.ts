@@ -1,3 +1,14 @@
+export type ActiveOverlay =
+  | "none"
+  | "command-center"
+  | "search"
+  | "shortcut-hud"
+  | "theme-gallery"
+  | "quick-create"
+  | "event-popover"
+  | "slots"
+  | "external-modal";
+
 export type ShortcutCategory = "Navigation" | "Accounts" | "Events" | "Scheduling";
 
 export interface ShortcutDefinition {

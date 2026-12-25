@@ -557,9 +557,16 @@ if (isMainEntrypoint) {
   const cliArgs = process.argv.slice(2);
   let targetDir = "release";
   let requireBundledOAuth = false;
+  let writeCombinedSumsOnly = false;
+  let verifyCombinedSumsOnly = false;
+
   for (const arg of cliArgs) {
     if (arg === "--require-bundled-oauth") {
       requireBundledOAuth = true;
+    } else if (arg === "--write-combined-sums") {
+      writeCombinedSumsOnly = true;
+    } else if (arg === "--verify-combined-sums") {
+      verifyCombinedSumsOnly = true;
     } else if (!arg.startsWith("-")) {
       targetDir = arg;
     } else {
@@ -567,8 +574,49 @@ if (isMainEntrypoint) {
       process.exit(1);
     }
   }
-  verifyReleaseDirectory(targetDir, { requireBundledOAuth }).catch((err) => {
-    console.error("Release bundle verification failed:", err);
-    process.exit(1);
-  });
+
+  const COMBINED_BINARY_ASSETS = [
+    "davecal-arm64.dmg",
+    "davecal-arm64.zip",
+    "davecal-ios-simulator-arm64.tar.gz",
+    "davecal-ios-unsigned.ipa",
+  ] as const;
+
+  if (writeCombinedSumsOnly) {
+    (async () => {
+      const resolvedDir = path.resolve(targetDir);
+      const outPath = await writeSha256Sums(
+        resolvedDir,
+        COMBINED_BINARY_ASSETS,
+        DEFAULT_SHA256_FILENAME,
+      );
+      await verifySha256Sums(
+        resolvedDir,
+        DEFAULT_SHA256_FILENAME,
+        COMBINED_BINARY_ASSETS,
+      );
+      console.log(`Generated and verified 4-asset ${outPath}.`);
+    })().catch((err) => {
+      console.error("Combined checksum generation failed:", err);
+      process.exit(1);
+    });
+  } else if (verifyCombinedSumsOnly) {
+    verifySha256Sums(
+      path.resolve(targetDir),
+      DEFAULT_SHA256_FILENAME,
+      COMBINED_BINARY_ASSETS,
+    )
+      .then((verified) => {
+        console.log(`Verified combined SHA256SUMS.txt (${verified.join(", ")}).`);
+      })
+      .catch((err) => {
+        console.error("Combined checksum verification failed:", err);
+        process.exit(1);
+      });
+  } else {
+    verifyReleaseDirectory(targetDir, { requireBundledOAuth }).catch((err) => {
+      console.error("Release bundle verification failed:", err);
+      process.exit(1);
+    });
+  }
 }

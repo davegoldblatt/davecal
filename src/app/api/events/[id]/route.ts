@@ -84,11 +84,14 @@ export async function PATCH(
     );
   }
 
+  const disableFuzzyDuplicates =
+    request.headers.get("x-davecal-disable-fuzzy-duplicates") === "1";
   const db = await getDb();
   try {
     const result = await updateCalendarEvent(db, id, parsed.data, {
       expectedEtag: request.headers.get("if-match"),
       idempotencyKey: request.headers.get("idempotency-key"),
+      disableFuzzyDuplicatePropagation: disableFuzzyDuplicates,
     });
     return NextResponse.json(result);
   } catch (err) {
@@ -114,11 +117,14 @@ export async function DELETE(
     );
   }
 
+  const disableFuzzyDuplicates =
+    request.headers.get("x-davecal-disable-fuzzy-duplicates") === "1";
   const db = await getDb();
   try {
     const result = await deleteCalendarEvent(db, id, {
       expectedEtag: request.headers.get("if-match"),
       scope: rawScope ?? "single",
+      disableFuzzyDuplicatePropagation: disableFuzzyDuplicates,
     });
     return NextResponse.json(result);
   } catch (err) {

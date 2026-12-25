@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { installGitHooks } from "../scripts/install-git-hooks.mjs";
+import { scanFileContentForHygiene } from "../scripts/check-oss-hygiene";
 import {
   deriveCleanOssCommitMessage,
   publishOssSnapshot,
@@ -156,6 +157,68 @@ test("deriveCleanOssCommitMessage preserves clean subjects and scrubs internal t
   assert.equal(
     deriveCleanOssCommitMessage(`${ticketToken}`),
     "chore: sync open-source snapshot",
+  );
+});
+
+test("scanFileContentForHygiene blocks signing/OAuth artifacts, private repo URL suffixes, and unapproved bundle IDs", () => {
+  const handle = ["dave", "goldblatt"].join("");
+
+  for (const forbiddenPath of [
+    "certs/dist.p12",
+    "certs/AuthKey_123.p8",
+    "mobile/profile.mobileprovision",
+    "build/app.ipa",
+    "certs/apple.cer",
+    "electron/bundled-oauth.json",
+    "mobile/bundled-oauth.json",
+  ]) {
+    const res = scanFileContentForHygiene(forbiddenPath, "binary-placeholder");
+    assert.equal(
+      res.some((v) => v.category === "forbidden-signing-or-oauth-artifact"),
+      true,
+      `Expected ${forbiddenPath} to be rejected as forbidden-signing-or-oauth-artifact`,
+    );
+  }
+
+  // Exact public OSS URL passes, while suffix variants or same-line private URLs are rejected.
+  assert.deepEqual(
+    scanFileContentForHygiene("docs/setup.md", `Repo: https://github.com/${handle}/davecal`),
+    [],
+  );
+  for (const badLine of [
+    `Repo: https://github.com/${handle}/davecal-mirror`,
+    `Repo: https://github.com/${handle}/davecal.mirror`,
+    `Repo: https://github.com/${handle}/davecal.git-backup`,
+    `Public https://github.com/${handle}/davecal and https://github.com/${handle}/davecal-mirror`,
+  ]) {
+    const violations = scanFileContentForHygiene("docs/setup.md", badLine);
+    assert.equal(
+      violations.some((v) => v.category === "personal-identifier"),
+      true,
+      `Expected personal-identifier violation for: ${badLine}`,
+    );
+  }
+
+  // mobile/app.config.ts is allowlisted ONLY for the exact bundle identifier, not private URLs.
+  assert.deepEqual(
+    scanFileContentForHygiene(
+      "mobile/app.config.ts",
+      `bundleIdentifier: "com.${handle}.davecal.ios"`,
+    ),
+    [],
+  );
+  assert.equal(
+    scanFileContentForHygiene(
+      "mobile/app.config.ts",
+      `// https://github.com/${handle}/davecal-mirror`,
+    ).some((v) => v.category === "personal-identifier"),
+    true,
+  );
+  assert.equal(
+    scanFileContentForHygiene("mobile/App.tsx", `const id = "com.${handle}.davecal.ios";`).some(
+      (v) => v.category === "personal-identifier",
+    ),
+    true,
   );
 });
 

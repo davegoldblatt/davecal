@@ -5,11 +5,17 @@ import type { MergedCalendarEvent, TimeSlotRange } from "../../types/calendar";
 import {
   ALL_DAY_COLLAPSE_THRESHOLD,
   type CalendarDayColumn,
+  CURRENT_TIME_VIEWPORT_ANCHOR_RATIO,
+  type CurrentTimeVisibilityInput,
+  DEFAULT_FALLBACK_SCROLL_HOUR,
   DEFAULT_HOUR_HEIGHT_PX,
   type DateHorizonRange,
   type EventDragBaseline,
   type EventDragDropPayload,
   type EventDragStartCheckResult,
+  type ScrollCurrentTimeRequest,
+  type TimeGridGestureInput,
+  type TimeGridScrollMetrics,
   type TimedEventGrabContext,
   type TrailingClickShield,
   type VisibleTimelineMinuteRange,
@@ -17,6 +23,7 @@ import {
   canDragMergedEventCard,
   clampPointerYToVisibleTimeline,
   computeAllDayBannerLayout,
+  computeCurrentTimeScrollTop,
   computeDayScheduleSemantics,
   computeTimedEventGrabContext,
   computeTimedEventLayout,
@@ -26,9 +33,12 @@ import {
   gridSlotToIso,
   hasExceededDragThreshold,
   hexToRgba,
+  isCurrentTimeLineInView,
   isoToWallClockMinutes,
   normalizeHexColor,
+  resolveCurrentTimeTopPx,
   resolveDayShiftEventDrop,
+  resolveTimeGridGesture,
   resolveTimedEventDrop,
 } from "../../client/layout";
 import {
@@ -78,110 +88,18 @@ export interface TimeGridProps {
   scrollCurrentTimeRequest?: ScrollCurrentTimeRequest;
 }
 
-export const DEFAULT_FALLBACK_SCROLL_HOUR = 8;
-export const CURRENT_TIME_VIEWPORT_ANCHOR_RATIO = 0.38;
-
-export interface ScrollCurrentTimeRequest {
-  seq: number;
-  mode: "center" | "if-out-of-view";
-}
-
-export interface TimeGridScrollMetrics {
-  currentTimeTopPx: number;
-  hourHeightPx: number;
-  totalGridHeightPx: number;
-  clientHeightPx: number;
-  stickyHeaderHeightPx: number;
-  anchorRatio?: number;
-}
-
-export interface CurrentTimeVisibilityInput {
-  currentTimeTopPx: number;
-  scrollTopPx: number;
-  hourHeightPx: number;
-  totalGridHeightPx: number;
-  clientHeightPx: number;
-  stickyHeaderHeightPx: number;
-  edgePaddingPx?: number;
-}
-
-export function resolveCurrentTimeTopPx(
-  range: Pick<DateHorizonRange, "days" | "timeZone">,
-  nowMs: number,
-  hourHeightPx: number
-): { todayColIndex: number; currentTimeTopPx: number | null } {
-  if (!Number.isFinite(nowMs)) {
-    return { todayColIndex: -1, currentTimeTopPx: null };
-  }
-  const todayColIndex = range.days.findIndex(
-    (day) => nowMs >= day.dayStartMs && nowMs < day.nextDayStartMs
-  );
-  if (todayColIndex === -1) {
-    return { todayColIndex: -1, currentTimeTopPx: null };
-  }
-  const minutes = isoToWallClockMinutes(nowMs, range.timeZone);
-  return {
-    todayColIndex,
-    currentTimeTopPx: (minutes / 60) * hourHeightPx,
-  };
-}
-
-export function computeCurrentTimeScrollTop(metrics: TimeGridScrollMetrics): number {
-  const safeHeaderPx = Math.max(
-    0,
-    Number.isFinite(metrics.stickyHeaderHeightPx) ? metrics.stickyHeaderHeightPx : 0
-  );
-  const safeClientHeightPx = Math.max(
-    0,
-    Number.isFinite(metrics.clientHeightPx) ? metrics.clientHeightPx : 0
-  );
-  const visibleBodyHeightPx = Math.max(0, safeClientHeightPx - safeHeaderPx);
-  if (visibleBodyHeightPx <= 0) {
-    return Math.max(
-      0,
-      Math.min(
-        metrics.totalGridHeightPx,
-        Math.round(metrics.currentTimeTopPx - 2 * metrics.hourHeightPx)
-      )
-    );
-  }
-
-  const anchorRatio = metrics.anchorRatio ?? CURRENT_TIME_VIEWPORT_ANCHOR_RATIO;
-  const maxScrollTop = Math.max(0, metrics.totalGridHeightPx - visibleBodyHeightPx);
-  const desiredOffsetBelowHeader = visibleBodyHeightPx * anchorRatio;
-  const rawScrollTop = metrics.currentTimeTopPx - desiredOffsetBelowHeader;
-  return Math.max(0, Math.min(maxScrollTop, Math.round(rawScrollTop)));
-}
-
-export function isCurrentTimeLineInView(input: CurrentTimeVisibilityInput): boolean {
-  const safeHeaderPx = Math.max(
-    0,
-    Number.isFinite(input.stickyHeaderHeightPx) ? input.stickyHeaderHeightPx : 0
-  );
-  const safeClientHeightPx = Math.max(
-    0,
-    Number.isFinite(input.clientHeightPx) ? input.clientHeightPx : 0
-  );
-  const visibleBodyHeightPx = safeClientHeightPx - safeHeaderPx;
-  if (visibleBodyHeightPx <= 0) {
-    return false;
-  }
-
-  const maxScrollTop = Math.max(0, input.totalGridHeightPx - visibleBodyHeightPx);
-  const clampedScrollTop = Math.max(0, Math.min(maxScrollTop, input.scrollTopPx));
-  const offsetBelowHeader = input.currentTimeTopPx - clampedScrollTop;
-  const padding =
-    input.edgePaddingPx ??
-    Math.min(input.hourHeightPx * 0.75, visibleBodyHeightPx * 0.2);
-
-  const minVisibleOffset = clampedScrollTop <= 1 ? 0 : padding;
-  const maxVisibleOffset =
-    clampedScrollTop >= maxScrollTop - 1
-      ? visibleBodyHeightPx
-      : visibleBodyHeightPx - padding;
-
-  return offsetBelowHeader >= minVisibleOffset && offsetBelowHeader <= maxVisibleOffset;
-}
+export {
+  CURRENT_TIME_VIEWPORT_ANCHOR_RATIO,
+  type CurrentTimeVisibilityInput,
+  DEFAULT_FALLBACK_SCROLL_HOUR,
+  type ScrollCurrentTimeRequest,
+  type TimeGridGestureInput,
+  type TimeGridScrollMetrics,
+  computeCurrentTimeScrollTop,
+  isCurrentTimeLineInView,
+  resolveCurrentTimeTopPx,
+  resolveTimeGridGesture,
+};
 
 function measureStickyHeaderHeightPx(
   scrollEl: HTMLElement,
@@ -318,37 +236,6 @@ function findHourBand(
 function snapMinute(rawMinute: number, stepMinutes: number): number {
   const clamped = Math.max(0, Math.min(1440 - stepMinutes, rawMinute));
   return Math.floor(clamped / stepMinutes) * stepMinutes;
-}
-
-export interface TimeGridGestureInput {
-  dateKey: string;
-  timeZone: string;
-  anchorMinute: number;
-  releaseMinute: number;
-  moved: boolean;
-  slotStepMinutes: number;
-  defaultSlotDurationMinutes: number;
-}
-
-export function resolveTimeGridGesture(
-  input: TimeGridGestureInput
-): { kind: "range" | "click"; slot: TimeSlotRange } {
-  const isRange = input.moved || input.releaseMinute !== input.anchorMinute;
-  if (isRange) {
-    const startMin = Math.min(input.anchorMinute, input.releaseMinute);
-    const endMinExclusive =
-      Math.max(input.anchorMinute, input.releaseMinute) + input.slotStepMinutes;
-    const startIso = gridSlotToIso(input.dateKey, startMin, input.timeZone);
-    let endIso = gridSlotToIso(input.dateKey, endMinExclusive, input.timeZone);
-    if (Date.parse(endIso) <= Date.parse(startIso)) {
-      endIso = addMinutesToIso(startIso, input.slotStepMinutes);
-    }
-    return { kind: "range", slot: { startIso, endIso } };
-  }
-
-  const startIso = gridSlotToIso(input.dateKey, input.anchorMinute, input.timeZone);
-  const endIso = addMinutesToIso(startIso, input.defaultSlotDurationMinutes);
-  return { kind: "click", slot: { startIso, endIso } };
 }
 
 /**

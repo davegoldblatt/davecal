@@ -1,0 +1,9 @@
+{
+  "name": "davecal-key-commands",
+  "version": "0.5.0",
+  "description": "Native UIKit UIKeyCommand hardware keyboard responder bridge for davecal on iOS and iPadOS",
+  "license": "MIT",
+  "author": "davecal contributors",
+  "homepage": "https://github.com/davegoldblatt/davecal",
+  "main": "src/index.ts"
+}

@@ -36,8 +36,9 @@ export interface EventSearchResult {
 }
 
 function nowTimingMs(): number {
-  if (typeof performance !== "undefined" && typeof performance.now === "function") {
-    return performance.now();
+  const perf = (globalThis as { performance?: { now?: () => number } }).performance;
+  if (perf && typeof perf.now === "function") {
+    return perf.now();
   }
   return Date.now();
 }

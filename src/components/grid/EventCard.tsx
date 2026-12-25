@@ -3,18 +3,21 @@
 import React from "react";
 import type { MergedCalendarEvent } from "../../types/calendar";
 import {
-  formatCompactTime,
+  type DistinctAccountDot,
+  formatVariantEventTime,
+  getDistinctAccountDots,
   hexToRgba,
-  isoToWallClockMinutes,
   normalizeHexColor,
+  resolveDiurnalPipColor,
   sanitizeExternalUrl,
 } from "../../client/layout";
 import {
   BASELINE_VARIANT,
   resolveAccountChord,
-  resolveAccountIndicatorColors,
   type VariantSpec,
 } from "../../client/theme/variants";
+
+export { type DistinctAccountDot, formatVariantEventTime, getDistinctAccountDots };
 
 export interface EventCardProps {
   event: MergedCalendarEvent;
@@ -61,68 +64,6 @@ function buildVerifiedPatternBackground(
   return {
     image: `repeating-linear-gradient(-45deg, ${baseFill}, ${baseFill} 5px, ${stripeFill} 5px, ${stripeFill} 10px)`,
   };
-}
-
-export function formatVariantEventTime(
-  iso: string,
-  timeZone: string,
-  use24Hour: boolean
-): string {
-  if (!use24Hour) {
-    return formatCompactTime(iso, timeZone);
-  }
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const totalMin = Math.floor(isoToWallClockMinutes(ms, timeZone));
-  const hh = String(Math.floor(totalMin / 60) % 24).padStart(2, "0");
-  const mm = String(totalMin % 60).padStart(2, "0");
-  return `${hh}:${mm}`;
-}
-
-function resolveDiurnalPipColor(iso: string, timeZone: string): { color: string; label: string } {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return { color: "#F5A65B", label: "Day" };
-  const hour = Math.floor(isoToWallClockMinutes(ms, timeZone) / 60);
-  if (hour >= 6 && hour < 11) return { color: "#E87A48", label: "Dawn" };
-  if (hour >= 11 && hour < 16) return { color: "#1E8C68", label: "Noon" };
-  if (hour >= 16 && hour < 20) return { color: "#C43C68", label: "Dusk" };
-  return { color: "#4A5899", label: "Night" };
-}
-
-export interface DistinctAccountDot {
-  accountId: string;
-  coreBg: string;
-  ringColor: string;
-  shortLabel: string;
-  email: string;
-}
-
-/**
- * Deduplicates participations strictly by `accountId` so two sub-calendar copies on the
- * same account never masquerade as a multi-account shared meeting.
- */
-export function getDistinctAccountDots(
-  event: MergedCalendarEvent,
-  spec: VariantSpec,
-  surfaceBgHex: string,
-  accountColorById?: ReadonlyMap<string, string>
-): DistinctAccountDot[] {
-  const seenAccounts = new Set<string>();
-  const out: DistinctAccountDot[] = [];
-  for (const p of event.participations) {
-    if (seenAccounts.has(p.accountId)) continue;
-    seenAccounts.add(p.accountId);
-    const liveHex = accountColorById?.get(p.accountId) ?? p.colorHex;
-    const ind = resolveAccountIndicatorColors(spec, liveHex, surfaceBgHex);
-    out.push({
-      accountId: p.accountId,
-      coreBg: ind.coreBg,
-      ringColor: ind.ringColor,
-      shortLabel: p.shortLabel,
-      email: p.email,
-    });
-  }
-  return out;
 }
 
 /**

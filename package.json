@@ -1,16 +1,23 @@
 {
   "name": "davecal",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "license": "MIT",
-  "description": "Fast, keyboard-driven calendar for multiple Google accounts (macOS + web)",
+  "description": "Fast, keyboard-driven calendar for multiple Google accounts (macOS + web + iOS)",
+  "workspaces": [
+    "mobile"
+  ],
   "scripts": {
     "prepare": "node scripts/install-git-hooks.mjs",
     "dev": "next dev --port 3141",
     "build": "next build",
     "start": "next start --port 3141",
     "typecheck": "tsc --noEmit",
+    "typecheck:mobile": "tsc --noEmit -p mobile/tsconfig.json",
     "test": "node --import tsx --test 'tests/**/*.test.ts'",
+    "test:mobile": "node --import tsx --test 'mobile/tests/**/*.test.ts'",
+    "export:ios": "npm --workspace mobile run export:ios",
+    "build:ios:artifacts": "node --import tsx scripts/build-ios-artifacts.ts",
     "check:oss": "node --import tsx scripts/check-oss-hygiene.ts",
     "publish:oss": "node --import tsx scripts/publish-oss.ts",
     "release:auto": "node --import tsx scripts/auto-release-dmg.ts",
@@ -25,8 +32,8 @@
     "idb": "^8.0.2",
     "next": "^15.2.4",
     "pg": "^8.14.1",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
@@ -37,6 +44,7 @@
     "@types/react-dom": "^19.0.4",
     "electron": "^35.0.2",
     "electron-builder": "^26.0.12",
+    "esbuild": "^0.28.2",
     "postcss": "^8.5.3",
     "tailwindcss": "^4.0.15",
     "tsx": "^4.19.3",

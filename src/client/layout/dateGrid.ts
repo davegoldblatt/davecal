@@ -76,6 +76,7 @@ function getZonedFormatter(timeZone: string): Intl.DateTimeFormat {
   if (!formatter) {
     formatter = new Intl.DateTimeFormat("en-US", {
       timeZone,
+      hour12: false,
       hourCycle: "h23",
       year: "numeric",
       month: "2-digit",
@@ -239,6 +240,7 @@ export function getZonedParts(epochMs: number, timeZone: string): ZonedDateTimeP
   let hour = 0;
   let minute = 0;
   let second = 0;
+  let dayPeriod: string | undefined;
 
   for (const part of parts) {
     if (part.type === "year") year = Number(part.value);
@@ -247,8 +249,17 @@ export function getZonedParts(epochMs: number, timeZone: string): ZonedDateTimeP
     else if (part.type === "hour") hour = Number(part.value);
     else if (part.type === "minute") minute = Number(part.value);
     else if (part.type === "second") second = Number(part.value);
+    else if (part.type === "dayPeriod") dayPeriod = part.value;
   }
 
+  if (dayPeriod) {
+    const lower = dayPeriod.trim().toLowerCase();
+    if (lower.startsWith("p") && hour >= 1 && hour <= 11) {
+      hour += 12;
+    } else if (lower.startsWith("a") && hour === 12) {
+      hour = 0;
+    }
+  }
   if (hour === 24) {
     hour = 0;
   }

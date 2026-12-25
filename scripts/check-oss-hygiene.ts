@@ -11,13 +11,29 @@ export interface HygieneViolation {
 }
 
 const BUNDLE_ID_ALLOWED_FILES = new Set([
+  "README.md",
   "electron/credentials.ts",
+  "mobile/app.config.ts",
+  "scripts/build-ios-artifacts.ts",
   "scripts/build-mac-app.ts",
   "scripts/check-oss-hygiene.ts",
   "src/server/vault/keychain.ts",
   "tests/desktop-build.test.ts",
   "tests/vault-cli.test.ts",
 ]);
+
+const FORBIDDEN_TRACKED_ARTIFACT_RE =
+  /(?:^|\/)bundled-oauth\.json$|\.(?:p12|p8|mobileprovision|ipa|cer)$/i;
+
+const APPROVED_BUNDLE_ID_RE =
+  /\bcom\.davegoldblatt\.davecal(?:\.ios)?\b(?![-A-Za-z0-9_.])/gi;
+
+const APPROVED_PUBLIC_REPO_URL_RE =
+  /(?:https?:\/\/)?github\.com\/davegoldblatt\/davecal(?:\.git)?(?=$|[/"'#?&\s),;\]>]|%2[3fF])|(?:https?:\/\/)?davegoldblatt\.github\.io\/davecal(?=$|[/"'#?&\s),;\]>]|%2[3fF])/gi;
+
+export function isForbiddenTrackedArtifactPath(relPath: string): boolean {
+  return FORBIDDEN_TRACKED_ARTIFACT_RE.test(relPath.trim());
+}
 
 const ALLOWED_EXACT_EMAIL_DOMAINS = new Set([
   "example.com", "example.org", "example.net", "localhost",
@@ -56,6 +72,14 @@ export function scanFileContentForHygiene(relPath: string, content: string): Hyg
   if (/\b(?:dav|p-dav)-\d+\b/i.test(relPath)) {
     push(0, "internal-ticket-filename", "Tracked filename contains internal Linear ticket identifier.");
   }
+  if (isForbiddenTrackedArtifactPath(relPath)) {
+    push(
+      0,
+      "forbidden-signing-or-oauth-artifact",
+      "Tracked signing certificate, provisioning profile, archive, or bundled OAuth file is forbidden.",
+    );
+    return violations;
+  }
   if (relPath === "package-lock.json") return violations;
 
   const lines = content.split(/\r?\n/);
@@ -78,11 +102,14 @@ export function scanFileContentForHygiene(relPath: string, content: string): Hyg
     if (/https?:\/\/(?:[a-z0-9-]+\.)?davegoldblatt\.com\b/i.test(line)) {
       push(lineNo, "personal-domain-url", "Contains personal domain URL.");
     }
+    let lineForHandleCheck = line.replace(APPROVED_PUBLIC_REPO_URL_RE, " ");
+    if (BUNDLE_ID_ALLOWED_FILES.has(relPath)) {
+      lineForHandleCheck = lineForHandleCheck.replace(APPROVED_BUNDLE_ID_RE, " ");
+    }
     if (
-      /davegoldblatt/i.test(line) &&
-      !BUNDLE_ID_ALLOWED_FILES.has(relPath) &&
-      !(relPath === "LICENSE" && /Copyright \(c\)/i.test(line)) &&
-      !/github\.com\/davegoldblatt\/davecal|davegoldblatt\.github\.io\/davecal/i.test(line)
+      /davegoldblatt/i.test(lineForHandleCheck) &&
+      relPath !== "scripts/check-oss-hygiene.ts" &&
+      !(relPath === "LICENSE" && /Copyright \(c\)/i.test(line))
     ) {
       push(lineNo, "personal-identifier", "Contains personal author handle outside LICENSE, GitHub URL, or bundle ID.");
     }
@@ -126,6 +153,17 @@ export function runRepoHygieneCheck(repoRoot: string = process.cwd()) {
   const violations: HygieneViolation[] = [];
   let scannedFiles = 0;
   for (const relPath of relFiles) {
+    if (isForbiddenTrackedArtifactPath(relPath)) {
+      scannedFiles += 1;
+      violations.push({
+        file: relPath,
+        line: 0,
+        category: "forbidden-signing-or-oauth-artifact",
+        detail:
+          "Tracked signing certificate, provisioning profile, archive, or bundled OAuth file is forbidden.",
+      });
+      continue;
+    }
     const absPath = path.join(repoRoot, relPath);
     if (!existsSync(absPath) || !lstatSync(absPath).isFile()) continue;
     scannedFiles += 1;
@@ -155,11 +193,25 @@ export function runTreeHygieneCheck(repoRoot: string, treeish: string) {
   }
 
   const violations: HygieneViolation[] = [];
-  if (entries.length === 0) {
-    return { ok: true, scannedFiles: 0, violations };
+  const textEntries: Array<{ blobSha: string; relPath: string }> = [];
+  for (const entry of entries) {
+    if (isForbiddenTrackedArtifactPath(entry.relPath)) {
+      violations.push({
+        file: entry.relPath,
+        line: 0,
+        category: "forbidden-signing-or-oauth-artifact",
+        detail:
+          "Tracked signing certificate, provisioning profile, archive, or bundled OAuth file is forbidden.",
+      });
+    } else {
+      textEntries.push(entry);
+    }
+  }
+  if (textEntries.length === 0) {
+    return { ok: violations.length === 0, scannedFiles: entries.length, violations };
   }
 
-  const batchInput = `${entries.map((e) => e.blobSha).join("\n")}\n`;
+  const batchInput = `${textEntries.map((e) => e.blobSha).join("\n")}\n`;
   const batchBuf = execFileSync("git", ["cat-file", "--batch"], {
     cwd: repoRoot,
     input: batchInput,
@@ -167,7 +219,7 @@ export function runTreeHygieneCheck(repoRoot: string, treeish: string) {
   });
 
   let offset = 0;
-  for (const entry of entries) {
+  for (const entry of textEntries) {
     const headerEnd = batchBuf.indexOf(0x0a, offset);
     if (headerEnd === -1) {
       throw new Error(`Unexpected EOF reading git cat-file header for ${entry.relPath}`);

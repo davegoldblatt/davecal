@@ -655,18 +655,23 @@ export function formatSlots(
  */
 export async function copySlotsText(
   text: string,
-  writeText?: (value: string) => Promise<void>
+  writeText?: (value: string) => Promise<void | boolean>
 ): Promise<{ ok: boolean; attempted: boolean }> {
   if (!text.trim()) {
     return { ok: false, attempted: false };
   }
   try {
     if (writeText) {
-      await writeText(text);
-      return { ok: true, attempted: true };
+      const result = await writeText(text);
+      return { ok: result !== false, attempted: true };
     }
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
+    const nav = (
+      globalThis as unknown as {
+        navigator?: { clipboard?: { writeText?: (value: string) => Promise<void> } };
+      }
+    ).navigator;
+    if (nav?.clipboard && typeof nav.clipboard.writeText === "function") {
+      await nav.clipboard.writeText(text);
       return { ok: true, attempted: true };
     }
     return { ok: false, attempted: true };

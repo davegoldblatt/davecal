@@ -8,7 +8,7 @@ import type {
   ResponseStatus,
   SubCalendarRecord,
 } from "../../types/calendar";
-import { compareChangeSeq } from "../cache/calendarStore";
+import { compareChangeSeq } from "../cache/seq";
 import {
   getVisibleAccountIds,
   resolveSoloAccountId,

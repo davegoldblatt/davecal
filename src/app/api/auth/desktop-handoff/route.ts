@@ -58,6 +58,18 @@ function shouldUseDatabaseHandoffStore(): boolean {
   return isMultiInstanceCloudRuntime() || Boolean(process.env.DATABASE_URL?.trim());
 }
 
+function resolveEffectiveOAuthCallbackOrigin(requestUrl: string): string {
+  const configuredRedirect = process.env.GOOGLE_REDIRECT_URI?.trim();
+  if (configuredRedirect) {
+    try {
+      return new URL(configuredRedirect).origin;
+    } catch {
+      // Fall back to configured application base URL if malformed.
+    }
+  }
+  return resolveTrustedAppBaseUrl(requestUrl);
+}
+
 export async function POST(request: Request): Promise<NextResponse> {
   const guard = await requireOwnerAuth(request);
   if ("response" in guard) {
@@ -124,11 +136,13 @@ export async function POST(request: Request): Promise<NextResponse> {
       })
     : mintDesktopHandoffTicket(ownerConfig.secret, { next: nextValidation.next });
   const trustedOrigin = resolveMatchedTrustedOrigin(request) ?? resolveTrustedAppBaseUrl(request.url);
+  const oauthCallbackOrigin = resolveEffectiveOAuthCallbackOrigin(request.url);
   return NextResponse.json(
     {
       ticket: minted.ticket,
       handoffPath: minted.handoffPath,
       handoffUrl: `${trustedOrigin}${minted.handoffPath}`,
+      oauthCallbackOrigin,
       next: minted.payload.next,
       expiresAt: new Date(minted.payload.exp * 1000).toISOString(),
     },

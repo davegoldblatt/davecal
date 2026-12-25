@@ -112,6 +112,7 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
       minute: "2-digit",
       second: "2-digit",
       weekday: "short",
+      hour12: false,
       hourCycle: "h23",
     });
     formatterCache.set(timeZone, formatter);
@@ -136,6 +137,7 @@ function getZonedParts(date: Date, timeZone: string): ZonedWallClockParts {
   let minute = 0;
   let second = 0;
   let weekday = 0;
+  let dayPeriod: string | undefined;
 
   for (const part of parts) {
     switch (part.type) {
@@ -160,7 +162,15 @@ function getZonedParts(date: Date, timeZone: string): ZonedWallClockParts {
       case "weekday":
         weekday = WEEKDAY_MAP[part.value] ?? 0;
         break;
+      case "dayPeriod":
+        dayPeriod = part.value;
+        break;
     }
+  }
+  if (dayPeriod) {
+    const lower = dayPeriod.trim().toLowerCase();
+    if (lower.startsWith("p") && hour >= 1 && hour <= 11) hour += 12;
+    else if (lower.startsWith("a") && hour === 12) hour = 0;
   }
 
   return { year, month, day, hour, minute, second, weekday };

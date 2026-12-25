@@ -192,9 +192,25 @@ function buildGoogleFetch(store: SimulatedCalendarStore): typeof fetch {
             412,
           );
         }
+        let mergedAttendees = existing.attendees;
+        if (parsedBody && Array.isArray(parsedBody.attendees)) {
+          const incoming = parsedBody.attendees as NonNullable<SimulatedGoogleEvent["attendees"]>;
+          if (parsedBody.attendeesOmitted === true && existing.attendees) {
+            const patchByEmail = new Map(
+              incoming.map((a) => [(a.email ?? "").toLowerCase(), a]),
+            );
+            mergedAttendees = existing.attendees.map((orig) => {
+              const hit = patchByEmail.get((orig.email ?? "").toLowerCase());
+              return hit ? { ...orig, ...hit } : orig;
+            });
+          } else {
+            mergedAttendees = incoming;
+          }
+        }
         const next: SimulatedGoogleEvent = {
           ...existing,
           ...(parsedBody as Partial<SimulatedGoogleEvent>),
+          attendees: mergedAttendees,
           start: parsedBody?.start
             ? { ...(existing.start ?? {}), ...(parsedBody.start as object) }
             : existing.start,
@@ -1111,9 +1127,10 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
     assert.equal(splitSeriesOnGoogle.visibility, "private");
     assert.equal(splitSeriesOnGoogle.guestsCanInviteOthers, false);
     assert.equal(Boolean(splitSeriesOnGoogle.conferenceData || splitSeriesOnGoogle.hangoutLink), true);
+    // EXDATE shifts from 18:00Z -> 19:00Z to match the moved tail series DTSTART so Dec 31 stays excluded
     assert.deepEqual(splitSeriesOnGoogle.recurrence, [
       "RRULE:FREQ=WEEKLY;COUNT=4",
-      "EXDATE:20261231T180000Z",
+      "EXDATE:20261231T190000Z",
     ]);
     assert.deepEqual(store.eventsByCal.get(work.googleCalendarId)!.get(master.id)!.recurrence, [
       "RRULE:FREQ=WEEKLY;UNTIL=20261217T175959Z",
@@ -1283,6 +1300,348 @@ test("429 instance lookup protection, privacy + EXDATE + moved-occurrence split 
     ];
     const syncRes = await syncAccount(db, work.account.id, { fetchFn: simFetch });
     assert.equal(syncRes.status, "synced");
+  } finally {
+    delete globalThis.__davecalWritebackFetch;
+    delete globalThis.__davecalDbClientPromise;
+    await db.close();
+    process.env = prevEnv;
+  }
+});
+
+test("cross-account mirror privacy/guest redaction, out-of-window COUNT split accuracy, non-Meet->Meet split, and external split recovery conflict guard", async () => {
+  const prevEnv = { ...process.env };
+  const db = await createDbClient({ ephemeral: true });
+  const store = createGoogleSimulator();
+  const simFetch = buildGoogleFetch(store);
+  globalThis.__davecalDbClientPromise = Promise.resolve(db);
+  globalThis.__davecalWritebackFetch = simFetch;
+
+  try {
+    const ownerSecret = "test-owner-secret-privacy-split";
+    const envelopeKey = generateEnvelopeKeyBase64();
+    process.env.DAVECAL_OWNER_SECRET = ownerSecret;
+    process.env.DAVECAL_ENVELOPE_KEY = envelopeKey;
+    process.env.GOOGLE_CLIENT_ID = "cid";
+    process.env.GOOGLE_CLIENT_SECRET = "csec";
+
+    const organizer = await seedAccountWithCalendar(db, {
+      googleSub: "sub-org-priv",
+      email: "organizer@example.com",
+      displayName: "Organizer",
+      googleCalendarId: "organizer@example.com",
+      accessRole: "owner",
+      envelopeKey,
+    });
+    const invitee = await seedAccountWithCalendar(db, {
+      googleSub: "sub-inv-priv",
+      email: "invitee@example.com",
+      displayName: "Invitee",
+      googleCalendarId: "invitee@example.com",
+      accessRole: "owner",
+      envelopeKey,
+    });
+    const sharedLimited = await seedAccountWithCalendar(db, {
+      googleSub: "sub-shared-lim",
+      email: "assistant@example.com",
+      displayName: "Assistant Shared",
+      googleCalendarId: "organizer@example.com",
+      accessRole: "writerWithoutPrivateAccess",
+      primary: false,
+      envelopeKey,
+    });
+    clearCachedGoogleAccessToken(organizer.account.id);
+    clearCachedGoogleAccessToken(invitee.account.id);
+    clearCachedGoogleAccessToken(sharedLimited.account.id);
+
+    const sharedUid = "confidential-review-uid@google.com";
+    const orgGoogleEvent: SimulatedGoogleEvent = {
+      id: "org_evt_1",
+      iCalUID: sharedUid,
+      status: "confirmed",
+      summary: "Board Compensation Review",
+      description: "Private compensation deck",
+      location: "Boardroom",
+      htmlLink: "https://calendar.google.com/calendar/event?eid=org1",
+      visibility: "private",
+      guestsCanSeeOtherGuests: false,
+      organizer: { email: "organizer@example.com", self: true },
+      attendees: [
+        { email: "organizer@example.com", organizer: true, self: true, responseStatus: "accepted" },
+        { email: "invitee@example.com", responseStatus: "accepted" },
+        { email: "secret-guest@example.com", responseStatus: "accepted" },
+      ],
+      extendedProperties: {
+        private: { organizerOnlyNote: "do-not-leak" },
+      },
+      start: { dateTime: "2026-12-16T18:00:00Z", timeZone: "America/Los_Angeles" },
+      end: { dateTime: "2026-12-16T19:00:00Z", timeZone: "America/Los_Angeles" },
+      etag: '"org-etag-1"',
+    };
+    const invGoogleEvent: SimulatedGoogleEvent = {
+      id: "inv_evt_99_20261216T180000Z",
+      iCalUID: sharedUid,
+      recurringEventId: "inv_series_99",
+      status: "confirmed",
+      summary: "Board Compensation Review",
+      htmlLink: "https://calendar.google.com/calendar/event?eid=inv99",
+      guestsCanSeeOtherGuests: false,
+      organizer: { email: "organizer@example.com" },
+      attendees: [
+        { email: "organizer@example.com", organizer: true, responseStatus: "accepted" },
+        { email: "invitee@example.com", self: true, responseStatus: "accepted" },
+      ],
+      start: { dateTime: "2026-12-16T18:00:00Z", timeZone: "America/Los_Angeles" },
+      end: { dateTime: "2026-12-16T19:00:00Z", timeZone: "America/Los_Angeles" },
+      etag: '"inv-etag-1"',
+    };
+
+    store.eventsByCal.set(organizer.googleCalendarId, new Map([[orgGoogleEvent.id, orgGoogleEvent]]));
+    store.eventsByCal.set(invitee.googleCalendarId, new Map([[invGoogleEvent.id, invGoogleEvent]]));
+
+    const seeded = await db.withTransaction(async (tx) => {
+      await acquireGlobalSeqLock(tx);
+      const orgRow = await upsertNormalizedGoogleEvent(tx, {
+        accountId: organizer.account.id,
+        accountEmail: organizer.account.email,
+        subCalendarId: organizer.subCalendarId,
+        calendarTimeZone: "America/Los_Angeles",
+        item: orgGoogleEvent,
+      });
+      const invRow = await upsertNormalizedGoogleEvent(tx, {
+        accountId: invitee.account.id,
+        accountEmail: invitee.account.email,
+        subCalendarId: invitee.subCalendarId,
+        calendarTimeZone: "America/Los_Angeles",
+        item: invGoogleEvent,
+      });
+      const limRow = await upsertNormalizedGoogleEvent(tx, {
+        accountId: sharedLimited.account.id,
+        accountEmail: sharedLimited.account.email,
+        subCalendarId: sharedLimited.subCalendarId,
+        calendarTimeZone: "America/Los_Angeles",
+        item: {
+          id: orgGoogleEvent.id,
+          iCalUID: sharedUid,
+          status: "confirmed",
+          summary: "(No title)",
+          visibility: "private",
+          start: orgGoogleEvent.start,
+          end: orgGoogleEvent.end,
+          etag: orgGoogleEvent.etag,
+        },
+      });
+      return { orgRow, invRow, limRow };
+    });
+
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${ownerSecret}`,
+    };
+
+    // 1) Organizer updates title -> writerWithoutPrivateAccess mirror stays redacted "(No title)",
+    // and cross-account invitee mirror does NOT receive hidden guest "secret-guest@example.com"
+    // and preserves invitee's own recurringEventId & htmlLink!
+    const patchPrivRes = await eventPatch(
+      new NextRequest(`http://localhost:3141/api/events/${seeded.orgRow.id}`, {
+        method: "PATCH",
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: "Board Compensation Review Updated",
+        }),
+      }),
+      { params: Promise.resolve({ id: seeded.orgRow.id }) },
+    );
+    assert.equal(patchPrivRes.status, 200);
+
+    const checkRows = await db.query<{
+      id: string;
+      title: string;
+      description: string | null;
+      html_link: string | null;
+      recurring_event_id: string | null;
+      attendees: Array<{ email: string }>;
+    }>(
+      `SELECT id, title, description, html_link, recurring_event_id, attendees
+       FROM events
+       WHERE id IN ($1, $2, $3)`,
+      [seeded.orgRow.id, seeded.invRow.id, seeded.limRow.id],
+    );
+    const byId = new Map(checkRows.rows.map((r) => [r.id, r]));
+    assert.equal(byId.get(seeded.limRow.id)!.title, "(No title)");
+    assert.equal(byId.get(seeded.limRow.id)!.description, null);
+
+    const invAfter = byId.get(seeded.invRow.id)!;
+    assert.equal(invAfter.title, "Board Compensation Review Updated");
+    assert.equal(invAfter.recurring_event_id, "inv_series_99");
+    assert.equal(invAfter.html_link, "https://calendar.google.com/calendar/event?eid=inv99");
+    assert.deepEqual(
+      invAfter.attendees.map((a) => a.email).sort(),
+      ["invitee@example.com", "organizer@example.com"],
+    );
+
+    // 2) Long-running finite COUNT=20 weekly series started 15 weeks before the split occurrence
+    // (well outside a narrow local cache) + custom Zoom conferenceData replaced with Google Meet on split.
+    const longMaster: SimulatedGoogleEvent = {
+      id: "long_count_master",
+      iCalUID: "long-count@google.com",
+      status: "confirmed",
+      summary: "Engineering Weekly",
+      location: "https://example.zoom.us/j/999111222",
+      extendedProperties: {
+        shared: { davecalConferenceUrl: "https://example.zoom.us/j/999111222" },
+      },
+      conferenceData: {
+        entryPoints: [{ entryPointType: "video", uri: "https://example.zoom.us/j/999111222" }],
+      },
+      // Started 2026-09-03; 15 weeks later is 2026-12-17 (16th occurrence -> priorCount = 15, remaining = 5)
+      start: { dateTime: "2026-09-03T18:00:00Z", timeZone: "America/Los_Angeles" },
+      end: { dateTime: "2026-09-03T18:30:00Z", timeZone: "America/Los_Angeles" },
+      recurrence: ["RRULE:FREQ=WEEKLY;COUNT=20"],
+      etag: '"long-master-1"',
+    };
+    const longOcc16: SimulatedGoogleEvent = {
+      id: "long_count_master_20261217T180000Z",
+      iCalUID: "long-count@google.com",
+      recurringEventId: "long_count_master",
+      originalStartTime: { dateTime: "2026-12-17T18:00:00Z" },
+      status: "confirmed",
+      summary: "Engineering Weekly",
+      location: "https://example.zoom.us/j/999111222",
+      start: { dateTime: "2026-12-17T18:00:00Z", timeZone: "America/Los_Angeles" },
+      end: { dateTime: "2026-12-17T18:30:00Z", timeZone: "America/Los_Angeles" },
+      etag: '"long-occ16-1"',
+    };
+    store.eventsByCal.get(organizer.googleCalendarId)!.set(longMaster.id, longMaster);
+    store.eventsByCal.get(organizer.googleCalendarId)!.set(longOcc16.id, longOcc16);
+    store.instancesByMaster.set(`${organizer.googleCalendarId}::${longMaster.id}`, [longOcc16]);
+
+    const seededLongOcc = await db.withTransaction(async (tx) => {
+      await acquireGlobalSeqLock(tx);
+      return upsertNormalizedGoogleEvent(tx, {
+        accountId: organizer.account.id,
+        accountEmail: organizer.account.email,
+        subCalendarId: organizer.subCalendarId,
+        calendarTimeZone: "America/Los_Angeles",
+        item: longOcc16,
+      });
+    });
+
+    // Simulate 429 on new split /instances first so we also test external-edit protection on recovery
+    store.onInstances = (_calId, mId, defaultInstances) => {
+      if (mId !== longMaster.id) {
+        return jsonResponse({ error: { code: 429, message: "Rate Limited" } }, 429);
+      }
+      return defaultInstances();
+    };
+    const firstLongSplit = await eventPatch(
+      new NextRequest(`http://localhost:3141/api/events/${seededLongOcc.id}`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "idempotency-key": "long-count-split-key" },
+        body: JSON.stringify({
+          title: "Engineering Weekly Meet",
+          videoCallMode: "google_meet",
+          scope: "following",
+        }),
+      }),
+      { params: Promise.resolve({ id: seededLongOcc.id }) },
+    );
+    assert.equal(firstLongSplit.status, 502);
+
+    // Find the created split master on simulated Google and verify COUNT=5 (20 - 15) + Meet link!
+    const createdSplitEntry = Array.from(
+      store.eventsByCal.get(organizer.googleCalendarId)!.values(),
+    ).find((e) => e.summary === "Engineering Weekly Meet" && Boolean(e.recurrence?.length));
+    assert.ok(createdSplitEntry);
+    assert.deepEqual(createdSplitEntry!.recurrence, ["RRULE:FREQ=WEEKLY;COUNT=5"]);
+    assert.equal(createdSplitEntry!.hangoutLink, "https://meet.google.com/abc-defg-hij");
+
+    // Simulate an external edit on Google before retrying with a different title -> must 409 instead of clobbering!
+    store.onInstances = undefined;
+    createdSplitEntry!.summary = "Externally Renamed On Google";
+    const conflictingRecovery = await eventPatch(
+      new NextRequest(`http://localhost:3141/api/events/${seededLongOcc.id}`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "idempotency-key": "long-count-split-key" },
+        body: JSON.stringify({
+          title: "Attempted Overwrite Title",
+          videoCallMode: "google_meet",
+          scope: "following",
+        }),
+      }),
+      { params: Promise.resolve({ id: seededLongOcc.id }) },
+    );
+    assert.equal(conflictingRecovery.status, 409);
+    assert.equal(
+      store.eventsByCal.get(organizer.googleCalendarId)!.get(createdSplitEntry!.id)!.summary,
+      "Externally Renamed On Google",
+    );
+
+    // Unchanged exact retry still recovers cleanly without overwriting the external edit!
+    const exactRetryRecovery = await eventPatch(
+      new NextRequest(`http://localhost:3141/api/events/${seededLongOcc.id}`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "idempotency-key": "long-count-split-key" },
+        body: JSON.stringify({
+          title: "Engineering Weekly Meet",
+          videoCallMode: "google_meet",
+          scope: "following",
+        }),
+      }),
+      { params: Promise.resolve({ id: seededLongOcc.id }) },
+    );
+    assert.equal(exactRetryRecovery.status, 200);
+    assert.equal(
+      store.eventsByCal.get(organizer.googleCalendarId)!.get(createdSplitEntry!.id)!.summary,
+      "Externally Renamed On Google",
+    );
+
+    // 3) Cloud POST /api/events revised retry rejects external rename with 409 instead of overwriting it!
+    const initialCreateRes = await eventsPost(
+      new NextRequest("http://localhost:3141/api/events", {
+        method: "POST",
+        headers: { ...authHeaders, "idempotency-key": "create-ext-edit-guard-1" },
+        body: JSON.stringify({
+          accountId: organizer.account.id,
+          subCalendarId: organizer.subCalendarId,
+          title: "Initial Draft Meeting",
+          startIso: "2026-12-21T18:00:00.000Z",
+          endIso: "2026-12-21T18:30:00.000Z",
+          isAllDay: false,
+          timeZone: "America/Los_Angeles",
+        }),
+      }),
+    );
+    assert.equal(initialCreateRes.status, 201);
+    const createdPayload = (await initialCreateRes.json()) as {
+      event: { googleEventId: string };
+    };
+    const googleCreated = store.eventsByCal
+      .get(organizer.googleCalendarId)!
+      .get(createdPayload.event.googleEventId)!;
+    googleCreated.summary = "Externally Renamed After Create";
+
+    const conflictingCreateRetry = await eventsPost(
+      new NextRequest("http://localhost:3141/api/events", {
+        method: "POST",
+        headers: { ...authHeaders, "idempotency-key": "create-ext-edit-guard-1" },
+        body: JSON.stringify({
+          accountId: organizer.account.id,
+          subCalendarId: organizer.subCalendarId,
+          title: "Initial Draft Meeting",
+          startIso: "2026-12-21T18:15:00.000Z", // user changed only start time before retrying
+          endIso: "2026-12-21T18:45:00.000Z",
+          isAllDay: false,
+          timeZone: "America/Los_Angeles",
+        }),
+      }),
+    );
+    assert.equal(conflictingCreateRetry.status, 409);
+    assert.equal(
+      store.eventsByCal
+        .get(organizer.googleCalendarId)!
+        .get(createdPayload.event.googleEventId)!.summary,
+      "Externally Renamed After Create",
+    );
   } finally {
     delete globalThis.__davecalWritebackFetch;
     delete globalThis.__davecalDbClientPromise;

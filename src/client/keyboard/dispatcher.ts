@@ -11,17 +11,9 @@ import {
   resolveRsvpTarget,
   stepFocusedEvent,
 } from "./events";
+import type { ActiveOverlay } from "./shortcuts";
 
-export type ActiveOverlay =
-  | "none"
-  | "command-center"
-  | "search"
-  | "shortcut-hud"
-  | "theme-gallery"
-  | "quick-create"
-  | "event-popover"
-  | "slots"
-  | "external-modal";
+export type { ActiveOverlay } from "./shortcuts";
 
 export interface KeyboardEventLike {
   key: string;
@@ -105,7 +97,7 @@ export type VimcalKeyboardAction =
  * Inspect a DOM event target (or activeElement) to suppress calendar shortcuts inside
  * text inputs, contenteditable regions, and form modals (including Quick Create and Cmd+K).
  */
-export function isEditableDomTarget(target: EventTarget | null): boolean {
+export function isEditableDomTarget(target: unknown): boolean {
   if (!target || typeof target !== "object") return false;
   const el = target as {
     tagName?: string;
@@ -147,7 +139,7 @@ export function isEditableDomTarget(target: EventTarget | null): boolean {
  * Detect interactive non-text controls (buttons, links, menu items, tabs) so `Enter`
  * activates the focused control instead of hijacking focus for grid event opening.
  */
-export function isInteractiveDomControl(target: EventTarget | null): boolean {
+export function isInteractiveDomControl(target: unknown): boolean {
   if (!target || typeof target !== "object") return false;
   const el = target as {
     closest?: (selector: string) => unknown;

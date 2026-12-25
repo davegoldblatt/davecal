@@ -13,3 +13,13 @@ release/
 *.tsbuildinfo
 next-env.d.ts
 .DS_Store
+mobile/.expo/
+mobile/ios/
+mobile/android/
+mobile/dist/
+**/bundled-oauth.json
+*.ipa
+*.mobileprovision
+*.p12
+*.p8
+*.cer

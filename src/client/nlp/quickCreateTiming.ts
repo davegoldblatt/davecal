@@ -3,6 +3,7 @@ import {
   addMinutesToIso,
   compareDateKeys,
   diffDateKeys,
+  extractLeadingDateKey,
   formatDateKeyFromParts,
   formatDateKeyInTimeZone,
   getTimeZoneShortName,
@@ -10,6 +11,7 @@ import {
   zonedDateTimeToMs,
   zonedDayStartMs,
 } from "@/client/layout/dateGrid";
+import type { TimeSlotRange } from "@/types/calendar";
 import type { ParsedQuickEventDraft } from "./parseQuickEvent";
 
 export interface QuickCreateManualStartOverride {
@@ -379,8 +381,12 @@ export function buildDayQuarterHourOptions(
   dateKey: string,
   timeZone: string,
 ): QuarterHourTimeOption[] {
-  const dayStart = zonedDayStartMs(dateKey, timeZone);
-  const nextDayStart = zonedDayStartMs(addDaysToDateKey(dateKey, 1), timeZone);
+  if (extractLeadingDateKey(dateKey) !== dateKey.trim()) {
+    return [];
+  }
+  const cleanDateKey = dateKey.trim();
+  const dayStart = zonedDayStartMs(cleanDateKey, timeZone);
+  const nextDayStart = zonedDayStartMs(addDaysToDateKey(cleanDateKey, 1), timeZone);
 
   const rawEntries: Array<{
     epochMs: number;
@@ -392,7 +398,7 @@ export function buildDayQuarterHourOptions(
 
   for (let ms = dayStart; ms < nextDayStart; ms += 15 * 60_000) {
     const parts = getZonedParts(ms, timeZone);
-    if (parts.dateKey !== dateKey) {
+    if (parts.dateKey !== cleanDateKey) {
       continue;
     }
     const minuteOfDay = parts.hour * 60 + parts.minute;
@@ -417,9 +423,9 @@ export function buildDayQuarterHourOptions(
       : baseLabel;
 
     return {
-      key: `${dateKey}:${entry.minuteOfDay}:${disambiguate}`,
+      key: `${cleanDateKey}:${entry.minuteOfDay}:${disambiguate}`,
       epochMs: entry.epochMs,
-      dateKey,
+      dateKey: cleanDateKey,
       minuteOfDay: entry.minuteOfDay,
       disambiguate,
       label,
@@ -569,14 +575,23 @@ export function formatPreviewTimeRange(draft: ParsedQuickEventDraft): string {
   return `${dayFmt.format(start)} · ${startClock} – ${dayFmt.format(end)} · ${endClock}`;
 }
 
+export interface QuickCreateAllDaySlotOverride {
+  startDateKey: string;
+  endDateKeyExclusive: string;
+  baseTimeInstructionKey: string;
+  baseDateInstructionKey: string;
+}
+
 export interface QuickCreateTimingState {
   committedOverride: QuickCreateManualStartOverride | null;
+  allDaySlotOverride?: QuickCreateAllDaySlotOverride | null;
   timeEditorOpen: boolean;
   pendingTimeText: string | null;
 }
 
 export const INITIAL_QUICK_CREATE_TIMING_STATE: QuickCreateTimingState = {
   committedOverride: null,
+  allDaySlotOverride: null,
   timeEditorOpen: false,
   pendingTimeText: null,
 };
@@ -607,16 +622,44 @@ export function evaluateQuickCreateTiming(params: {
       ? state.committedOverride
       : null;
 
+  const activeAllDayOverride =
+    !activeCommittedOverride &&
+    state.allDaySlotOverride &&
+    state.allDaySlotOverride.baseTimeInstructionKey === rawParsedDraft.timeInstructionKey &&
+    state.allDaySlotOverride.baseDateInstructionKey === rawParsedDraft.dateInstructionKey
+      ? state.allDaySlotOverride
+      : null;
+
+  const baseDraftWithAllDayOverride: ParsedQuickEventDraft = activeAllDayOverride
+    ? {
+        ...rawParsedDraft,
+        isAllDay: true,
+        startIso: `${activeAllDayOverride.startDateKey}T00:00:00.000Z`,
+        endIso: `${activeAllDayOverride.endDateKeyExclusive}T00:00:00.000Z`,
+        allDayStartDate: activeAllDayOverride.startDateKey,
+        allDayEndDateExclusive: activeAllDayOverride.endDateKeyExclusive,
+        durationMinutes:
+          Math.max(
+            1,
+            diffDateKeys(
+              activeAllDayOverride.startDateKey,
+              activeAllDayOverride.endDateKeyExclusive,
+            ),
+          ) * 1440,
+        invalidTimeError: null,
+      }
+    : rawParsedDraft;
+
   // While the time editor is open on an All-Day draft without a committed edit yet, preview 9:00 AM
   // in the editor without mutating `committedOverride` so Escape cleanly restores All-Day.
   const seedOverride =
     activeCommittedOverride ??
-    (state.timeEditorOpen && rawParsedDraft.isAllDay
-      ? createManualStartOverrideFromDraft(rawParsedDraft, timeZone)
+    (state.timeEditorOpen && baseDraftWithAllDayOverride.isAllDay
+      ? createManualStartOverrideFromDraft(baseDraftWithAllDayOverride, timeZone)
       : null);
 
   const committedDraft = applyManualStartOverrideToDraft(
-    rawParsedDraft,
+    baseDraftWithAllDayOverride,
     seedOverride,
     timeZone,
   );
@@ -647,7 +690,7 @@ export function evaluateQuickCreateTiming(params: {
   }
 
   const effectiveDraft = applyManualStartOverrideToDraft(
-    rawParsedDraft,
+    baseDraftWithAllDayOverride,
     effectiveOverride,
     timeZone,
   );
@@ -711,14 +754,90 @@ export function reconcileQuickCreateTimingOnInput(
     timeZone,
     now,
   );
-  const wasCleared = state.committedOverride !== null && nextCommitted === null;
-  if (nextCommitted === state.committedOverride && !wasCleared) {
+  const prevAllDay = state.allDaySlotOverride ?? null;
+  let nextAllDay = prevAllDay;
+  if (prevAllDay) {
+    const timeChanged =
+      nextRawDraft.timeInstructionKey !== prevAllDay.baseTimeInstructionKey &&
+      (nextRawDraft.isWinningTimeDefinite || nextRawDraft.timeInstructionKey === "0|none");
+    const dateChanged = nextRawDraft.dateInstructionKey !== prevAllDay.baseDateInstructionKey;
+    if (timeChanged || dateChanged) {
+      nextAllDay = null;
+    }
+  }
+  const wasCleared =
+    (state.committedOverride !== null && nextCommitted === null) ||
+    (prevAllDay !== null && nextAllDay === null);
+  if (nextCommitted === state.committedOverride && nextAllDay === prevAllDay && !wasCleared) {
     return state;
   }
   return {
     ...state,
     committedOverride: nextCommitted,
+    allDaySlotOverride: nextAllDay,
     ...(wasCleared ? { pendingTimeText: null } : {}),
+  };
+}
+
+/**
+ * Treat a subsequent grid slot tap/sweep while Quick Create is open as the latest explicit
+ * timing choice (moving even drafts with prior typed `at 3pm` or `in 15m` clauses), while
+ * allowing any later typed time or date edit to take precedence again.
+ */
+export function createSlotReselectionTimingState(params: {
+  slotRange: TimeSlotRange | null;
+  isAllDay: boolean;
+  rawParsedDraft: ParsedQuickEventDraft;
+  timeZone: string;
+}): QuickCreateTimingState {
+  const { slotRange, isAllDay, rawParsedDraft, timeZone } = params;
+  if (!slotRange) {
+    return INITIAL_QUICK_CREATE_TIMING_STATE;
+  }
+  if (isAllDay) {
+    const startKey =
+      extractLeadingDateKey(slotRange.startIso) ??
+      formatDateKeyInTimeZone(Date.parse(slotRange.startIso), timeZone);
+    const rawEndKey =
+      extractLeadingDateKey(slotRange.endIso) ?? addDaysToDateKey(startKey, 1);
+    const endKey = compareDateKeys(rawEndKey, startKey) > 0 ? rawEndKey : addDaysToDateKey(startKey, 1);
+    return {
+      committedOverride: null,
+      allDaySlotOverride: {
+        startDateKey: startKey,
+        endDateKeyExclusive: endKey,
+        baseTimeInstructionKey: rawParsedDraft.timeInstructionKey,
+        baseDateInstructionKey: rawParsedDraft.dateInstructionKey,
+      },
+      timeEditorOpen: false,
+      pendingTimeText: null,
+    };
+  }
+
+  const startMs = Date.parse(slotRange.startIso);
+  if (!Number.isFinite(startMs)) {
+    return INITIAL_QUICK_CREATE_TIMING_STATE;
+  }
+  const parts = getZonedParts(startMs, timeZone);
+  const minuteOfDay = parts.hour * 60 + parts.minute;
+  const earlierMs = zonedDateTimeToMs(parts.dateKey, minuteOfDay, timeZone, "earlier");
+  const laterMs = zonedDateTimeToMs(parts.dateKey, minuteOfDay, timeZone, "later");
+  const disambiguate: "earlier" | "later" =
+    laterMs !== earlierMs && Math.abs(startMs - laterMs) < Math.abs(startMs - earlierMs)
+      ? "later"
+      : "earlier";
+
+  return {
+    committedOverride: {
+      dateKey: parts.dateKey,
+      minuteOfDay,
+      disambiguate,
+      baseTimeInstructionKey: rawParsedDraft.timeInstructionKey,
+      baseDateInstructionKey: rawParsedDraft.dateInstructionKey,
+    },
+    allDaySlotOverride: null,
+    timeEditorOpen: false,
+    pendingTimeText: null,
   };
 }
 
@@ -729,6 +848,7 @@ export function openQuickCreateTimeEditor(
 ): QuickCreateTimingState {
   return {
     committedOverride: state.committedOverride,
+    allDaySlotOverride: state.allDaySlotOverride ?? null,
     timeEditorOpen: true,
     pendingTimeText: null,
   };
@@ -747,14 +867,19 @@ export function stepQuickCreateTimingState(params: {
       ? evaluated.effectiveOverride
       : state.committedOverride;
   const nextCommitted = stepQuickCreateStartTime({
-    parsedDraft: rawParsedDraft,
+    parsedDraft: evaluated.effectiveDraft,
     currentOverride: seedOverride,
     direction,
     timeZone,
   });
   return {
     ...state,
-    committedOverride: nextCommitted,
+    committedOverride: {
+      ...nextCommitted,
+      baseTimeInstructionKey: rawParsedDraft.timeInstructionKey,
+      baseDateInstructionKey: rawParsedDraft.dateInstructionKey,
+    },
+    allDaySlotOverride: null,
     pendingTimeText: null,
   };
 }
@@ -772,6 +897,7 @@ export function selectQuickCreateTimeOption(params: {
       baseTimeInstructionKey: rawParsedDraft.timeInstructionKey,
       baseDateInstructionKey: rawParsedDraft.dateInstructionKey,
     },
+    allDaySlotOverride: null,
     timeEditorOpen: false,
     pendingTimeText: null,
   };
@@ -793,11 +919,11 @@ export function commitPendingQuickCreateTime(params: {
     confirmOpenDefault = true,
   } = params;
   const evaluated = evaluateQuickCreateTiming({ rawParsedDraft, state, timeZone });
-  if (evaluated.pendingTimeError !== null) {
+  if (evaluated.pendingTimeError !== null || evaluated.activeTimeError !== null) {
     return {
       ok: false,
       nextState: state,
-      error: evaluated.pendingTimeError,
+      error: evaluated.pendingTimeError ?? evaluated.activeTimeError,
     };
   }
   const nextCommitted =
@@ -808,10 +934,11 @@ export function commitPendingQuickCreateTime(params: {
     ok: true,
     nextState: {
       committedOverride: nextCommitted,
+      allDaySlotOverride: nextCommitted ? null : (state.allDaySlotOverride ?? null),
       timeEditorOpen: closeEditor ? false : state.timeEditorOpen,
       pendingTimeText: null,
     },
-    error: nextCommitted ? evaluated.activeTimeError : rawParsedDraft.invalidTimeError,
+    error: null,
   };
 }
 
@@ -824,6 +951,7 @@ export function escapeQuickCreateTimeEditor(
 ): QuickCreateTimingState {
   return {
     committedOverride: state.committedOverride,
+    allDaySlotOverride: state.allDaySlotOverride ?? null,
     timeEditorOpen: false,
     pendingTimeText: null,
   };

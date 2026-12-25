@@ -158,18 +158,37 @@ const partsFormatterCache = new Map<string, Intl.DateTimeFormat>();
 const shortTzFormatterCache = new Map<string, Intl.DateTimeFormat>();
 const validityCache = new Map<string, boolean>();
 
+const WEEKDAY_SHORT_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const MONTH_SHORT_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
 function getPartsFormatter(timeZone: string): Intl.DateTimeFormat {
   let formatter = partsFormatterCache.get(timeZone);
   if (!formatter) {
+    // Use numeric 2-digit month without weekday so Apple NSDateFormatter in iOS Hermes
+    // emits "MM/dd/yyyy, HH:mm:ss" rather than "EEE, MMM dd, yyyy 'at' HH:mm:ss"
+    // (whose quoted 'at' literal shifts Hermes DateTimeFormatApple::formatToParts token indices).
     formatter = new Intl.DateTimeFormat("en-US", {
       timeZone,
       year: "numeric",
-      month: "short",
+      month: "2-digit",
       day: "2-digit",
-      weekday: "short",
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
+      hour12: false,
       hourCycle: "h23",
     });
     partsFormatterCache.set(timeZone, formatter);
@@ -177,20 +196,18 @@ function getPartsFormatter(timeZone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
-const MONTH_NAME_TO_NUMBER: Record<string, number> = {
-  Jan: 1,
-  Feb: 2,
-  Mar: 3,
-  Apr: 4,
-  May: 5,
-  Jun: 6,
-  Jul: 7,
-  Aug: 8,
-  Sep: 9,
-  Oct: 10,
-  Nov: 11,
-  Dec: 12,
-};
+export function normalizeFormatted24Hour(rawHour: number, dayPeriod?: string): number {
+  if (dayPeriod) {
+    const lower = dayPeriod.trim().toLowerCase();
+    if (lower.startsWith("p") && rawHour >= 1 && rawHour <= 11) {
+      return rawHour + 12;
+    }
+    if (lower.startsWith("a") && rawHour === 12) {
+      return 0;
+    }
+  }
+  return rawHour === 24 ? 0 : rawHour;
+}
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -242,11 +259,9 @@ export function diffDateKeysDays(targetDateKey: string, baseDateKey: string): nu
 
 export function formatDateKeyLabel(dateKey: string): string {
   const { year, month, day } = parseDateKey(dateKey);
-  const parts = getPartsFormatter("UTC").formatToParts(
-    new Date(Date.UTC(year, month - 1, day, 12, 0, 0))
-  );
-  const weekday = parts.find((p) => p.type === "weekday")?.value ?? "";
-  const monthShort = parts.find((p) => p.type === "month")?.value ?? "";
+  const weekday =
+    WEEKDAY_SHORT_NAMES[new Date(Date.UTC(year, month - 1, day)).getUTCDay()] ?? "";
+  const monthShort = MONTH_SHORT_NAMES[month - 1] ?? "Jan";
   return `${weekday}, ${monthShort} ${day}`;
 }
 
@@ -322,12 +337,12 @@ export function toggleTimeZone(zones: readonly string[], timeZone: string): stri
 export function getZonedParts(epochMs: number, timeZone: string): ZonedDateTimeParts {
   const parts = getPartsFormatter(timeZone).formatToParts(new Date(epochMs));
   let year = 0;
-  let monthShort = "Jan";
+  let month = 1;
   let day = 1;
   let hour = 0;
   let minute = 0;
   let second = 0;
-  let weekdayShort = "";
+  let dayPeriod: string | undefined;
 
   for (const part of parts) {
     switch (part.type) {
@@ -335,7 +350,7 @@ export function getZonedParts(epochMs: number, timeZone: string): ZonedDateTimeP
         year = Number(part.value);
         break;
       case "month":
-        monthShort = part.value;
+        month = Number(part.value);
         break;
       case "day":
         day = Number(part.value);
@@ -349,16 +364,18 @@ export function getZonedParts(epochMs: number, timeZone: string): ZonedDateTimeP
       case "second":
         second = Number(part.value);
         break;
-      case "weekday":
-        weekdayShort = part.value;
+      case "dayPeriod":
+        dayPeriod = part.value;
         break;
       default:
         break;
     }
   }
 
-  if (hour === 24) hour = 0;
-  const month = MONTH_NAME_TO_NUMBER[monthShort] ?? 1;
+  hour = normalizeFormatted24Hour(hour, dayPeriod);
+  const monthShort = MONTH_SHORT_NAMES[month - 1] ?? "Jan";
+  const weekdayShort =
+    WEEKDAY_SHORT_NAMES[new Date(Date.UTC(year, month - 1, day)).getUTCDay()] ?? "";
   return {
     year,
     month,
